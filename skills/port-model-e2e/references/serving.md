@@ -189,7 +189,7 @@ deploying. Use an allocated region and the GPU type and count the model supports
 
 ```sh
 export REACTOR_PROJECTS_ENABLED=1
-reactor deploy production --gpu NVIDIA_B200x1 --require-regions "$REGION" \
+reactor deploy production --desired 1 --gpu NVIDIA_B200x1 --require-regions "$REGION" \
   --weights "$WEIGHTS"
 ```
 
