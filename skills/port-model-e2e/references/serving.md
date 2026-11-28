@@ -203,7 +203,8 @@ Check `reactor status production` and `reactor environment instances production`
 for rollout status. When a running instance reports ready, select **Production**
 and `your-org/your-model` in the [Reactor Sandbox](https://reactor-sandbox.vercel.app/).
 Send the baseline's inputs and a live control, then save video from the actual
-output track as evidence. End test sessions through the
+output track as evidence. When the model emits pre-roll, wait for a progress
+message confirming a generated chunk before recording. End test sessions through the
 [session API](https://docs.reactor.inc/platform-api/sessions/end-a-session) if
 the client leaves them open. If the instance is only for testing, release
 capacity with `reactor scale production --desired 0`.
