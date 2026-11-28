@@ -201,6 +201,9 @@ revision and keep the step independent of workspace files.
 
 Check allocator settings against the framework version pinned in the image.
 PyTorch 2.9 reads `PYTORCH_CUDA_ALLOC_CONF` for CUDA allocator settings.
+If PyTorch DCP stalls while converting checkpoint slices on the CPU, test
+`OMP_NUM_THREADS` and `MKL_NUM_THREADS` against the same image and weight set.
+Verify startup and Sandbox output before changing the upstream loader.
 
 Check `reactor status production` and `reactor environment instances production`
 for rollout status. When a running instance reports ready, select **Production**
