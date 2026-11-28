@@ -211,6 +211,8 @@ Verify startup and Sandbox output before changing the upstream loader.
 Check `reactor status production` and `reactor environment instances production`
 for rollout status. When a running instance reports ready, select **Production**
 and `your-org/your-model` in the [Reactor Sandbox](https://reactor-sandbox.vercel.app/).
+For a staging deployment, create a session for `your-org/your-model:staging`
+with the Serve API and attach to its session ID in Sandbox.
 Record the instance region and the response if session creation returns a
 capacity error. Retry in a region with a working session route. After the session
 starts, send the baseline's inputs and a live control, then save video from the
