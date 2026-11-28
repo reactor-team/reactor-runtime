@@ -178,3 +178,32 @@ All of the following hold before this phase is done:
   Sandbox.
 
 After that, a person plays the model.
+
+## Deploy to Reactor Serve
+
+When the requested target is Reactor Serve, build remotely from the model
+workspace. Follow [Deploy & Update](https://docs.reactor.inc/deploy/platform/deploy)
+for the current CLI and deployment syntax. Set `model.name` in `reactor.yaml`
+to `your-org/your-model` and verify the account with `reactor whoami` before
+deploying. Use an allocated region and the GPU type and count the model supports.
+
+```sh
+export REACTOR_PROJECTS_ENABLED=1
+reactor deploy production --gpu NVIDIA_B200x1 --require-regions "$REGION" \
+  --weights "$WEIGHTS"
+```
+
+Set `WEIGHTS` to the prepared directory or pinned `hf://` reference. The
+platform mounts the weight set before `load()`. Keep the weights out of the
+image. Declare image dependencies in `reactor.yaml`. A `build.run` step runs
+before the workspace is copied into the image, so fetch pinned sources by
+revision and keep the step independent of workspace files.
+
+Check `reactor status production` and `reactor environment instances production`
+for rollout status. When a running instance reports ready, select **Production**
+and `your-org/your-model` in the [Reactor Sandbox](https://reactor-sandbox.vercel.app/).
+Send the baseline's inputs and a live control, then save video from the actual
+output track as evidence. End test sessions through the
+[session API](https://docs.reactor.inc/platform-api/sessions/end-a-session) if
+the client leaves them open. If the instance is only for testing, release
+capacity with `reactor scale production --desired 0`.
