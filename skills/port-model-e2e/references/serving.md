@@ -199,11 +199,16 @@ image. Declare image dependencies in `reactor.yaml`. A `build.run` step runs
 before the workspace is copied into the image, so fetch pinned sources by
 revision and keep the step independent of workspace files.
 
+Check allocator settings against the framework version pinned in the image.
+PyTorch 2.9 reads `PYTORCH_CUDA_ALLOC_CONF` for CUDA allocator settings.
+
 Check `reactor status production` and `reactor environment instances production`
 for rollout status. When a running instance reports ready, select **Production**
 and `your-org/your-model` in the [Reactor Sandbox](https://reactor-sandbox.vercel.app/).
-Send the baseline's inputs and a live control, then save video from the actual
-output track as evidence. When the model emits pre-roll, wait for a progress
+Record the instance region and the response if session creation returns a
+capacity error. Retry in a region with a working session route. After the session
+starts, send the baseline's inputs and a live control, then save video from the
+actual output track as evidence. When the model emits pre-roll, wait for a progress
 message confirming a generated chunk before recording. End test sessions through the
 [session API](https://docs.reactor.inc/platform-api/sessions/end-a-session) if
 the client leaves them open. If the instance is only for testing, release
