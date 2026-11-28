@@ -198,6 +198,9 @@ platform mounts the weight set before `load()`. Keep the weights out of the
 image. Declare image dependencies in `reactor.yaml`. A `build.run` step runs
 before the workspace is copied into the image, so fetch pinned sources by
 revision and keep the step independent of workspace files.
+If a Hub snapshot stalls in weight synchronization, verify the prepared files
+against the pinned revision, push the snapshot with `reactor weights push`,
+and deploy its weight-set digest.
 
 Check allocator settings against the framework version pinned in the image.
 PyTorch 2.9 reads `PYTORCH_CUDA_ALLOC_CONF` for CUDA allocator settings.
