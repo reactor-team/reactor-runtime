@@ -14,8 +14,9 @@ model:
   name: acme/video-world      # <org>/<name>: the project. <org> is the Account Slug from reactor whoami.
 
 runtime:
-  import: app:App             # the ReactorApp subclass the runtime loads: class App in app.py.
-                              # reactor validate does not check that it exists; read it against the code.
+  import: model:Starter       # the entry point, <file>:<class>: the ReactorApp subclass Starter in model.py.
+                              # reactor init writes the template's own class; set your port's file and class.
+                              # reactor validate does not check that they exist; read them against the code.
   config: config.yaml         # handed to load() as is.
 
 build:
