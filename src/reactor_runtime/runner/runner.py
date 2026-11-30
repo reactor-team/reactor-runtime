@@ -1126,7 +1126,13 @@ class Runner(ServiceComponent, ConnectionSink):
             )
 
     def _save_step(self, step: CompletedStep, messages: tuple[dict[str, Any], ...] = ()) -> bool:
-        """Number a step of the current session, offer it to the store, and journal it.
+        """Number a step of the current session, log it, offer it to the store, and journal it.
+
+        Each step is logged once at INFO as ``step completed``, with its number
+        in the session as ``step``, the wall-clock seconds it took as
+        ``elapsed_seconds`` (left out when the report carries no time), and,
+        for a failed step, its ``error``. So every model's per-step time is in
+        the server log without code of its own.
 
         Returns:
             Whether the store took the step, so a folder follows for it.
@@ -1137,6 +1143,12 @@ class Runner(ServiceComponent, ConnectionSink):
             self._steps_completed = step.request.index
         else:
             self._steps_completed += 1
+        logger.info(
+            "step completed",
+            step=self._steps_completed,
+            elapsed_seconds=None if step.elapsed is None else round(step.elapsed, 4),
+            error=step.error,
+        )
         saved = self._step_store is not None and self._step_store.admit(
             self._recording_id, self._steps_completed, step, messages
         )

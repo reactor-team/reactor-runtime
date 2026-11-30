@@ -2037,6 +2037,52 @@ async def test_each_reported_step_is_journalled_with_its_number(started_runner: 
     assert move.from_state is move.to_state
 
 
+def _step_records(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
+    """The fields of each ``step completed`` record, as a log line shows them: ``None`` left out."""
+    return [
+        {
+            key: value
+            for key, value in getattr(record, "reactor_fields", {}).items()
+            if value is not None
+        }
+        for record in caplog.records
+        if record.getMessage() == "step completed" and record.levelno == logging.INFO
+    ]
+
+
+async def test_each_reported_step_is_logged_with_its_number_and_time(
+    started_runner: Runner, caplog: pytest.LogCaptureFixture
+) -> None:
+    started_runner.start_session({})
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.runner.runner"):
+        started_runner._record_step(
+            CompletedStep(bundle=None, elapsed=0.25, session=started_runner._sessions_posted)
+        )
+        started_runner._record_step(
+            CompletedStep(
+                bundle=None,
+                error="RuntimeError: out of memory",
+                elapsed=0.5,
+                session=started_runner._sessions_posted,
+            )
+        )
+
+    assert _step_records(caplog) == [
+        {"step": 1, "elapsed_seconds": 0.25},
+        {"step": 2, "elapsed_seconds": 0.5, "error": "RuntimeError: out of memory"},
+    ]
+
+
+async def test_a_step_reported_without_a_time_is_logged_without_one(
+    started_runner: Runner, caplog: pytest.LogCaptureFixture
+) -> None:
+    started_runner.start_session({})
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.runner.runner"):
+        started_runner._record_step(_step(started_runner))
+
+    assert _step_records(caplog) == [{"step": 1}]
+
+
 async def test_step_numbers_start_over_with_each_session(started_runner: Runner) -> None:
     started_runner.start_session({})
     started_runner._record_step(_step(started_runner))
