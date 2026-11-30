@@ -2,8 +2,7 @@
 
 The port itself is written as [`port-model-e2e`](../../port-model-e2e/SKILL.md) teaches it, and that skill is
 not restated here. This file holds only what changes when no GPU is at hand: where its guidance assumes a local
-run, what a port must carry so that the platform's logs are enough to debug it, the multi-GPU facts learned from
-remote runs, and the record of what could not be proven.
+run, what a port must carry so that the platform's logs are enough to debug it, the multi-GPU facts, and the record of what could not be proven.
 
 ## 1. Where the porting content lives
 
@@ -18,15 +17,14 @@ remote runs, and the record of what could not be proven.
 | Session setup, live controls, where encoding happens | `port-on-reactor-app.md` §5 | none |
 | Warm-up covers every shape | `port-on-reactor-app.md` §6 | it is also the only run of the per-chunk code before a user (§2 below) |
 | Refusals, descriptions, moderation | `port-on-reactor-app.md` §7 and §8 | none |
-| The manifest | `port-on-reactor-app.md` §9 | the project + environment CLI does not apply `model.version` or `model.resources`; the GPU is a deploy flag ([`reactor-yaml.md`](reactor-yaml.md)) |
+| The manifest | `port-on-reactor-app.md` §9 | a deploy ignores `model.version` and `model.resources`; the GPU is a deploy flag ([`reactor-yaml.md`](reactor-yaml.md)) |
 | Runtime facts a port relies on | `port-on-reactor-app.md` §10 | none |
 | Multi-GPU | `port-on-reactor-app.md` §4 | the GPU count comes from `--gpu TYPExN`, not `model.resources.gpu.count`; the rest is in §4 below |
-| GPU-free tests of the application half | `port-on-reactor-app.md` §12 | run them in the image `reactor build` makes, next to [`local-checks.md`](local-checks.md) |
 | The served-model checklist | [`checklist.md`](../../port-model-e2e/references/checklist.md) | each check runs against the deployed environment through a session client (SKILL.md Phase 7) and the serve log, or goes on the list of decisions that never ran (§3) |
 
 ## 2. Make the platform's answer enough to debug from
 
-A traceback in `reactor logs` is the only debugger, and each fix loop costs about 13-14 minutes (SKILL.md Phase 6).
+A traceback in `reactor logs` is the only debugger, and each fix costs a whole remote build and deploy.
 
 - **Shape asserts at every module boundary, with the shapes in the message**, so one traceback names both sides:
 
@@ -49,15 +47,14 @@ frontend knows what to check:
 
 - how random noise is drawn, and every step of a streaming refactor;
 - a value the source never defined (a frame rate, a chunk size picked for streaming);
-- a dependency pin relaxed or swapped to resolve against the runtime ([`local-checks.md`](local-checks.md));
+- a dependency pin relaxed or swapped to resolve against the runtime ([`before-deploy.md`](before-deploy.md));
 - an attention or kernel path chosen for the platform (a prebuilt wheel, an SDPA fallback);
 - the kinds proposed for each input, which no person confirmed.
 
-## 4. Multi-GPU, as learned from remote runs
+## 4. Multi-GPU
 
 When to add GPUs, and how many, is SKILL.md Phase 0. The runner itself is
-`reactor_runtime.distributed.DistributedRunner` (`port-on-reactor-app.md` §4 and its docstring). What the
-remote ports added:
+`reactor_runtime.distributed.DistributedRunner` (`port-on-reactor-app.md` §4 and its docstring). What a port adds:
 
 ```python
 # in the application's load()
@@ -104,8 +101,8 @@ else:
 - **Ranks other than 0 log at WARNING and above only**, so their INFO lines never reach `reactor logs`. Log a
   rank's load report, memory line and stuck-chunk timer at WARNING when `rank > 0`.
 - **`TORCH_DISTRIBUTED_DEBUG=DETAIL`** (`--var`) while bringing the port up: a mismatched collective then fails
-  with each rank's shape instead of hanging. On a 2-GPU sequence-parallel port it cost nothing measurable per
-  chunk. The failures and their messages are in [`errors.md`](errors.md), Resource failures.
+  with each rank's shape instead of hanging. The messages are in
+  [`errors.md`](errors.md), "Messages that do not say what happened".
 
 ## 5. Required logging: chunk time, stuck chunks, memory
 
@@ -115,11 +112,11 @@ three things, so each of those shows in `reactor logs`. These are log lines in t
 ([`instrumenting-observability`](../../instrumenting-observability/SKILL.md) covers that). Python `logging` lines
 and `faulthandler`'s plain-text stderr both reach `reactor logs`.
 
-| What | Why: what was observed without it |
+| What | Why: what the platform shows without it |
 |---|---|
-| **(a) A timing line per chunk and per warm-up chunk**: generate seconds, frames, fps. In a session from `StepOutcome.elapsed` in `process_output()`; in warm-up from `time.perf_counter()` around the call | The runtime measures `elapsed` but does not log it. Without the line there is no way to tell whether the model keeps up with playout, or that chunk time grows as a cache fills (a 14B port: 2.7 s to 4.1 s per chunk) |
-| **(b) A stuck-chunk timer** (a "watchdog"): a timer started before each chunk; if the chunk is still running when it fires, it prints every thread's stack, which names the line the code is stuck on, and fires again each interval until the chunk ends. In code: `faulthandler.dump_traceback_later(bound, repeat=True)` before `generate()` and before each warm-up chunk, cancelled after. The bound for warm-up chunk 0 is longer, because it compiles | A chunk planted to hang 180 s: the instance stayed `in_session`, and the client still received about 13 frames per second. Nothing on the platform or the client noticed. Only the stack dump, every 60 s, named the line. A warm-up that never ends kept the instance in `loading` for 25+ minutes (no startup timeout exists), holding its GPU, with no other log line |
-| **(c) A memory line**: GPU allocated / reserved, host RSS of the container's memory limit (read from the cgroup), `/dev/shm` used of total. At a session's first chunk, every 10 chunks, and at session end | A planted `/dev/shm` leak showed in the line (`/dev/shm 26.56 of 32.0 GiB used` at chunk 25) before the crash at chunk 31. A host-memory kill leaves no traceback, and the limit is shown nowhere else; RSS against the limit in this line is the only trace |
+| **(a) A timing line per chunk and per warm-up chunk**: generate seconds, frames, fps. In a session from `StepOutcome.elapsed` in `process_output()`; in warm-up from `time.perf_counter()` around the call | The runtime measures `elapsed` but does not log it. Without the line there is no way to tell whether the model keeps up with playout, or that chunk time grows as a cache fills |
+| **(b) A stuck-chunk timer** (a "watchdog"): a timer started before each chunk; if the chunk is still running when it fires, it prints every thread's stack, which names the line the code is stuck on, and fires again each interval until the chunk ends. In code: `faulthandler.dump_traceback_later(bound, repeat=True)` before `generate()` and before each warm-up chunk, cancelled after. The bound for warm-up chunk 0 is longer, because it compiles | A chunk that never finishes leaves the instance `in_session`, and the client may keep receiving frames: nothing on the platform or the client notices. A warm-up that never finishes leaves the instance in `loading` indefinitely (there is no startup timeout), holding its GPU, with no other log line. The stack is the only thing that names the line |
+| **(c) A memory line**: GPU allocated / reserved, host RSS of the container's memory limit (read from the cgroup), `/dev/shm` used of total. At a session's first chunk, every 10 chunks, and at session end | A leak shows as a number that rises line after line, before the crash. A host-memory kill leaves no traceback, and the limit is shown nowhere else; RSS against the limit in this line is the only trace |
 
 The model half (it imports nothing from the runtime):
 
@@ -133,7 +130,7 @@ def chunk_line(label, seconds, frames):
     return f"{label}: generate {seconds:.2f} s, {frames} frames, {frames / max(seconds, 1e-9):.1f} fps"
 
 def host_limit():
-    # The container's host-memory limit, which Reactor sets and shows nowhere else (96 GiB on a 1 x B200 instance).
+    # The container's host-memory limit, which Reactor sets and shows nowhere else.
     for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):  # cgroup v2, v1
         try:
             v = open(path).read().strip()
