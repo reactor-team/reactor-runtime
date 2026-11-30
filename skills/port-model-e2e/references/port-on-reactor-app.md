@@ -152,10 +152,13 @@ self.engine.start()
   then rank 0 draws each random tensor and broadcasts it, or every rank seeds the
   same generator. Randomness drawn per rank makes the ranks diverge with no
   error. A port that splits the work another way states what each rank holds.
-- **Warm-up runs the same inputs, in the same order, on every rank.** Each step
-  holds collectives, and a collective returns only when every rank has entered
-  it. A rank that warms a shape the others skip, or in another order, waits in
-  that collective until the call times out.
+- **Warm-up runs the same calls, in the same order, on every rank**, with no
+  branch on the rank. Collectives pair up across ranks by their order: each
+  rank's n-th collective meets every other rank's n-th. A call that one rank
+  runs and another skips shifts that pairing, so the ranks wait on each other
+  for good (a deadlock, or a mismatched exchange when the sizes happen to
+  agree), until `call_timeout` raises `WorkerTimeout`. Calls made through the
+  runner reach every rank in the same order on their own.
 - **Every rank fails together at load.** If one rank raises while another
   already waits in a collective, the waiting rank hangs until NCCL's own
   timeout. Agree before the first collective of warm-up:

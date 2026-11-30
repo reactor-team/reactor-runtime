@@ -57,7 +57,7 @@ weights go on the environment with the flags above.
 | the GPU and region | `--gpu` and `--require-regions` from Phase 0, on the first deploy |
 
 Pin the runtime only in `build.runtime_version`. The `requirements.txt` `reactor init` writes says to leave
-`reactor-runtime` out, and its `.dockerignore` already excludes `weights/`.
+`reactor-runtime` out.
 
 ## Notes
 
