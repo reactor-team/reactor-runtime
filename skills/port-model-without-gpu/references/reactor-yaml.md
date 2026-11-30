@@ -14,9 +14,8 @@ model:
   name: acme/video-world      # <org>/<name>: the project. <org> is the Account Slug from reactor whoami.
 
 runtime:
-  import: app:App             # module:Class of the ReactorApp subclass. reactor validate does not
-                              # check it; a wrong value fails only when the container starts.
-  config: config.yaml         # handed to load(); the runtime parses nothing in it.
+  import: app:App             # module:Class of the ReactorApp subclass; check the names by hand.
+  config: config.yaml         # handed to load() as is.
 
 build:
   runtime_version: "<release>"  # the reactor-runtime release; the only place it is pinned.
@@ -24,7 +23,7 @@ build:
   python_requirements: requirements.txt
   system_packages: [git, ffmpeg]  # Debian package names only, no versions
   runtime_env:                  # baked into the image; the model process sees them
-    HF_HUB_OFFLINE: "1"         # a missed hub download fails loudly instead of downloading
+    HF_HUB_OFFLINE: "1"         # a hub download the port missed raises at load
     TRANSFORMERS_OFFLINE: "1"
 ```
 
@@ -42,29 +41,27 @@ build:
 Host CPU and memory are set by Reactor, not by you. The model's memory line (`port-additions.md` §5) shows the
 container's host-memory limit; ask Reactor if the model needs more.
 
-**Keys the deploy ignores.** The parser accepts `model.resources`, `model.version`, a `deployment:` block,
-`model.description`, `model.public` and `model.display-name` without an error, and drops unknown keys silently.
-None of them reaches a deploy: a GPU written in `model.resources` is not the GPU the instance gets. Keep them out of
-the file, and set the environment with the flags above.
+Keep the file to these three blocks (`model`, `runtime`, `build`); the GPU, instances, regions, variables and
+weights go on the environment with the flags above.
 
-## Change these `reactor init` defaults
+## After `reactor init`
 
-`reactor init <org>/<name>` writes a starting workspace. Four of its defaults break a port if left:
+`reactor init <org>/<name>` writes a starting workspace. Before the first deploy, set:
 
-| `reactor init` writes | What it does if left | Set it to |
-|---|---|---|
-| `runtime.weights_path: ./weights` and a `weights/logo.png` | `--weights ./weights` would push the logo as the weights | delete `weights/` and the `weights_path` line; a deploy takes the weights from `--weights` |
-| a `build.runtime_version` that may be older than the current release | the image installs that older runtime | the current release from https://docs.reactor.inc/deploy/development/changelog |
-| `cuda_version` commented out | a CPU image: torch without CUDA | uncomment and set the version the source's torch build needs |
-| no region, no GPU | a first deploy without `--gpu` may run on another accelerator or the CPU | `--gpu` and `--require-regions` from Phase 0, on the first deploy |
+| Item | Set it to |
+|---|---|
+| `build.runtime_version` | the current release from https://docs.reactor.inc/deploy/development/changelog |
+| `build.cuda_version` | uncommented, the version the source's torch build needs |
+| the sample `weights/` folder and `runtime.weights_path` | removed; a deploy takes the weights from `--weights` |
+| the GPU and region | `--gpu` and `--require-regions` from Phase 0, on the first deploy |
 
 Pin the runtime only in `build.runtime_version`. The `requirements.txt` `reactor init` writes says to leave
 `reactor-runtime` out, and its `.dockerignore` already excludes `weights/`.
 
-## Gotchas
+## Notes
 
-- Run `reactor validate` and compare spellings: `model:` uses hyphens (`extra-args`), every other block uses
-  underscores (`runtime_version`, `runtime_env`). A misspelled key is dropped with no error.
+- Run `reactor validate`, and spell keys as the reference does: `model:` uses hyphens (`extra-args`), every other
+  block uses underscores (`runtime_version`, `runtime_env`).
 - `build.runtime_env` and `--var` both reach the model process. Bake in what never changes (`HF_HUB_OFFLINE`);
   read a switch you may flip (a debug flag, a stuck-chunk bound) from a variable and set it with `--var`.
 - A `Dockerfile` in the workspace takes the build over: `base_image`, `cuda_version`, `python_version`,

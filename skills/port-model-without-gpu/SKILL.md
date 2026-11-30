@@ -42,8 +42,7 @@ image, weights or a setting with no build. An image is named by its digest. `rea
 image (`model.name`, `runtime:`, `build:`); everything that runs it is a setting of the environment
 ([`references/reactor-yaml.md`](references/reactor-yaml.md)).
 
-Flags of a two-word command (`reactor environment update`) are in https://docs.reactor.inc/deploy/cli-reference/
-when its `--help` does not print them.
+Every command and its flags: https://docs.reactor.inc/deploy/cli-reference/.
 
 ## What is in this folder
 
@@ -74,7 +73,7 @@ reactor auth login                       # or export REACTOR_API_KEY; REACTOR_SE
 reactor whoami                           # "Account Slug": the <org> of every project name
 ```
 
-The GPU allocation is shown only by the Platform API. Send the key as a header from a process substitution, never
+Read the account's GPU allocation from the Platform API. Send the key as a header from a process substitution, never
 in argv:
 
 ```sh
@@ -86,9 +85,8 @@ curl -sS -H @<(auth) "$S/accounts/$ACCOUNT_ID/accelerators" | jq -c '.accelerato
 
 - **No org slug** (`Account Slug: not set`). Every project is `<org>/<name>`, and a project create needs the slug.
   Finish the account's Serve setup, or ask Reactor support to set it.
-- **No allocation of that GPU type in a region.** Only `GET /accounts/{id}/accelerators` shows the
-  account's grants. `reactor gpu list` and `reactor region list` list what the platform supports, not what the
-  account holds. `held` counts GPUs your running environments hold, including one you are about to replace.
+- **No allocation of that GPU type in a region.** `GET /accounts/{id}/accelerators` lists the account's
+  grants per region; `reactor gpu list` and `reactor region list` list the GPU types and regions the platform offers. `held` counts GPUs your running environments hold, including one you are about to replace.
 
 **Choose the GPU count by whether the model fits.** Add up, in the serving dtype, the main network, the text
 encoder, the VAE, and the caches a rollout grows (KV cache, feature caches). Start with the fewest GPUs that hold that
@@ -96,9 +94,9 @@ with room to spare; a source's own command often uses more GPUs than the model n
 does not fit on one, and then split it with the source's own parallel path (`port-additions.md` §4). After the first
 deploy, the memory line logged after warm-up shows how close the estimate was.
 
-**Placement.** An account's N GPUs may sit on different machines. A 1xN instance then waits in `pending` with
-`waiting_for_capacity` and "No node has N free <GPU> in <region>", indefinitely, while the quota stays held. No
-command shows which GPUs share a machine: ask the account owner, or try it and watch for that phase.
+**Placement.** An instance with N GPUs runs on one machine with N free GPUs of that type. If it stays in `pending`
+with `waiting_for_capacity`, use fewer GPUs per instance or another GPU type, or ask the account owner where the
+account's GPUs are.
 
 ## Phase 1: read the source against the weights directory
 
@@ -172,18 +170,17 @@ Phase 0; pass them on the first deploy. Use `staging` (`reactor environment crea
 `production` already serves people. Later deploys keep the GPU, count, regions, variables and weights unless a flag
 names them.
 
-`reactor deploy` waits for the rollout. Watch the instances as well (`references/errors.md`, rule 6).
+`reactor deploy` waits for the rollout. Watch the instances alongside it (`references/errors.md`, rule 6).
 
 ## Phase 6: read errors and fix
 
-Apply the rules in `references/errors.md`, fix, and `reactor deploy <env>` again. Remote builds share no layer
-cache, so every fix rebuilds every dependency: read the whole traceback and fix everything it implies before
-deploying again. Phase 3's checks catch the ones that reading the code can find.
+Apply the rules in `references/errors.md`, fix, and `reactor deploy <env>` again. Each deploy builds the
+image, so read the whole traceback and fix everything it implies before deploying again. Phase 3's checks catch the ones that reading the code can find.
 
 - A configuration switch, a variable, the GPU type or count, the instance count: `reactor environment update` or
   `reactor scale`, no build (`references/errors.md`, the end). Read such switches from the environment.
-- While a fix is in flight, `reactor scale <env> --desired 0` or `reactor rollback <env> --to <revision>`: a
-  failing instance restarts in a loop and keeps holding its GPU.
+- While a fix is in flight, `reactor scale <env> --desired 0` or `reactor rollback <env> --to <revision>`, so the
+  GPU is free for other work.
 
 ## Phase 7: session check, then a person tests it by hand
 
@@ -203,18 +200,15 @@ with the token, upload the first-frame input if the model takes one, send the so
 video track for a fixed time after the first frame, and keep every message the model sends. Record: connect time,
 start to first frame, frames received and their size, frames per second.
 
-Where the SDK differs from its reference pages:
+In the client:
 
-- Reading frames needs `numpy`, which the package does not install.
-- The first argument of `track_received` is a Track object, not the track's name, so a handler that compares it
-  with `"main_video"` never matches.
-- Whole numbers in model messages arrive as floats; a 64-bit seed loses its last digits. Send and log seeds as
-  strings if they must replay a run.
+- Install `numpy` next to `reactor-sdk`; frames arrive as arrays.
+- `track_received` receives the Track object; pick the video track by its name.
+- Send and log seeds as strings, so a 64-bit seed replays exactly.
 
 Read the serve log's timing lines for the session too: frames per second at the client is the playout rate; the
 generate time per chunk says whether the model keeps up.
 
 Then a person tests it by hand from a frontend built on the JS SDK, its controls generated from the served schema as
 [`play-page.md`](../port-model-e2e/references/play-page.md) §1 describes.
-Before handing a link out, run `reactor status <env>` again: an environment can drop to 0 instances later with no
-reason recorded.
+Before handing a link out, run `reactor status <env>` again to confirm its instances are ready.

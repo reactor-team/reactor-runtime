@@ -17,7 +17,7 @@ run, what a port must carry so that the platform's logs are enough to debug it, 
 | Session setup, live controls, where encoding happens | `port-on-reactor-app.md` §5 | none |
 | Warm-up covers every shape | `port-on-reactor-app.md` §6 | it is also the only run of the per-chunk code before a user (§2 below) |
 | Refusals, descriptions, moderation | `port-on-reactor-app.md` §7 and §8 | none |
-| The manifest | `port-on-reactor-app.md` §9 | a deploy ignores `model.version` and `model.resources`; the GPU is a deploy flag ([`reactor-yaml.md`](reactor-yaml.md)) |
+| The manifest | `port-on-reactor-app.md` §9 | the GPU, instance count and weights are environment settings, set with deploy flags ([`reactor-yaml.md`](reactor-yaml.md)) |
 | Runtime facts a port relies on | `port-on-reactor-app.md` §10 | none |
 | Multi-GPU | `port-on-reactor-app.md` §4 | the GPU count comes from `--gpu TYPExN`, not `model.resources.gpu.count`; the rest is in §4 below |
 | The served-model checklist | [`checklist.md`](../../port-model-e2e/references/checklist.md) | each check runs against the deployed environment through a session client (SKILL.md Phase 7) and the serve log, or goes on the list of decisions that never ran (§3) |
@@ -69,7 +69,7 @@ else:
     self.engine.start()
 ```
 
-- **`world_size` from the visible GPUs.** The runner never reads the GPU count from the platform. Deriving it from
+- **`world_size` from the visible GPUs.** The runner takes `world_size` from the caller. Deriving it from
   `torch.cuda.device_count()` lets one image run on 1 or N GPUs, and `reactor environment update <env> --gpu
   TYPExN` changes it with no build. `call_timeout` read from a variable changes the same way.
 - **Only paths and scalars in `load_kwargs`**, and only `generate()` and `reset()` cross the runner. Anything else
@@ -98,7 +98,7 @@ else:
   ```
 
   An error on one rank inside a chunk still becomes a `WorkerTimeout` after `call_timeout`.
-- **Ranks other than 0 log at WARNING and above only**, so their INFO lines never reach `reactor logs`. Log a
+- **Ranks other than 0 send WARNING and above to `reactor logs`.** Log a
   rank's load report, memory line and stuck-chunk timer at WARNING when `rank > 0`.
 - **`TORCH_DISTRIBUTED_DEBUG=DETAIL`** (`--var`) while bringing the port up: a mismatched collective then fails
   with each rank's shape instead of hanging. The messages are in
@@ -106,17 +106,16 @@ else:
 
 ## 5. Required logging: chunk time, stuck chunks, memory
 
-The platform shows an instance's phase and the lines your code logs. It does not show how long a chunk took,
-whether a chunk is stuck (it never finishes and never raises), or how much memory the process holds. Every port logs
-three things, so each of those shows in `reactor logs`. These are log lines in the model, not the runtime's `/metrics`
+Every port logs three things, so `reactor logs` shows how long each chunk took, where a chunk that keeps running is
+stuck, and how much memory the process holds. These are log lines in the model, not the runtime's `/metrics`
 ([`instrumenting-observability`](../../instrumenting-observability/SKILL.md) covers that). Python `logging` lines
 and `faulthandler`'s plain-text stderr both reach `reactor logs`.
 
-| What | Why: what the platform shows without it |
+| What | What it tells you |
 |---|---|
-| **(a) A timing line per chunk and per warm-up chunk**: generate seconds, frames, fps. In a session from `StepOutcome.elapsed` in `process_output()`; in warm-up from `time.perf_counter()` around the call | The runtime measures `elapsed` but does not log it. Without the line there is no way to tell whether the model keeps up with playout, or that chunk time grows as a cache fills |
-| **(b) A stuck-chunk timer** (a "watchdog"): a timer started before each chunk; if the chunk is still running when it fires, it prints every thread's stack, which names the line the code is stuck on, and fires again each interval until the chunk ends. In code: `faulthandler.dump_traceback_later(bound, repeat=True)` before `generate()` and before each warm-up chunk, cancelled after. The bound for warm-up chunk 0 is longer, because it compiles | A chunk that never finishes leaves the instance `in_session`, and the client may keep receiving frames: nothing on the platform or the client notices. A warm-up that never finishes leaves the instance in `loading` indefinitely (there is no startup timeout), holding its GPU, with no other log line. The stack is the only thing that names the line |
-| **(c) A memory line**: GPU allocated / reserved, host RSS of the container's memory limit (read from the cgroup), `/dev/shm` used of total. At a session's first chunk, every 10 chunks, and at session end | A leak shows as a number that rises line after line, before the crash. A host-memory kill leaves no traceback, and the limit is shown nowhere else; RSS against the limit in this line is the only trace |
+| **(a) A timing line per chunk and per warm-up chunk**: generate seconds, frames, fps. In a session from `StepOutcome.elapsed` in `process_output()`; in warm-up from `time.perf_counter()` around the call | whether the model keeps up with playout, and whether chunk time grows as a cache fills |
+| **(b) A stuck-chunk timer** (a "watchdog"): a timer started before each chunk; if the chunk is still running when it fires, it prints every thread's stack, which names the line the code is stuck on, and fires again each interval until the chunk ends. In code: `faulthandler.dump_traceback_later(bound, repeat=True)` before `generate()` and before each warm-up chunk, cancelled after. The bound for warm-up chunk 0 is longer, because it compiles | the line a chunk or a warm-up is on when it runs past the bound, repeated each interval while it keeps running |
+| **(c) A memory line**: GPU allocated / reserved, host RSS of the container's memory limit (read from the cgroup), `/dev/shm` used of total. At a session's first chunk, every 10 chunks, and at session end | memory that rises line after line before it runs out, and host memory against the container limit |
 
 The model half (it imports nothing from the runtime):
 
@@ -130,7 +129,7 @@ def chunk_line(label, seconds, frames):
     return f"{label}: generate {seconds:.2f} s, {frames} frames, {frames / max(seconds, 1e-9):.1f} fps"
 
 def host_limit():
-    # The container's host-memory limit, which Reactor sets and shows nowhere else.
+    # The container's host-memory limit, which Reactor sets.
     for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):  # cgroup v2, v1
         try:
             v = open(path).read().strip()
