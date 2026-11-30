@@ -170,7 +170,7 @@ Phase 0; pass them on the first deploy. Use `staging` (`reactor environment crea
 `production` already serves people. Later deploys keep the GPU, count, regions, variables and weights unless a flag
 names them.
 
-`reactor deploy` waits for the rollout. Watch the instances alongside it (`references/errors.md`, rule 6).
+`reactor deploy` waits for the rollout. Watch the instances alongside it (`references/errors.md`, rule 5).
 
 ## Phase 6: read errors and fix
 
