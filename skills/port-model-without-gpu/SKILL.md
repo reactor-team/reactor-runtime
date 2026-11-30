@@ -71,7 +71,7 @@ Every command and its flags: https://docs.reactor.inc/deploy/cli-reference/.
 | `references/port-additions.md` | Phase 2 | Where each part of the port is taught in `port-model-e2e`, and what the port adds without a GPU: debuggable failures, the list of decisions that never ran, multi-GPU, the required logging (chunk time, where a stuck chunk is stuck, memory) |
 | `references/reactor-yaml.md` | Phases 2, 5 | What `reactor.yaml` holds, what the environment holds, and the `reactor init` defaults to change |
 | `references/before-deploy.md` | Phase 3 | What can be checked by reading the workspace, before a deploy, and what each check catches; CUDA extensions |
-| `references/errors.md` | Phases 5-6 | The rules for reading a failure, and the messages that say something other than what happened |
+| `references/errors.md` | Phases 5-6 | The rules for reading a failure, and common failures with their fixes |
 
 ## Phases
 

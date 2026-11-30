@@ -102,7 +102,7 @@ else:
   rank's load report, memory line and stuck-chunk timer at WARNING when `rank > 0`.
 - **`TORCH_DISTRIBUTED_DEBUG=DETAIL`** (`--var`) while bringing the port up: a mismatched collective then fails
   with each rank's shape instead of hanging. The messages are in
-  [`errors.md`](errors.md), "Messages that do not say what happened".
+  [`errors.md`](errors.md), "Common failures and their fixes".
 
 ## 5. Required logging: chunk time, stuck chunks, memory
 
