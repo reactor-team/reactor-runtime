@@ -88,9 +88,9 @@ works, only slowly.
 A prebuilt wheel installed in a remote build without compiling (the build log shows
 `+ flash-attn==2.8.3+cu12torch2.8cxx11abitrue`) and loaded at run time: the serve log printed
 `attention backend: flash_attn_2=True flash_attn_3=False`. Log that line at start-up, because a source that falls
-back to SDPA when the import fails does so silently. On a 14B video DiT on one B200, warm-up chunks took 3.1–4.1 s
-with flash-attn and 3.1–4.1 s with PyTorch SDPA, so the extension cost a dependency and bought no measurable speed
-there. Measure before keeping one.
+back to SDPA when the import fails does so silently. An extension the source lists only for speed is a dependency the port can leave out:
+PyTorch SDPA computes the same attention (close, not bit-equal; put it on the
+list of decisions that never ran), and speed is not part of porting.
 
 If the extension is optional in the source, keep a fallback (for example PyTorch SDPA) and log which path the
 model took at load, so the serve log says which kernel ran.

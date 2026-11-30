@@ -98,14 +98,11 @@ curl -sS -H @<(auth) "$S/accounts/$ACCOUNT_ID/accelerators" | jq -c '.accelerato
   account's grants. `reactor gpu list` and `reactor region list` list what the platform supports, not what the
   account holds. `held` counts GPUs your running environments hold, including one you are about to replace.
 
-**Choose the GPU count from memory first.** Add up, in the serving dtype, the main network, the text encoder,
-the VAE, and the caches a rollout grows (KV cache, feature caches). Start with the fewest GPUs that hold that with
-room to spare. A 14B video model whose source shows only an 8-GPU command served on one B200 (bf16 network 37 GB,
-text encoder 11 GB, cache ~23 GB; 77.6 GiB allocated after warm-up).
-
-**Add GPUs for speed when the source has a sequence-parallel path.** The same 14B port on 2 RTX 6000 Pro, reusing
-the source's sequence-parallel attention with one rank per GPU, ran a 16-frame chunk in 4.8-5.5 s against
-7.4-8.7 s on one: 1.55x. Real time is otherwise a later optimisation; the per-chunk timing line shows where you are.
+**Choose the GPU count by whether the model fits.** Add up, in the serving dtype, the main network, the text
+encoder, the VAE, and the caches a rollout grows (KV cache, feature caches). Start with the fewest GPUs that hold that
+with room to spare; a source's own command often uses more GPUs than the model needs. Use more than one only when it
+does not fit on one, and then split it with the source's own parallel path (`port-additions.md` §4). After the first
+deploy, the memory line logged after warm-up shows how close the estimate was.
 
 **Placement.** An account's N GPUs may sit on different machines. A 1xN instance then waits in `pending` with
 `waiting_for_capacity` and "No node has N free <GPU> in <region>", indefinitely, while the quota stays held. No
@@ -221,8 +218,7 @@ curl -sS -X POST "$S/tokens" -H @<(auth) -H 'Content-Type: application/json' -d 
 Write the client for the model's own commands with the public Python SDK (`pip install reactor-sdk numpy`): connect
 with the token, upload the first-frame input if the model takes one, send the source's example inputs, record the
 video track for a fixed time after the first frame, and keep every message the model sends. Record: connect time,
-start to first frame, frames received and their size, frames per second. A working 1.3B video model on one B200
-connected in about 2 s and sent its first frame about 1 s after `start`.
+start to first frame, frames received and their size, frames per second.
 
 Where the SDK differs from its reference pages (measured with reactor-sdk 1.15.0):
 
