@@ -43,9 +43,9 @@ does (below).
   tests/                # GPU-free tests
 ```
 
-## 1. Vendor the source whole, then edit in place
+## 1. Pin the complete source
 
-Copy the research repo into the model directory **whole**, at the exact commit
+For a standalone port, copy the research repo into the model directory **whole**, at the exact commit
 Phase 2 recorded plus the Phase 3 refactor commits when there were any, with
 its licence file. Edit it in place and keep the edits
 small enough to read as a diff against that commit. Do not cherry-pick the
@@ -53,7 +53,11 @@ modules the example imports: research code reaches helpers through dynamic
 imports, config-named classes and relative paths, and a partial copy fails at
 the first code path the example did not exercise.
 
-The model half wraps the vendored code. It imports nothing from
+For a Cookbook contribution, check out the pinned source in `build.run` and put edits to upstream
+modules in `upstream_patched/`. Follow the [Cookbook authoring guidelines](https://github.com/reactor-team/reactor-cookbook/blob/main/GUIDELINES.md)
+for loading and verifying those modules.
+
+The model half wraps the pinned source. It imports nothing from
 `reactor_runtime`, so the replay driver and the unit tests can construct it
 without a server.
 
@@ -166,6 +170,9 @@ pattern). Live controls ride every step input.
   session itself ends, its connections are torn down without `@disconnected` (see that
   decorator's docstring), so the counter never returns to zero and the next session
   runs on the last one's state.
+- **A scene reset invalidates in-flight chunks.** If a reset or new anchor can arrive during
+  generation, carry the scene ID from the step input into its result. Check it in `process_output()`
+  before publishing frames, counters, or completion events. Test a reset while a chunk is in flight.
 
 ## 6. Warm-up covers every shape a client can produce
 

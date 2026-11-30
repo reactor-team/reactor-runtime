@@ -181,15 +181,16 @@ names the limit of the place the model will be deployed, serve under that same l
 `not checked`, with that reason, and the peak is still reported. Do this after C3.
 
 **C5. Memory converges as sessions accumulate, on the GPU and the host alike.** Run twenty or more
-sessions back to back. In each, a client connects, receives output and disconnects. At every session
-end, sample:
+sessions back to back. In each, a client connects, receives output and disconnects. Wait for session
+cleanup to finish (`/health` returns `state: available`) before taking each sample:
 - GPU memory per device;
 - host RSS of every process;
 - `/dev/shm` used bytes inside the container (`df -B1 /dev/shm`).
 
-Each series must settle to a constant level. A rising floor or a steady climb fails. When one grows,
-force `gc.collect()` and sample again. Memory that comes back was held by a reference cycle; memory
-that stays is held by a live reference, and a referrer dump names the holder.
+Each series must settle to a constant level. A rising floor or a steady climb fails. When device
+usage grows, record memory per PID and distinguish live tensor allocations from caching allocator
+reservations. For growing live allocations, force `gc.collect()` and sample again. Inspect referrers
+for live objects that remain.
 
 **C6. Pinned host memory is bounded and recorded.** Record each process's page-locked total after
 warm-up and after a full session, and name what holds it. **Pass:** the total is flat across
