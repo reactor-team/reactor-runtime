@@ -1,6 +1,6 @@
 ---
 name: port-model-e2e
-description: "Port an autoregressive video or world model from a research repository and checkpoint to Reactor. Record the native baseline, serve one chunk per ReactorApp step, replay the baseline against the port, and verify the streaming model and its play page."
+description: "Port a research video model that has never run on Reactor, end to end, on one GPU node; written for chunk-by-chunk models (prompt-driven streams, action-driven world models, video-to-video). Given a code repository and a checkpoint (a Hugging Face repo or a local directory), run the repository's own example in a container you built, record it as a baseline, refactor it into a chunk stream when the source plans a whole video at once, port the model to a ReactorApp on the latest reactor-runtime, replay the baseline on the port and prove the two agree, serve the port on the node, hold it to the served-model checklist, and build a local play page for it with the baseline's examples. Asks a few questions once at the start, runs to the end without stopping, then offers to contribute the port to the Reactor Cookbook. Use when asked to port, bring up, or make playable a model from a research repo or a Hugging Face link."
 ---
 
 # Porting a research model, end to end
@@ -17,8 +17,7 @@ description: "Port an autoregressive video or world model from a research reposi
 
 ## What this skill covers well
 
-This skill covers autoregressive video models that serve one chunk per step. It supports three
-kinds of stream.
+Video models that generate chunk by chunk, of three kinds:
 
 - **Prompt-driven streams**: text, optionally a first frame; the prompt can change mid-stream.
 - **Action-driven world models**: text and a first frame, then actions applied chunk by chunk.
@@ -26,6 +25,11 @@ kinds of stream.
   look, a click on a point of the frame, or a drag with one or several points.
 - **Video-to-video**: a video comes in, with a prompt or references, and each output chunk rewrites
   the matching input chunk.
+
+A model that is bidirectional over a whole clip (every frame attends to every other, so it cannot
+become a chunk stream) is outside this skill: Phase 0 recognises it, and the run stops and reports.
+Other kinds of model are not covered by its guidance: the phases still apply, but the baseline schedule, the replay comparison and the
+checklist are written for video, and the report says so.
 
 ## Inputs
 
@@ -183,10 +187,14 @@ comparison; Phase 6 a served model; Phase 7 a table; Phase 8 a page and its addr
   default that can be older than the latest release, so replace it. Upgrade the Reactor CLI
   (`reactor upgrade`) and record `reactor version`. Every other file of this skill refers here for
   the pin.
-- **The step shape.** Read the source's inference entry point and identify how it generates an
-  output chunk from the current input and accumulated state. For video-to-video, also identify
-  the corresponding input chunk. This sets the [baseline input schedule](references/baseline-and-replay.md).
-  If the source wraps its autoregressive loop in an offline run, expose one chunk per call in Phase 3.
+- **The step shape.** Read the source's inference entry point and name what one step of the port
+  will be: a chunk of a continuous stream, or a chunk of output per chunk of an input video. The
+  step shape decides the baseline's
+  input schedule ([baseline-and-replay.md](references/baseline-and-replay.md)) and whether Phase 3
+  has work to do: a source that plans a whole video in advance but is causal (later frames see only
+  earlier ones) becomes a chunk stream there. A model
+  that is bidirectional over a whole clip (every frame attends to every other, so it cannot become
+  a chunk stream) is outside this skill: stop and report it ("When a phase cannot finish").
 - **The template.** `examples/waypoint` in this repository: a GPU model with Hugging Face weights, a
   `build:` block, and the application/model split. `examples/echo` is the reference for a stepped
   session.
@@ -297,7 +305,9 @@ than something to work around:
   operation is recorded as the floor and the run continues
   ([baseline-and-replay.md](references/baseline-and-replay.md) §2.1). A difference no operation
   accounts for leaves the baseline without an anchor: report what varies and stop.
-- **A chunk requires future input.** Report the dependency in the source and stop.
+- **The model is bidirectional over a whole clip.** Every frame of a clip attends to every other,
+  so it cannot become a chunk stream; each request would have to generate a whole clip. This skill
+  ports chunk-by-chunk models only: report the model, the evidence in its code, and stop.
 - **The node cannot run GPU containers.** Docker, BuildKit, the GPU driver or the NVIDIA container
   toolkit is missing, or the current user cannot reach the Docker daemon. Installing them needs
   root: report which check in Phase 0 failed, with its output, and stop.

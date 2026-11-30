@@ -19,8 +19,11 @@ The step loop needs the opposite. Each step generates one chunk, and it knows
 only the input that is current when that step starts. The user may change that
 input before the next chunk, and may stop at any time.
 
-**Scope.** Use this refactor for autoregressive text-driven streams, action-driven worlds,
-and video-to-video streams. Each step produces one chunk.
+**Scope.** This applies when one step of the port is a chunk of a stream:
+text-driven streams, action-driven worlds, video-to-video. A model whose step is
+one clip per request because it is bidirectional over the whole clip cannot
+become a chunk stream; this skill does not port it (SKILL.md, "When a phase
+cannot finish").
 
 ## The target shape
 
