@@ -74,12 +74,12 @@ done
 | You see | Cause | What to do |
 |---|---|---|
 | `crash_loop`, the log ends at a load step, the memory line near the host limit | the load's peak host memory is over the container limit | load shards one at a time straight to the GPU, `safetensors` with `device="cuda"`, `mmap=True` for `torch.load` |
-| `load_failed` with `CUDA out of memory` | the model and its caches do not fit the GPU at the largest input | more GPUs per instance (`port-additions.md` §4), lower precision, or a smaller cache |
+| `load_failed` with `CUDA out of memory` | the model and its caches do not fit the GPU at the largest input | more GPUs per instance (a new GPU count, SKILL.md Phase 0), lower precision, or a smaller cache |
 | `loading` well past the expected warm-up | warm-up is stuck | read the stuck-chunk stack in the serve log; scale to 0 meanwhile |
 | `pending`, `waiting_for_capacity`, "No node has N free <GPU> in <region>" | no machine has N free GPUs of that type in the region | fewer GPUs per instance, or another type (`reactor environment update <env> --gpu …`) |
 | `[Errno 28] No space left on device` | `/dev/shm` is full | keep large tensors out of shared memory and remove what you write there; the memory line shows `/dev/shm` use |
 | Multi-GPU: `WorkerTimeout: generate: no answer from every rank within …` | a rank skipped or reordered a collective, or a rank failed inside the chunk | set `TORCH_DISTRIBUTED_DEBUG=DETAIL` (`--var`): a mismatched collective then fails with each rank's shape. Set `call_timeout` above the slowest normal step |
-| Multi-GPU: load waits with no error | one rank failed before a collective and the others wait in it | make every rank fail together at load (`port-additions.md` §4); ranks other than 0 log at WARNING and above |
+| Multi-GPU: load waits with no error | one rank failed before a collective and the others wait in it | make every rank fail together at load ([`port-on-reactor-app.md`](../../port-model-e2e/references/port-on-reactor-app.md) §4); ranks other than 0 log at WARNING and above |
 
 ## Changing an environment without a build
 

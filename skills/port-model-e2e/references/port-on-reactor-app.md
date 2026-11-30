@@ -122,8 +122,60 @@ it on every rank with `reactor_runtime.distributed.DistributedRunner`
 `start_timeout` (default 3600 s) for every rank to load, and each `generate()`
 or `reset()` call may take up to `call_timeout` (default 30 s), as
 `reactor_runtime.distributed.DistributedRunner`'s docstring states. Set `call_timeout` above
-the slowest step the model ever takes, first step included. The GPU count is
-`model.resources.gpu.count` in `reactor.yaml`.
+the slowest step the model ever takes, first step included.
+
+```python
+# in the application's load()
+self.engine = DistributedRunner(Engine, world_size=cfg["world_size"],
+    load_kwargs={"config_path": str(config_path), "weights_root": str(get_weights_path())},
+    call_timeout=cfg["call_timeout_s"])
+self.engine.start()
+```
+
+- **The GPU count is a decision of the port, written down once.** It is the
+  number of GPUs the model needs, chosen when the port is planned. Keep it in
+  the model's config and pass it as `world_size`; never derive it from the GPUs
+  the machine shows. The deployment must give exactly that many: set
+  `model.resources.gpu.count` in `reactor.yaml` to the same number. A rank raises
+  at start when fewer GPUs are visible than `world_size`; also raise in `load()`
+  when `torch.cuda.device_count()` differs from `world_size`, so a deployment that
+  disagrees with the port stops instead of running on a count nobody chose.
+- **Only paths and scalars in `load_kwargs`**, and only `generate()` and
+  `reset()` cross the runner. Anything else the application read from the
+  engine (an example input, a load report) moves into a torch-free helper, or
+  into a log line on each rank.
+- **Rank 0's result is the one returned.** When the ranks compute separate parts
+  of the output, rank 0's `generate()` collects them and returns the whole.
+- **Every rank sees identical inputs.** Resolve a random seed (`-1`) once in the
+  application and pass the number in the input; then rank 0 draws each random
+  tensor and broadcasts it, or every rank seeds the same generator. Randomness
+  drawn per rank makes the ranks diverge with no error.
+- **Warm-up runs on every rank in lockstep**, since the collectives are inside
+  the step.
+- **Every rank fails together at load.** If one rank raises while another
+  already waits in a collective, the waiting rank hangs until NCCL's own
+  timeout. Agree before the first collective of warm-up:
+
+  ```python
+  err = None
+  try:
+      self._load_weights(weights_root)
+  except Exception as e:                    # keep it; raise after every rank knows
+      err = e
+  flag = torch.tensor([1 if err else 0], device=self.device)
+  torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
+  if err: raise err
+  if flag.item(): raise RuntimeError(f"rank {self.rank}: another rank failed to load; see its traceback")
+  ```
+
+  An error on one rank inside a step still becomes a `WorkerTimeout` after
+  `call_timeout`.
+- **Ranks other than 0 log at WARNING and above**, so N ranks do not write N
+  copies of every line. A line each rank must show (its load report, its memory
+  use) is logged at WARNING when `rank > 0`.
+- **`TORCH_DISTRIBUTED_DEBUG=DETAIL`** in the environment while bringing the
+  port up: a mismatched collective then fails with each rank's shape instead of
+  hanging.
 
 ## 5. Session setup, live controls, and where encoding happens
 

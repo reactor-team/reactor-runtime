@@ -19,7 +19,7 @@ run, what a port must carry so that the platform's logs are enough to debug it, 
 | Refusals, descriptions, moderation | `port-on-reactor-app.md` §7 and §8 | none |
 | The manifest | `port-on-reactor-app.md` §9 | the GPU, instance count and weights are environment settings, set with deploy flags ([`reactor-yaml.md`](reactor-yaml.md)) |
 | Runtime facts a port relies on | `port-on-reactor-app.md` §10 | none |
-| Multi-GPU | `port-on-reactor-app.md` §4 | the GPU count comes from `--gpu TYPExN`, not `model.resources.gpu.count`; the rest is in §4 below |
+| Multi-GPU | `port-on-reactor-app.md` §4 | the GPUs come from the environment's `--gpu TYPExN`, set to the port's `world_size` (§4 below) |
 | The served-model checklist | [`checklist.md`](../../port-model-e2e/references/checklist.md) | each check runs against the deployed environment through a session client (SKILL.md Phase 7) and the serve log, or goes on the list of decisions that never ran (§3) |
 
 ## 2. Make the platform's answer enough to debug from
@@ -53,56 +53,10 @@ frontend knows what to check:
 
 ## 4. Multi-GPU
 
-When to add GPUs, and how many, is SKILL.md Phase 0. The runner itself is
-`reactor_runtime.distributed.DistributedRunner` (`port-on-reactor-app.md` §4 and its docstring). What a port adds:
-
-```python
-# in the application's load()
-import torch
-world_size = torch.cuda.device_count()    # the GPUs the environment gives this instance
-if world_size == 1:
-    self.engine = Engine(); self.engine.load(config_path, get_weights_path())
-else:
-    self.engine = DistributedRunner(Engine, world_size=world_size,
-        load_kwargs={"config_path": str(config_path), "weights_root": str(get_weights_path())},
-        call_timeout=float(os.environ.get("PORT_CALL_TIMEOUT_S", "120")))
-    self.engine.start()
-```
-
-- **`world_size` from the visible GPUs.** The runner takes `world_size` from the caller. Deriving it from
-  `torch.cuda.device_count()` lets one image run on 1 or N GPUs, and `reactor environment update <env> --gpu
-  TYPExN` changes it with no build. `call_timeout` read from a variable changes the same way.
-- **Only paths and scalars in `load_kwargs`**, and only `generate()` and `reset()` cross the runner. Anything else
-  the application read from the engine (an example input, a load report) moves into a torch-free helper, or into a
-  log line on each rank.
-- **Reuse the source's sequence-parallel path** (functions that patch attention or the forward); it decides how
-  the work splits, and is far less to prove than a new split. If ranks produce separate parts of the output,
-  gather them onto rank 0 inside `generate()`.
-- **Every rank sees identical inputs.** Resolve a random seed (`-1`) once in the application and pass the number
-  in the input; then rank 0 draws each random tensor and broadcasts it, or every rank seeds the same generator.
-  Randomness drawn per rank makes the ranks diverge with no error.
-- **Warm-up runs on every rank in lockstep**, since the collectives are inside the chunk.
-- **Every rank fails together at load.** If one rank raises while another already waits in a collective, the
-  waiting rank hangs until NCCL's own timeout. Agree before the first collective of warm-up:
-
-  ```python
-  err = None
-  try:
-      self._load_weights(weights_root)
-  except Exception as e:                    # keep it; raise after every rank knows
-      err = e
-  flag = torch.tensor([1 if err else 0], device=self.device)
-  torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
-  if err: raise err
-  if flag.item(): raise RuntimeError(f"rank {self.rank}: another rank failed to load; see its traceback")
-  ```
-
-  An error on one rank inside a chunk still becomes a `WorkerTimeout` after `call_timeout`.
-- **Ranks other than 0 send WARNING and above to `reactor logs`.** Log a
-  rank's load report, memory line and stuck-chunk timer at WARNING when `rank > 0`.
-- **`TORCH_DISTRIBUTED_DEBUG=DETAIL`** (`--var`) while bringing the port up: a mismatched collective then fails
-  with each rank's shape instead of hanging. The messages are in
-  [`errors.md`](errors.md), "Common failures and their fixes".
+Everything a multi-GPU port needs is in `port-on-reactor-app.md` §4. On the platform, the GPUs an instance gets are
+the environment's `--gpu TYPExN`, not `model.resources.gpu.count`: set N to the `world_size` in the model's config, so
+the check in `load()` passes. Set `TORCH_DISTRIBUTED_DEBUG=DETAIL` with `--var` while bringing the port up, and remove
+it once the port serves; both change with no build.
 
 ## 5. Required logging: chunk time, stuck chunks, memory
 
@@ -194,7 +148,7 @@ Reset the chunk counter in `@session_started`, and log a memory line in `@sessio
 
 **On multi-GPU, the stuck-chunk timer and the memory line go inside `Engine.generate()`**, which runs in every rank's
 process. With a `DistributedRunner` the application process only waits on a queue, so a timer there prints a
-stack that names no rank and no line. Log both at WARNING on ranks other than 0 (§4).
+stack that names no rank and no line. Log both at WARNING on ranks other than 0 (`port-on-reactor-app.md` §4).
 
 Set the bounds once you have timings: the session bound above the slowest `elapsed_seconds`, the warm-up bound
 above warm-up chunk 0, changed with `--var` and no build. A dump is not an error by itself; it repeats every

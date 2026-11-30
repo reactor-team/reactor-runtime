@@ -111,7 +111,8 @@ curl -sS -H @<(auth) "$S/accounts/$ACCOUNT_ID/accelerators" | jq -c '.accelerato
 **Choose the GPU count by whether the model fits.** Add up, in the serving dtype, the main network, the text
 encoder, the VAE, and the caches a rollout grows (KV cache, feature caches). Start with the fewest GPUs that hold that
 with room to spare; a source's own command often uses more GPUs than the model needs. Use more than one only when it
-does not fit on one, and then split it with the source's own parallel path (`port-additions.md` §4). After the first
+does not fit on one (multi-GPU: `port-additions.md` §4). This number is the port's `world_size` and the
+environment's GPU count; it changes only by a new decision, never to match the GPUs available. After the first
 deploy, the memory line logged after warm-up shows how close the estimate was.
 
 **Placement.** An instance with N GPUs runs on one machine with N free GPUs of that type. If it stays in `pending`
