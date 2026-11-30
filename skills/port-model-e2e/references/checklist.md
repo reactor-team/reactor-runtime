@@ -59,8 +59,12 @@ limit, or several minutes for an endless model). On the same server, add the fir
 session. Keep the server log from start to finish.
 
 **Per-step time.** Record every step's generation time from `StepOutcome.elapsed` (the wall-clock
-seconds `generate()` took), which `process_output()` receives; in a stepped session each step's
-result carries it as `elapsed_seconds`. The slowest step and any stall are read from these. The fps a viewer actually received, and the
+seconds `generate()` took). The runtime logs it for every step at DEBUG, one `step completed` record
+with the step's number as `step` and its time as `elapsed_seconds` (and `error` for a failed step),
+so the server log holds it with no code in the model once the model runs with
+`REACTOR_LOG_LEVEL=DEBUG` (`-e REACTOR_LOG_LEVEL=DEBUG` on a local server; on a deployed environment,
+`reactor environment update <env> --var REACTOR_LOG_LEVEL=DEBUG`, no rebuild). In a stepped session
+each step's result carries it as `elapsed_seconds` too. The slowest step and any stall are read from these. The fps a viewer actually received, and the
 longest gap between two frames, come from the runtime's own readings ([`serving.md`](serving.md) §3),
 which also say where the time went when delivery falls behind the step times. Add timers inside `generate()` only where
 one step needs splitting further, into denoise, decode and encode.
