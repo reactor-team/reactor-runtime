@@ -108,9 +108,7 @@ else:
 
 With `REACTOR_LOG_LEVEL=DEBUG` (`reactor environment update <env> --var REACTOR_LOG_LEVEL=DEBUG`, no build), the
 runtime logs one `step completed` record per session step, with `step` and `elapsed_seconds` (and `error` on a
-failed step). The record comes with
-[reactor-runtime#425](https://github.com/reactor-team/reactor-runtime/pull/425); on a runtime release without it, log each
-session step's `StepOutcome.elapsed` from `process_output()` the same way as the warm-up timing line. Every port adds three things, so `reactor logs` also shows each warm-up chunk's time, where a chunk that
+failed step). Every port adds three things, so `reactor logs` also shows each warm-up chunk's time, where a chunk that
 keeps running is stuck, and how much memory the process holds. These are log lines in the model, not the runtime's `/metrics`
 ([`instrumenting-observability`](../../instrumenting-observability/SKILL.md) covers that). Python `logging` lines
 and `faulthandler`'s plain-text stderr both reach `reactor logs`.

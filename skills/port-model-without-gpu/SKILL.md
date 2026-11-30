@@ -215,9 +215,7 @@ curl -sS -X POST "$S/tokens" -H @<(auth) -H 'Content-Type: application/json' -d 
     "constraints": {"max_sessions": 2, "max_session_duration_seconds": 1800}}]}' | jq -r .jwt
 ```
 
-Write the client for the model's own commands with the public Python SDK (`pip install "reactor-sdk[numpy]"`; the
-`numpy` extra comes with [reactor-client-sdks#352](https://github.com/reactor-team/reactor-client-sdks/pull/352), and an
-SDK release without it takes `pip install reactor-sdk numpy`): connect
+Write the client for the model's own commands with the public Python SDK (`pip install "reactor-sdk[numpy]"`): connect
 with the token, upload the first-frame input if the model takes one, send the source's example inputs, record the
 video track for a fixed time after the first frame, and keep every message the model sends. Record: connect time,
 start to first frame, frames received and their size, frames per second.
