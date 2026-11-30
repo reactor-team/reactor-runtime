@@ -68,7 +68,7 @@ vendored repo (papers, demo videos, notebooks) and the weights in `.dockerignore
 
 Dependency pins in the source that conflict with the runtime's own requirements fail the build (for example a
 source pin `numpy<2` against a runtime that needs `numpy>=2.1`). Resolve them now: drop or relax the source pin,
-and record the change as unproven. `requirements.txt` never lists `reactor-runtime`.
+and record the change as untested (`port-additions.md` §3). `requirements.txt` never lists `reactor-runtime`.
 
 ## CUDA extensions (flash-attn and similar)
 

@@ -1,6 +1,6 @@
 ---
 name: port-model-without-gpu
-description: "Port a research model to Reactor and get it serving on the platform, with the platform as the place the code runs and is tested: for anyone with no GPU, or none like the platform's GPUs. The porting itself (the ReactorApp, the application/model split, commands, weights, chunk streaming, warm-up) is taught by port-model-e2e and read from there; this skill is the loop around it - an account and GPU-allocation check, local checks without a GPU (lint, an import test in the built image, a CPU shape smoke run), one `reactor deploy <environment>` with the project + environment CLI (v1.20261124 or later) that builds remotely and rolls out with the weights (a local folder or a pinned public `hf://` repo), every error read from `reactor environment instances` and `reactor logs`, and a fix. Choices no run has checked are listed for the person who plays the model. Every port logs a timing line per chunk, a stall watchdog and a resource line, so hangs, slow chunks and leaks show in the serve log. Covers multi-GPU ports. Use when someone says \"port this model but I have no GPU\", \"build and serve it remotely\", \"port without a local GPU\", or when the porting machine has no CUDA device. For porting and testing on a GPU node of your own, use port-model-e2e; not for speeding up an already-served model, and not for the older model + release CLI (`reactor model publish`). Status: experimental."
+description: "Port a research model to Reactor and get it serving on the platform, with the platform as the place the code runs and is tested: for anyone with no GPU, or none like the platform's GPUs. The porting itself (the ReactorApp, the application/model split, commands, weights, chunk streaming, warm-up) is taught by port-model-e2e and read from there; this skill is the loop around it - an account and GPU-allocation check, local checks without a GPU (lint, an import test in the built image, a CPU shape smoke run), one `reactor deploy <environment>` with the project + environment CLI (v1.20261124 or later) that builds remotely and rolls out with the weights (a local folder or a pinned public `hf://` repo), every error read from `reactor environment instances` and `reactor logs`, and a fix. The port writes down every decision it made that never ran (a camera speed, a crop size, the noise order, a swapped attention kernel), so the person who tests the model by hand knows what to check. Every port also logs how long each chunk took, prints where the code is stuck when a chunk runs too long, and logs memory use against its limits, so a stuck chunk, a slow chunk or growing memory shows in `reactor logs`. Covers multi-GPU ports. Use when someone says \"port this model but I have no GPU\", \"build and serve it remotely\", \"port without a local GPU\", or when the porting machine has no CUDA device. For porting and testing on a GPU node of your own, use port-model-e2e; not for speeding up an already-served model, and not for the older model + release CLI (`reactor model publish`). Status: experimental."
 ---
 
 # Port a model without a local GPU
@@ -12,7 +12,7 @@ description: "Port a research model to Reactor and get it serving on the platfor
 | You have | a GPU node you can run containers on | no GPU, or none like the platform's |
 | The loop | run the source's example as a baseline, port, replay the baseline on the port, serve on the node | local static checks → `reactor deploy` → read `reactor environment instances` / `reactor logs` → fix |
 | Where the code is tested | on your node | on the platform, on the GPU the model will serve on |
-| Where it ends | served on the node, with a local play page | an environment of a project on the platform, `ready`, played from a frontend |
+| Where it ends | served on the node, with a local play page | an environment of a project on the platform, `ready`, tested by hand from a frontend |
 
 Use this skill when the model is meant to serve on the platform and you have no GPU like its GPUs at hand: no GPU at
 all, or a local one of another type or size. Every run happens on the hardware the model will serve on. Use
@@ -57,7 +57,7 @@ In CLI v1.20261124.15, `--help` on a two-word command (`reactor environment upda
 
 | File | Used in | What it is |
 |---|---|---|
-| `references/port-additions.md` | Phase 2 | Where each part of the port is taught in `port-model-e2e`, and what the port adds without a GPU: debuggable failures, the unproven list, multi-GPU facts from remote runs, required observability |
+| `references/port-additions.md` | Phase 2 | Where each part of the port is taught in `port-model-e2e`, and what the port adds without a GPU: debuggable failures, the list of decisions that never ran, multi-GPU facts from remote runs, the required logging (chunk time, where a stuck chunk is stuck, memory) |
 | `references/reactor-yaml.md` | Phases 2, 5 | The `reactor.yaml` fields that still apply, the scaffold defaults to change, which settings moved to the environment |
 | `references/local-checks.md` | Phase 3 | What can be checked without a GPU, and what each check catches; CUDA extensions |
 | `references/errors.md` | Phases 5-6 | Every failure seen so far, resource failures and hangs included: where its message appears, how long it takes, how to fix it; changing an environment without a build |
@@ -68,12 +68,12 @@ In CLI v1.20261124.15, `--help` on a two-word command (`reactor environment upda
 |---|---|---|
 | 0 | Account readiness, GPU count, placement | the account has an org slug and an allocation of the GPU type and count per instance |
 | 1 | Read the source against the weights directory | every file the code loads is found in the given weights directory |
-| 2 | Write the port | a workspace written to `port-model-e2e` Phase 4 plus `port-additions.md` (observability and the unproven list included), whose model reads only from the weights path; scaffold defaults fixed |
+| 2 | Write the port | a workspace written to `port-model-e2e` Phase 4 plus `port-additions.md` (the required logging and the list of decisions that never ran included), whose model reads only from the weights path; scaffold defaults fixed |
 | 3 | Local checks, no GPU | `references/local-checks.md`: validate, lint, import test, CPU shape smoke, build context, dependency pins |
 | 4 | Choose the weights source | a pinned `hf://…@<sha>` reference, or a pushed weight set with a tag |
 | 5 | Deploy | `reactor status <env>` `ready`, and the serve log shows the model loaded and a timing line per warm-up chunk |
 | 6 | Read errors and fix | (only when 5 fails) the same exit as Phase 5 |
-| 7 | Session check, then a person plays it | the session check receives frames; a person drives it from a frontend |
+| 7 | Session check, then a person tests it by hand | the session check receives frames; a person drives it from a frontend |
 
 ## Phase 0: account readiness, GPU count, placement
 
@@ -138,11 +138,12 @@ Four points decide how short Phases 5 and 6 are:
 - `load()` warms up at the largest input size, so a per-chunk bug or a GPU memory shortfall fails at deploy, not in
   a user's session.
 - Shape asserts at module boundaries, with the shapes in the message (`port-additions.md` §2).
-- **Observability, required** (`port-additions.md` §5): a timing line per chunk, a
-  stall watchdog around each chunk (inside every rank on multi-GPU), and a resource line.
+- **Required logging** (`port-additions.md` §5), because the platform reports none of it: how long each chunk took;
+  a timer around each chunk that prints the stack (the line the code is stuck on) when the chunk runs too long
+  (inside every rank on multi-GPU); and memory use (GPU, host memory against the container limit, `/dev/shm`).
 
-Keep a list of the choices the port made that no run has checked (`port-additions.md` §3), so the person who plays
-the model knows what to look at.
+Write down every decision the port made that never ran (`port-additions.md` §3), so the person who tests the model
+by hand knows what to check.
 
 ## Phase 3: local checks, no GPU
 
@@ -184,7 +185,7 @@ weights unless a flag names them.
 `reactor deploy` waits for the rollout. Whether it returns promptly on a load failure is unverified, so watch the
 instances as well (`references/errors.md`, Watching instances). A failed start showed about 2-3 min after the
 image was ready, as phase `failed` with REASON `load_failed`. Two states never end on their own: `loading` past
-your warm-up time (no startup timeout exists; read the watchdog's stack dumps) and `pending` with
+your warm-up time (no startup timeout exists; read the stack the stuck-chunk timer prints) and `pending` with
 `waiting_for_capacity`.
 
 ## Phase 6: read errors and fix
@@ -204,7 +205,7 @@ everything it implies before rebuilding. Phase 3's import test and smoke run cat
 For every log you act on, record the command, when the action started and when the log arrived, whether the
 log alone said what was wrong and where, and what you had to guess.
 
-## Phase 7: session check, then a person plays it
+## Phase 7: session check, then a person tests it by hand
 
 A client needs a short-lived session token scoped to the model, minted with the API key (sent as a header, as in
 Phase 0). `<org>/<name>` is production; `<org>/<name>:<environment>` names another environment:
@@ -234,7 +235,7 @@ Where the SDK differs from its reference pages (measured with reactor-sdk 1.15.0
 Read the serve log's timing lines for the session too: frames per second at the client is the playout rate; the
 generate time per chunk says whether the model keeps up.
 
-Then a person plays it from a frontend built on the JS SDK, its controls generated from the served schema as
+Then a person tests it by hand from a frontend built on the JS SDK, its controls generated from the served schema as
 [`play-page.md`](../port-model-e2e/references/play-page.md) §1 describes.
 Before handing a link out, run `reactor status <env>` again: a deployed model was once found at 0 instances two
 days later with no reason recorded.
