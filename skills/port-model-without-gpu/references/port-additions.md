@@ -19,7 +19,7 @@ run, what a port must carry so that the platform's logs are enough to debug it, 
 | Refusals, descriptions, moderation | `port-on-reactor-app.md` §7 and §8 | none |
 | The manifest | `port-on-reactor-app.md` §9 | the GPU, instance count and weights are environment settings, set with deploy flags ([`reactor-yaml.md`](reactor-yaml.md)) |
 | Runtime facts a port relies on | `port-on-reactor-app.md` §10 | none |
-| Multi-GPU | `port-on-reactor-app.md` §4 | the GPUs come from the environment's `--gpu TYPExN`, set to the port's `world_size` (§4 below) |
+| Multi-GPU | `port-on-reactor-app.md` §4 | the GPUs come from the environment's `--gpu TYPExN`, at least the port's `world_size` (§4 below) |
 | The served-model checklist | [`checklist.md`](../../port-model-e2e/references/checklist.md) | each check runs against the deployed environment through a session client (SKILL.md Phase 7) and the serve log, or goes on the list of decisions that never ran (§3) |
 
 ## 2. Make the platform's answer enough to debug from
@@ -54,8 +54,8 @@ frontend knows what to check:
 ## 4. Multi-GPU
 
 Everything a multi-GPU port needs is in `port-on-reactor-app.md` §4. On the platform, the GPUs an instance gets are
-the environment's `--gpu TYPExN`, not `model.resources.gpu.count`: set N to the `world_size` in the model's config, so
-the check in `load()` passes. Set `TORCH_DISTRIBUTED_DEBUG=DETAIL` with `--var` while bringing the port up, and remove
+the environment's `--gpu TYPExN`, not `model.resources.gpu.count`: set N to at least the `world_size` in the model's
+config. Set `TORCH_DISTRIBUTED_DEBUG=DETAIL` with `--var` while bringing the port up, and remove
 it once the port serves; both change with no build.
 
 ## 5. Required logging: chunk time, stuck chunks, memory
