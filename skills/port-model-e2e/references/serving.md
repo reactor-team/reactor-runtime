@@ -114,7 +114,7 @@ from two places:
 
 | Number | Used for | Where it comes from |
 |---|---|---|
-| Every step's generation time | the slowest step and any stall (checklist A1); generation fps, steady and lowest, set against the trained fps (the report) | `StepOutcome.elapsed`, which the runtime logs per step as `step completed` with `step` and `elapsed_seconds` ([`checklist.md`](checklist.md) §1) |
+| Every step's generation time | the slowest step and any stall (checklist A1); generation fps, steady and lowest, set against the trained fps (the report) | `StepOutcome.elapsed`, which the runtime logs per step at DEBUG as `step completed` with `step` and `elapsed_seconds`; serve with `REACTOR_LOG_LEVEL=DEBUG` to see it ([`checklist.md`](checklist.md) §1) |
 | How each step's time splits between the model (`generate`) and the application code around it (`process_input`, `process_output`), and how long the loop waited for input (`input_wait`) | whether the application half is eating the budget: decoding an upload, copying frames on the host (checklist B1, B3) | `runtime_stats` |
 | The fps actually delivered, and the longest gap between two frames a viewer received | whether a viewer would see a stall the step times do not show (pacing, a slow send) | `runtime_stats` |
 | Input frames dropped | a model that reads a video in and falls behind it | `runtime_stats` |

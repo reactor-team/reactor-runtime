@@ -2046,7 +2046,7 @@ def _step_records(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
             if value is not None
         }
         for record in caplog.records
-        if record.getMessage() == "step completed" and record.levelno == logging.INFO
+        if record.getMessage() == "step completed" and record.levelno == logging.DEBUG
     ]
 
 
@@ -2054,7 +2054,7 @@ async def test_each_reported_step_is_logged_with_its_number_and_time(
     started_runner: Runner, caplog: pytest.LogCaptureFixture
 ) -> None:
     started_runner.start_session({})
-    with caplog.at_level(logging.INFO, logger="reactor_runtime.runner.runner"):
+    with caplog.at_level(logging.DEBUG, logger="reactor_runtime.runner.runner"):
         started_runner._record_step(
             CompletedStep(bundle=None, elapsed=0.25, session=started_runner._sessions_posted)
         )
@@ -2077,10 +2077,22 @@ async def test_a_step_reported_without_a_time_is_logged_without_one(
     started_runner: Runner, caplog: pytest.LogCaptureFixture
 ) -> None:
     started_runner.start_session({})
-    with caplog.at_level(logging.INFO, logger="reactor_runtime.runner.runner"):
+    with caplog.at_level(logging.DEBUG, logger="reactor_runtime.runner.runner"):
         started_runner._record_step(_step(started_runner))
 
     assert _step_records(caplog) == [{"step": 1}]
+
+
+async def test_a_step_is_not_logged_at_info(
+    started_runner: Runner, caplog: pytest.LogCaptureFixture
+) -> None:
+    started_runner.start_session({})
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.runner.runner"):
+        started_runner._record_step(
+            CompletedStep(bundle=None, elapsed=0.25, session=started_runner._sessions_posted)
+        )
+
+    assert not [record for record in caplog.records if record.getMessage() == "step completed"]
 
 
 async def test_step_numbers_start_over_with_each_session(started_runner: Runner) -> None:

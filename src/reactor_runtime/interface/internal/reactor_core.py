@@ -486,10 +486,11 @@ class ReactorCore:
         its own ``run()`` calls it each time it finishes a unit of work, for
         example a built clip. The runtime counts each report against the
         session's step limit and, when the model's manifest turns step results
-        on, saves it. It also logs each report once at INFO as ``step
+        on, saves it. It also logs each report once at DEBUG as ``step
         completed``, with the step's number in the session as ``step``, its
         ``elapsed`` as ``elapsed_seconds`` when set, and its ``error`` when the
-        step failed. The output is handed over as it is, so a model must not
+        step failed; the record shows when the process runs with
+        ``REACTOR_LOG_LEVEL=DEBUG``. The output is handed over as it is, so a model must not
         change its arrays after reporting them.
 
         Each :class:`LocalFile` in ``step.files`` is copied before this call
