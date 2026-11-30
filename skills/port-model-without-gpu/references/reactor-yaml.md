@@ -50,7 +50,6 @@ weights go on the environment with the flags above.
 
 | Item | Set it to |
 |---|---|
-| `build.runtime_version` | the current release from https://docs.reactor.inc/deploy/development/changelog |
 | `build.cuda_version` | uncommented, the version the source's torch build needs |
 | the sample `weights/` folder and `runtime.weights_path` | removed; a deploy takes the weights from `--weights` |
 | the GPU and region | `--gpu` and `--require-regions` from Phase 0, on the first deploy |

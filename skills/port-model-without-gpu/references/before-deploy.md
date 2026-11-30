@@ -8,9 +8,8 @@ failure that would otherwise cost a whole deploy.
 |---|---|---|
 | `reactor validate` | reactor.yaml schema and structure, offline | anything in Python, including the `runtime.import` names |
 | `ruff check --select F` (reads the code, runs none of it) | syntax errors, undefined names (F821), unused or missing imports, a name used before assignment | a module missing from the image, shape errors |
-| Build context count | the remote build's size limits | |
 | Dependency pins against the runtime's | a pin that will fail the remote build's resolution | |
-| `reactor deploy <env> --dry-run` | project resolution, the GPU, region and weights flags as the CLI reads them | whether capacity is free |
+| `reactor deploy <env> --dry-run` | project resolution, the GPU, region and weights flags as the CLI reads them, and the build context against the remote build's size limits | whether capacity is free |
 
 Everything else (an import error, a shape mismatch, GPU memory, numerics) is found by the first deploy: `load()`
 warms up at the largest input size, so a bug in the per-chunk code fails there with its traceback
@@ -27,8 +26,8 @@ covers every branch, including those the warm-up does not run.
 
 ## Build context
 
-Keep the workspace within the remote build's size limits (number of files, size per file, total size). Count it
-(`find . -type f | wc -l`, `du -sh .`) and put large non-code files of a vendored repo (papers, demo videos,
+The remote build takes a workspace within its size limits (number of files, size per file, total size); `--dry-run`
+reports a file or a count past them. Put large non-code files of a vendored repo (papers, demo videos,
 notebooks) and the weights in `.dockerignore`.
 
 ## Dependency pins

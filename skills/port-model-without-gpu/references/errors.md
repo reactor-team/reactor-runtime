@@ -11,7 +11,7 @@
 | Deploy result | the same command, after the build | the plan against the account's allocation and regions; the rollout |
 | Environment status | `reactor status <env>` | the revision's state (`deploying`, `ready`, `degraded`, `failed`, `stopped`) and instances by phase per region. `--wait-for ready --timeout <t>` exits non-zero if the revision fails |
 | Instance table | `reactor environment instances <env>` | each instance from the platform's side: PHASE, time in it, RESTARTS, REASON, a one-line MESSAGE |
-| Serve log | `reactor logs <env> --since 30m --raw` (`--follow` to tail) | what the model process printed: the runtime's JSON records, the full traceback in `exc_info`, the port's timing lines, memory lines and stuck-chunk stacks (`port-additions.md` §5) |
+| Serve log | `reactor logs <env> --since 30m --raw` (`--follow` to tail) | what the model process printed: the runtime's JSON records, the full traceback in `exc_info`, the runtime's `step completed` records, the port's warm-up timing lines, memory lines and stuck-chunk stacks (`port-additions.md` §5) |
 | Session log | `reactor logs --session <session-id>` | one session's records |
 | Revisions | `reactor environment history <env>`, `reactor environment show <env> [-o json]` | what each revision deployed: image and weights digests, GPU, variables |
 | Client messages | the client's `message` / `error` events | command refusals, the model's own messages |
@@ -29,10 +29,13 @@ Add `--instance <id>` (from `reactor environment instances`) to read one instanc
 ## The rules
 
 1. **Locate with the instance table, explain with the serve log.** The PHASE says where the instance stopped
-   (`pulling_image`, `syncing_weights`, `loading`, `failed`, `crash_loop`); the serve log says why. A load
+   (`pending`, `pulling_image`, `syncing_weights`, `loading`, `failed`, `unhealthy`) and the REASON why the platform
+   thinks so (`waiting_for_capacity`, `image_pull_failed`, `load_failed`, `crash_loop`, `out_of_memory`); the serve log
+   says what the model did. A load
    failure's traceback is the `exc_info` of the `model failed to load` record; read that record first, before the
    shutdown lines that follow it.
-2. **Read the port's own lines for what happens inside a chunk.** How long each chunk took is in the timing line;
+2. **Read the port's own lines for what happens inside a chunk.** How long each session step took is in the runtime's `step completed` record (`elapsed_seconds`, at `REACTOR_LOG_LEVEL=DEBUG`), and each warm-up
+   chunk's in the port's timing line;
    where a chunk or warm-up that keeps running is stuck is in the stuck-chunk timer's stack; memory growth and host
    memory against the container limit are in the memory line. A `crash_loop` whose log ends at a load step, with the
    memory line near the limit, is host memory: lower the load's peak (below).

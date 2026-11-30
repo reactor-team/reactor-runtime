@@ -1,6 +1,6 @@
 ---
 name: port-model-without-gpu
-description: "Port a research model to Reactor and get it serving on the platform, with the platform as the place the code runs and is tested: for anyone with no GPU, or none like the platform's GPUs. The porting itself (the ReactorApp, the application/model split, commands, weights, chunk streaming, warm-up) is taught by port-model-e2e and read from there; this skill is the loop around it - an account and GPU-allocation check, checks that read the workspace without running it (reactor validate, lint, build size, dependency pins), one `reactor deploy <environment>` that builds remotely and rolls out with the weights (a local folder or a pinned public `hf://` repo), every error read from `reactor environment instances` and `reactor logs`, and a fix. The port writes down every decision it made that never ran (a camera speed, a crop size, the noise order, a swapped attention kernel), so the person who tests the model by hand knows what to check. Every port also logs how long each chunk took, prints where the code is stuck when a chunk runs too long, and logs memory use against its limits, so a stuck chunk, a slow chunk or growing memory shows in `reactor logs`. Covers multi-GPU ports. Use when someone says \"port this model but I have no GPU\", \"build and serve it remotely\", \"port without a local GPU\", or when the porting machine has no CUDA device. For porting and testing on a GPU node of your own, use port-model-e2e; not for speeding up an already-served model."
+description: "Port a research model to Reactor and get it serving on the platform, with the platform as the place the code runs and is tested: for anyone with no GPU, or none like the platform's GPUs. The porting itself (the ReactorApp, the application/model split, commands, weights, chunk streaming, warm-up) is taught by port-model-e2e and read from there; this skill is the loop around it - an account and GPU-allocation check, checks that read the workspace without running it (reactor validate, lint, build size, dependency pins), one `reactor deploy <environment>` that builds remotely and rolls out with the weights (a local folder or a pinned public `hf://` repo), every error read from `reactor environment instances` and `reactor logs`, and a fix. The port writes down every decision it made that never ran (a camera speed, a crop size, the noise order, a swapped attention kernel), so the person who tests the model by hand knows what to check. The runtime logs how long each session step took when `REACTOR_LOG_LEVEL=DEBUG`; every port also logs each warm-up chunk's time, prints where the code is stuck when a chunk runs too long, and logs memory use against its limits, so a stuck chunk, a slow chunk or growing memory shows in `reactor logs`. Covers multi-GPU ports. Use when someone says \"port this model but I have no GPU\", \"build and serve it remotely\", \"port without a local GPU\", or when the porting machine has no CUDA device. For porting and testing on a GPU node of your own, use port-model-e2e; not for speeding up an already-served model."
 ---
 
 # Port a model without a local GPU
@@ -146,8 +146,8 @@ Four points decide how short Phases 5 and 6 are:
 - `load()` warms up at the largest input size, so a per-chunk bug or a GPU memory shortfall fails at deploy, not in
   a user's session.
 - Shape asserts at module boundaries, with the shapes in the message (`port-additions.md` §2).
-- **Required logging** (`port-additions.md` §5), because the platform reports none of it: how long each chunk took;
-  a timer around each chunk that prints the stack (the line the code is stuck on) when the chunk runs too long
+- **Required logging** (`port-additions.md` §5): how long each warm-up chunk took (the runtime logs each session
+  step's time at DEBUG); a timer around each chunk that prints the stack (the line the code is stuck on) when the chunk runs too long
   (inside every rank on multi-GPU); and memory use (GPU, host memory against the container limit, `/dev/shm`).
 
 Write down every decision the port made that never ran (`port-additions.md` §3), so the person who tests the model
@@ -157,7 +157,7 @@ by hand knows what to check.
 
 Nothing runs on the machine you work from. Follow `references/before-deploy.md`: `reactor validate`
 (reactor.yaml only), `ruff check --select F` (undefined names; it reads the code without running it), the
-build-size limits and the dependency pins. `reactor deploy <env> --dry-run` prints the plan and sends no write.
+build-size limits and the dependency pins. `reactor deploy <env> --dry-run` packs the build context, checks its size limits, prints the plan and sends no write.
 Everything that needs the code to run is found by the first deploy's warm-up.
 
 ## Phase 4: choose the weights source
@@ -215,19 +215,20 @@ curl -sS -X POST "$S/tokens" -H @<(auth) -H 'Content-Type: application/json' -d 
     "constraints": {"max_sessions": 2, "max_session_duration_seconds": 1800}}]}' | jq -r .jwt
 ```
 
-Write the client for the model's own commands with the public Python SDK (`pip install reactor-sdk numpy`): connect
+Write the client for the model's own commands with the public Python SDK (`pip install "reactor-sdk[numpy]"`; the
+`numpy` extra comes with [reactor-client-sdks#352](https://github.com/reactor-team/reactor-client-sdks/pull/352), and an
+SDK release without it takes `pip install reactor-sdk numpy`): connect
 with the token, upload the first-frame input if the model takes one, send the source's example inputs, record the
 video track for a fixed time after the first frame, and keep every message the model sends. Record: connect time,
 start to first frame, frames received and their size, frames per second.
 
 In the client:
 
-- Install `numpy` next to `reactor-sdk`; frames arrive as arrays.
-- `track_received` receives the Track object; pick the video track by its name.
+- `track_received` receives the Track object; pick the video track by `track.name`.
 - Send and log seeds as strings, so a 64-bit seed replays exactly.
 
-Read the serve log's timing lines for the session too: frames per second at the client is the playout rate; the
-generate time per chunk says whether the model keeps up.
+Set `--var REACTOR_LOG_LEVEL=DEBUG` and read the serve log's `step completed` records for the session too (`elapsed_seconds` per step): frames per second at
+the client is the playout rate; the generate time per step says whether the model keeps up.
 
 Then a person tests it by hand from a frontend built on the JS SDK, its controls generated from the served schema as
 [`play-page.md`](../port-model-e2e/references/play-page.md) §1 describes.

@@ -106,14 +106,18 @@ else:
 
 ## 5. Required logging: chunk time, stuck chunks, memory
 
-Every port logs three things, so `reactor logs` shows how long each chunk took, where a chunk that keeps running is
-stuck, and how much memory the process holds. These are log lines in the model, not the runtime's `/metrics`
+With `REACTOR_LOG_LEVEL=DEBUG` (`reactor environment update <env> --var REACTOR_LOG_LEVEL=DEBUG`, no build), the
+runtime logs one `step completed` record per session step, with `step` and `elapsed_seconds` (and `error` on a
+failed step). The record comes with
+[reactor-runtime#425](https://github.com/reactor-team/reactor-runtime/pull/425); on a runtime release without it, log each
+session step's `StepOutcome.elapsed` from `process_output()` the same way as the warm-up timing line. Every port adds three things, so `reactor logs` also shows each warm-up chunk's time, where a chunk that
+keeps running is stuck, and how much memory the process holds. These are log lines in the model, not the runtime's `/metrics`
 ([`instrumenting-observability`](../../instrumenting-observability/SKILL.md) covers that). Python `logging` lines
 and `faulthandler`'s plain-text stderr both reach `reactor logs`.
 
 | What | What it tells you |
 |---|---|
-| **(a) A timing line per chunk and per warm-up chunk**: generate seconds, frames, fps. In a session from `StepOutcome.elapsed` in `process_output()`; in warm-up from `time.perf_counter()` around the call | whether the model keeps up with playout, and whether chunk time grows as a cache fills |
+| **(a) A timing line per warm-up chunk**: generate seconds, frames, fps, from `time.perf_counter()` around the call. Session steps need none: the runtime's DEBUG `step completed` record carries `elapsed_seconds` | whether the model keeps up with playout before any user connects, and the warm-up time to set the bounds in (b) from |
 | **(b) A stuck-chunk timer** (a "watchdog"): a timer started before each chunk; if the chunk is still running when it fires, it prints every thread's stack, which names the line the code is stuck on, and fires again each interval until the chunk ends. In code: `faulthandler.dump_traceback_later(bound, repeat=True)` before `generate()` and before each warm-up chunk, cancelled after. The bound for warm-up chunk 0 is longer, because it compiles | the line a chunk or a warm-up is on when it runs past the bound, repeated each interval while it keeps running |
 | **(c) A memory line**: GPU allocated / reserved, host RSS of the container's memory limit (read from the cgroup), `/dev/shm` used of total. At a session's first chunk, every 10 chunks, and at session end | memory that rises line after line before it runs out, and host memory against the container limit |
 
@@ -172,7 +176,7 @@ for i, inp in enumerate(warmup_inputs):
     log.info("%s", chunk_line(f"warm-up chunk {i}", time.perf_counter() - t, out.frames.shape[0]))
 ```
 
-The application half places the other two, around the one-line `generate()` and in `process_output()`:
+The application half places the other two around the one-line `generate()`:
 
 ```python
 def generate(self, inp):
@@ -185,13 +189,6 @@ def generate(self, inp):
     if self._chunk == 1 or self._chunk % 10 == 0:
         resource_line(f"session chunk {self._chunk}")
     return out
-
-async def process_output(self, outcome):
-    if outcome.error is not None:
-        log.error("chunk %d failed after %.2f s: %r", self._chunk, outcome.elapsed, outcome.error)
-        raise outcome.error
-    log.info("%s", chunk_line(f"chunk {self._chunk}", outcome.elapsed, outcome.result.frames.shape[0]))
-    ...                                        # the chunk_complete message and the frames, as usual
 ```
 
 Reset the chunk counter in `@session_started`, and log a memory line in `@session_ended`. Log through
@@ -201,6 +198,6 @@ Reset the chunk counter in `@session_started`, and log a memory line in `@sessio
 process. With a `DistributedRunner` the application process only waits on a queue, so a timer there prints a
 stack that names no rank and no line. Log both at WARNING on ranks other than 0 (§4).
 
-Set the bounds from the warm-up's timing lines once you have them: the session bound above the slowest chunk, the
-warm-up bound above chunk 0, changed with `--var` and no build. A dump is not an error by itself; it repeats every
+Set the bounds once you have timings: the session bound above the slowest `elapsed_seconds`, the warm-up bound
+above warm-up chunk 0, changed with `--var` and no build. A dump is not an error by itself; it repeats every
 bound while the call is still running, and the stack shows where.
