@@ -225,6 +225,10 @@ port will run.
   decide before building rather than discovering it at import.
 - A CUDA extension compiled during the build sees no GPU, so set
   `TORCH_CUDA_ARCH_LIST` (for example `10.0` for B200) through `build.build_env`.
+  A prebuilt wheel installs without compiling; pin it by URL in
+  `requirements.txt`, and match every tag in its file name to the image: the
+  CUDA major version (`cu12`), the torch version (`torch2.8`), the Python version
+  (`cp312`, from `build.python_version`) and the torch ABI (`cxx11abiTRUE`).
 
 **One `requirements.txt`, resolved in one pass.** Git-source dependencies are
 pinned to a commit or tag, and corrected pins go in the file. Never add a

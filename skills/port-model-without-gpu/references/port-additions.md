@@ -12,7 +12,7 @@ run, what a port must carry so that the platform's logs are enough to debug it, 
 | The application/model split, hooks, refusal vs failure | [`application-model-isolation`](../../application-model-isolation/SKILL.md) | none |
 | Vendor the source whole | `port-on-reactor-app.md` §1 | none |
 | Kinds of input, the input table, command names, lifecycle, events | `port-on-reactor-app.md` §2 and [`patterns/README.md`](../../port-model-e2e/patterns/README.md) | no person is asked at the start; take the proposed kinds and write them down (§3 below) |
-| Weights: one root, relative paths, checkpoint asserted | `port-on-reactor-app.md` §3; hub loads removed as in [`source-and-weights.md`](../../port-model-e2e/references/source-and-weights.md) §2 (inventory) and §7 (rewrite, offline switches) | §7's `--network none` gate cannot run; `HF_HUB_OFFLINE=1` in `build.runtime_env` makes a missed hub load fail at the first deploy instead |
+| Weights: one root, relative paths, checkpoint asserted | `port-on-reactor-app.md` §3; hub loads removed as in [`source-and-weights.md`](../../port-model-e2e/references/source-and-weights.md) §2 (inventory) and §7 (rewrite, offline switches) | §7 proves no load downloads from the hub by serving with the network off, which needs a local run. Instead set `HF_HUB_OFFLINE=1` in `build.runtime_env`: a load still reading from the hub then raises at the first deploy, with the file it wanted |
 | One chunk per step | [`streaming-refactor.md`](../../port-model-e2e/references/streaming-refactor.md) | each step goes on the list of decisions that never ran (§3) |
 | Session setup, live controls, where encoding happens | `port-on-reactor-app.md` §5 | none |
 | Warm-up covers every shape | `port-on-reactor-app.md` §6 | it is also the only run of the per-chunk code before a user (§2 below) |
@@ -48,7 +48,6 @@ frontend knows what to check:
 - how random noise is drawn, and every step of a streaming refactor;
 - a value the source never defined (a frame rate, a chunk size picked for streaming);
 - a dependency pin relaxed or swapped to resolve against the runtime ([`before-deploy.md`](before-deploy.md));
-- an attention or kernel path chosen for the platform (a prebuilt wheel, an SDPA fallback);
 - the kinds proposed for each input, which no person confirmed.
 
 ## 4. Multi-GPU

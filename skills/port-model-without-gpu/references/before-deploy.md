@@ -36,18 +36,3 @@ A pin in the source that conflicts with the runtime's own requirements fails the
 `numpy<2` against a runtime that needs a newer numpy). Resolve it before deploying: drop or relax the source pin,
 and put the change on the list of decisions that never ran (`port-additions.md` §3). `requirements.txt` never lists
 `reactor-runtime`.
-
-## CUDA extensions (flash-attn and similar)
-
-An extension the source lists only for speed is a dependency the port can leave out: PyTorch SDPA computes the same
-attention (close, not bit-equal; put the swap on the list of decisions that never ran), and speed is not part of
-porting. If the source cannot run without one, prefer a prebuilt wheel that matches torch, CUDA and Python exactly,
-pinned by URL in `requirements.txt`, so it installs without compiling:
-
-```
-flash-attn @ https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
-```
-
-The tags in the file name must match the image: `cu12` the CUDA major version, `torch2.8` the installed torch,
-`cp312` the image's Python (`build.python_version`), `cxx11abiTRUE` the ABI of the torch wheel. Log which attention
-path the model took at load, so the serve log says which kernel ran.

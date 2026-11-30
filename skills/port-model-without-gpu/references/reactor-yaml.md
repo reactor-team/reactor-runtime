@@ -14,7 +14,8 @@ model:
   name: acme/video-world      # <org>/<name>: the project. <org> is the Account Slug from reactor whoami.
 
 runtime:
-  import: app:App             # module:Class of the ReactorApp subclass; check the names by hand.
+  import: app:App             # the ReactorApp subclass the runtime loads: class App in app.py.
+                              # reactor validate does not check that it exists; read it against the code.
   config: config.yaml         # handed to load() as is.
 
 build:
@@ -51,7 +52,8 @@ weights go on the environment with the flags above.
 | Item | Set it to |
 |---|---|
 | `build.cuda_version` | uncommented, the version the source's torch build needs |
-| the sample `weights/` folder and `runtime.weights_path` | removed; a deploy takes the weights from `--weights` |
+| `model.py`, `config.yaml` and `weights/` | the starter model (`weights/` holds the `logo.png` it spins); replace them with the port, and delete `weights/` |
+| `runtime.weights_path` | removed: it names the weights for a local run, which this flow never does; a deploy takes them from `--weights` |
 | the GPU and region | `--gpu` and `--require-regions` from Phase 0, on the first deploy |
 
 Pin the runtime only in `build.runtime_version`. The `requirements.txt` `reactor init` writes says to leave
