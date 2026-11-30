@@ -32,15 +32,35 @@ testing it by hand from a frontend.
 Everything that needs a GPU happens on the platform. After the checks before a deploy, the only feedback is what the
 platform sends back: the build output, the instance phases, and the serve logs. Keep each one whole.
 
-## Projects and environments in one paragraph
+## The mental model: concepts and their commands
 
-A **project** (`<org>/<name>`, from `model.name` in `reactor.yaml`) holds images, weight sets and environments.
-An **environment** (`production` exists from the start; `reactor environment create staging` adds one) owns what
-runs: image, weights, GPU type and count, instance count, regions, variables. `reactor deploy <env>` builds the
-workspace remotely and writes the environment's next **revision**; `reactor environment update <env>` changes the
-image, weights or a setting with no build. An image is named by its digest. `reactor.yaml` describes only the
-image (`model.name`, `runtime:`, `build:`); everything that runs it is a setting of the environment
-([`references/reactor-yaml.md`](references/reactor-yaml.md)).
+An account owns projects. A project stores images and weight sets and contains environments. Every change to an
+environment creates a revision, which fixes the image, the weights, the GPU type and count, the instance count, the
+regions and the variables. The platform runs instances from the current revision, and a client opens a session on
+an instance. Images and weight sets are only stored; environment → revision → instance is the chain that runs and
+holds GPUs. The workspace (the local folder with `reactor.yaml`) only builds images.
+
+```
+Account ──owns──▶ Project ──stores──▶ Image ◀──builds── Workspace (local folder + reactor.yaml)
+   │                 ├──stores──▶ Weight set
+   │                 └──contains─▶ Environment ──each change creates──▶ Revision
+   │                                                                     │ uses Image + Weight set
+ is granted                                                              ▼ runs N
+GPU allocation ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ caps ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄▶ Instance ──serves──▶ Session ◀──opens── Client
+```
+
+| Concept | What it is | Commands |
+|---|---|---|
+| Account | your login; its org slug is the `<org>` of every project name | `auth login`, `auth logout`, `whoami` |
+| GPU allocation | GPUs per region and type that the account may use, shared by all its environments | Platform API `GET /accounts/{id}/accelerators`; `gpu list` and `region list` list the types and regions the platform offers |
+| Project | one model, `<org>/<name>`; stores images and weight sets, contains environments | `project create`, `list`, `show`, `delete`; `-p <org>/<name>` on any command |
+| Workspace | the local model folder; `reactor.yaml` describes the image (`model.name`, `runtime:`, `build:`) | `init`, `validate`, `run`, `doctor` |
+| Image | a built container image, named by its digest; a tag names a version | `build`, `image push`, `list`, `show`, `tag` |
+| Weight set | the model's weight files, named by digest; or a pinned `hf://<org>/<repo>@<sha>` | `weights push`, `list`, `show`, `tag` |
+| Environment | what runs: `production` exists from the start; `environment create staging` adds one | `environment create`, `list`, `show`, `delete`, `access` |
+| Revision | one state of an environment: image, weights, GPU × count, instance count, regions, variables | `deploy` (build + new revision), `environment update` (no build), `scale`, `rollback`, `environment history` |
+| Instance | one container on the GPUs, with a phase (`pending` → … → `ready` → `in_session`) | `status`, `environment instances`, `restart`, `logs --instance <id>` |
+| Session | one client connection to an instance | `logs --session <id>`; a client opens it with the SDK and a token for `<org>/<name>` (production) or `<org>/<name>:<env>` |
 
 Every command and its flags: https://docs.reactor.inc/deploy/cli-reference/.
 
