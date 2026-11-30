@@ -33,8 +33,8 @@ A traceback in `reactor logs` is the only debugger, and each fix costs a whole r
   ```
 
 - **Warm-up runs at the largest input size** (`port-on-reactor-app.md` §6). Without a local GPU it is the only
-  run of the per-chunk code before a user: a planted shape error in the chunk code failed at deploy only because
-  the warm-up ran it, and a GPU memory shortfall at the largest size fails there instead of in a session.
+  run of the per-chunk code before a user: a shape error in the chunk code fails at deploy because the
+  warm-up runs it, and a GPU memory shortfall at the largest size fails there instead of in a session.
 - **A missing weight file raises from `load()` with the full path it looked for**, so the instance's MESSAGE
   column names it.
 

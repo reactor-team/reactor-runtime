@@ -1,6 +1,6 @@
 ---
 name: port-model-without-gpu
-description: "Port a research model to Reactor and get it serving on the platform, with the platform as the place the code runs and is tested: for anyone with no GPU, or none like the platform's GPUs. The porting itself (the ReactorApp, the application/model split, commands, weights, chunk streaming, warm-up) is taught by port-model-e2e and read from there; this skill is the loop around it - an account and GPU-allocation check, checks that read the workspace without running it (reactor validate, lint, build size, dependency pins), one `reactor deploy <environment>` that builds remotely and rolls out with the weights (a local folder or a pinned public `hf://` repo), every error read from `reactor environment instances` and `reactor logs`, and a fix. The port writes down every decision it made that never ran (a camera speed, a crop size, the noise order, a swapped attention kernel), so the person who tests the model by hand knows what to check. Every port also logs how long each chunk took, prints where the code is stuck when a chunk runs too long, and logs memory use against its limits, so a stuck chunk, a slow chunk or growing memory shows in `reactor logs`. Covers multi-GPU ports. Use when someone says \"port this model but I have no GPU\", \"build and serve it remotely\", \"port without a local GPU\", or when the porting machine has no CUDA device. For porting and testing on a GPU node of your own, use port-model-e2e; not for speeding up an already-served model. Status: experimental."
+description: "Port a research model to Reactor and get it serving on the platform, with the platform as the place the code runs and is tested: for anyone with no GPU, or none like the platform's GPUs. The porting itself (the ReactorApp, the application/model split, commands, weights, chunk streaming, warm-up) is taught by port-model-e2e and read from there; this skill is the loop around it - an account and GPU-allocation check, checks that read the workspace without running it (reactor validate, lint, build size, dependency pins), one `reactor deploy <environment>` that builds remotely and rolls out with the weights (a local folder or a pinned public `hf://` repo), every error read from `reactor environment instances` and `reactor logs`, and a fix. The port writes down every decision it made that never ran (a camera speed, a crop size, the noise order, a swapped attention kernel), so the person who tests the model by hand knows what to check. Every port also logs how long each chunk took, prints where the code is stuck when a chunk runs too long, and logs memory use against its limits, so a stuck chunk, a slow chunk or growing memory shows in `reactor logs`. Covers multi-GPU ports. Use when someone says \"port this model but I have no GPU\", \"build and serve it remotely\", \"port without a local GPU\", or when the porting machine has no CUDA device. For porting and testing on a GPU node of your own, use port-model-e2e; not for speeding up an already-served model."
 ---
 
 # Port a model without a local GPU
@@ -19,8 +19,6 @@ all, or a local one of another type or size. Every run happens on the hardware t
 `port-model-e2e` to port and test on a GPU node of your own. Either way the **porting content comes
 from `port-model-e2e`** and [`application-model-isolation`](../application-model-isolation/SKILL.md); this skill
 adds only what the remote loop needs ([`references/port-additions.md`](references/port-additions.md)).
-
-> **Status: experimental.** Where this skill says "unverified", no run has confirmed the behaviour yet.
 
 **In:** a model's source repository, pinned to a commit, and **one weights directory** holding every file
 the model loads: on the machine you work from, or as one public Hugging Face repo. The machine needs a network
@@ -157,7 +155,7 @@ skips most of the sync. In the container the runtime reads the set from `$REACTO
 
 Weight sets belong to the project: another environment selects the same set by tag or digest
 (`reactor environment show <env> -o json` prints the digests). For an `hf://` set, pass the same `hf://…@<sha>`
-reference again; whether its digest also works with `--weights` is unverified.
+reference again.
 
 ## Phase 5: deploy
 
@@ -174,8 +172,7 @@ Phase 0; pass them on the first deploy. Use `staging` (`reactor environment crea
 `production` already serves people. Later deploys keep the GPU, count, regions, variables and weights unless a flag
 names them.
 
-`reactor deploy` waits for the rollout. Whether it returns promptly on a load failure is unverified, so watch the
-instances as well (`references/errors.md`, rule 6).
+`reactor deploy` waits for the rollout. Watch the instances as well (`references/errors.md`, rule 6).
 
 ## Phase 6: read errors and fix
 
