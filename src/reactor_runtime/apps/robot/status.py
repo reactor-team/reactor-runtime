@@ -9,7 +9,8 @@ message (:class:`RobotStatus`)::
      "buffered": {"scene": 1, "state": 2},
      "observe": {"accepted": 825, "evicted": 793, "buffered": 32},
      "unstamped": 0, "actions_failed": 0, "clock_offset_us": -1520,
-     "capture_to_action_p50_ms": 48.2, "capture_to_action_p95_ms": 61.7}}
+     "capture_to_action_p50_ms": 48.2, "capture_to_action_p95_ms": 61.7,
+     "policy_enabled": true}}
 
 The latency from a capture on the robot to its ``actions`` leaving the runtime
 spans two clocks: the capture stamp is on the robot's, the send on the
@@ -19,6 +20,10 @@ the robot's, in microseconds. ``runtime_time_us``, the runtime's clock when a
 ``robot_status`` is written, is what a robot measures it against: the reply
 to ``get_robot_status`` halfway through its round trip. Until an offset is
 reported, the latency is unknown and reported as ``null``.
+
+An operator turns the policy off and on with the built-in
+``set_policy_enabled`` command, ``{enabled}``; ``policy_enabled`` tells every
+client which it is.
 """
 
 from __future__ import annotations
@@ -37,6 +42,13 @@ CLOCK_OFFSET = "clock_offset"
 
 GET_ROBOT_STATUS = "get_robot_status"
 """The built-in command that asks for a ``robot_status``, answered to the sender only."""
+
+SET_POLICY_ENABLED = "set_policy_enabled"
+"""The built-in command that turns the policy off and on; only a role that does not step may
+send it."""
+
+INVALID_POLICY_ENABLED = "invalid_policy_enabled"
+"""The error code a ``set_policy_enabled`` is refused with when ``enabled`` is not a boolean."""
 
 STATUS_INTERVAL_S = 1.0
 """Seconds between two ``robot_status`` messages the streamed policy loop sends unasked."""
@@ -119,6 +131,12 @@ class RobotStatus(ModelMessage):
     capture_to_action_p95_ms: float | None = MessageField(
         description=(
             "The 95th percentile of the same latency, or null without a clock offset or a step."
+        )
+    )
+    policy_enabled: bool = MessageField(
+        description=(
+            "Whether the policy runs: false after an operator turned it off with "
+            "set_policy_enabled, until one turns it on again or the session starts over."
         )
     )
 
