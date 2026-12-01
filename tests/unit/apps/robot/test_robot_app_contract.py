@@ -92,7 +92,8 @@ class PlainPolicy(PolicyBody, ReactorApp):
 
 
 class RobotPolicy(PolicyBody, ReactorRobotApp):
-    pass
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
 
 
 class BrokenBody(PolicyBody):
@@ -105,7 +106,8 @@ class BrokenPlainPolicy(BrokenBody, ReactorApp):
 
 
 class BrokenRobotPolicy(BrokenBody, ReactorRobotApp):
-    pass
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
 
 
 class ActingBody(PolicyBody):
@@ -115,10 +117,14 @@ class ActingBody(PolicyBody):
 
 
 class UnadaptedActingPolicy(ActingBody, ReactorRobotApp):
-    pass
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
 
 
 class ActingPolicy(ActingBody, ReactorRobotApp):
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
+
     def __init__(self) -> None:
         super().__init__()
         self.actions: list[Actions] = []
@@ -193,6 +199,9 @@ def test_a_subclass_builds_the_contract_of_a_reactor_app_plus_the_robot_commands
         "get_robot_status",
         "executed",
         "set_policy_enabled",
+        "start_episode",
+        "end_episode",
+        "reset",
     }
     assert {name: robot.commands[name] for name in plain.commands} == plain.commands
     assert robot.tracks == plain.tracks

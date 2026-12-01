@@ -37,6 +37,8 @@ class ViewingPolicy(ReactorRobotApp):
     """Views both cameras and records the step of every ``generate()`` call."""
 
     media: TwoCameras
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
 
     def __init__(self) -> None:
         super().__init__()

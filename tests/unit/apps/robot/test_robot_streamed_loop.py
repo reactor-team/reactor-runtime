@@ -55,6 +55,8 @@ class StateCamera(MediaInput):
 class RecordingPolicy(ReactorRobotApp):
     """Records every observation and the thread ``generate()`` ran on."""
 
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
     media: TwoCameras
     delay_s = 0.0
 

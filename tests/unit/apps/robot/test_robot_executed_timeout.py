@@ -35,6 +35,8 @@ class BoundedPolicy(ReactorRobotApp):
     """Waits at most 50 ms for each report and records the observations it saw."""
 
     media: OneCamera
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
     trigger = "executed"
     executed_timeout_ms = 50
 

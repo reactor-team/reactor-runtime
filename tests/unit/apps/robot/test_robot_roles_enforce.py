@@ -52,6 +52,8 @@ class ArmState(RobotState):
 class Arm(ReactorRobotApp):
     """Records every handler call; never takes an observation."""
 
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
     media: Camera
     state: ArmState
 
