@@ -5,18 +5,25 @@ A robot policy subclasses :class:`ReactorRobotApp`, writes ``load()`` and
 the camera frames and the robot state of one capture, joined by their capture
 stamp. Each connection plays a :class:`Role`, taken with the ``join`` command;
 :func:`event` and :func:`InputField` name the roles that may send a command.
+The policy runs in episodes, and hears each one start and end with the
+:func:`episode_started` and :func:`episode_ended` hooks, which receive the
+:class:`Episode`.
 """
 
 from reactor_runtime.apps.robot.app import ReactorRobotApp
+from reactor_runtime.apps.robot.episodes import Episode, episode_ended, episode_started
 from reactor_runtime.apps.robot.roles import InputField, RobotState, Role, event
 from reactor_runtime.apps.robot.types import Actions, Observation
 
 __all__ = [
     "Actions",
+    "Episode",
     "InputField",
     "Observation",
     "ReactorRobotApp",
     "RobotState",
     "Role",
+    "episode_ended",
+    "episode_started",
     "event",
 ]
