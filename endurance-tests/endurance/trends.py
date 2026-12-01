@@ -141,7 +141,8 @@ class Sample:
     # Stamped robot states a robot model still keeps from observe messages,
     # with no client connected.
     # Stamped robot inputs a robot model still keeps, observe states and the
-    # synchronizer's held frames and states, with no client connected.
+    # frames and states its synchronizer and history window hold, with no
+    # client connected.
     live_observed_states: int = 0
     # Connections a robot model still keeps a role for, with no client
     # connected.

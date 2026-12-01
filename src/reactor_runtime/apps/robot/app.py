@@ -11,6 +11,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
+import numpy as np
+
+from reactor_runtime.apps.robot.history import HISTORY_FILL, HistoryFill, HistoryWindow
 from reactor_runtime.apps.robot.loop import PolicyPacer, read_camera
 from reactor_runtime.apps.robot.messages import ActionsFailed, ActionsMessage, FramesRefused
 from reactor_runtime.apps.robot.observe import (
@@ -43,7 +46,11 @@ from reactor_runtime.core.model import (
 from reactor_runtime.core.values import CommandFailure, ConnId, InputFrame, TrackKind
 from reactor_runtime.interface.app import ReactorApp
 from reactor_runtime.interface.app.outcome import StepOutcome
-from reactor_runtime.interface.app.reactor_app import _REFUSED_SLEEP, _step_report
+from reactor_runtime.interface.app.reactor_app import (
+    _REFUSED_SLEEP,
+    _fps_is_author_pinned,
+    _step_report,
+)
 from reactor_runtime.interface.app.step_completed import StepCompleted
 from reactor_runtime.interface.client import ClientInfo
 from reactor_runtime.interface.events.decorators import event
@@ -241,6 +248,27 @@ class ReactorRobotApp(ReactorApp):
             the runtime, in microseconds on the runtime's monotonic clock, so
             it only joins frames and states stamped on that clock. A value
             that is not a ``bool`` fails when the class is defined.
+        history: How many instants of the past an observation holds, the
+            capture's own included. Defaults to ``1``: each camera's frame
+            and the state of the capture alone. Above 1, every camera's
+            frame becomes a ``(history, H, W, 3)`` array and every key of the
+            state a list of ``history`` values, oldest first, the capture's
+            last; the instants are ``1 / fps`` apart on the robot's clock,
+            counted back from the capture stamp, and each holds the frame or
+            state stamped nearest it, the older of two equally near. The
+            class keeps the frames and states of about ``history`` periods
+            for that, and drops them when the session starts or ends, when
+            the last client leaves, when the policy loop stops and when the
+            robot's clock jumps. A value that is not an ``int`` of at least
+            1, or one above 1 on a class that declares no ``fps``, fails when
+            the class is defined.
+        history_fill: What the instants before the first frame or state of
+            the session hold, while ``history`` is above 1, and those before
+            a camera's frames changed size.
+            ``"pad_oldest"``, the default, repeats the oldest frame or state
+            the window holds in each of them. ``"wait"`` refuses the step
+            with :data:`NO_OBSERVATION` until every camera and the state go
+            back far enough. Anything else fails when the class is defined.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -273,11 +301,14 @@ class ReactorRobotApp(ReactorApp):
     sync_deadline_ms: ClassVar[float | None] = None
     on_late: ClassVar[OnLate] = "drop"
     require_stamps: ClassVar[bool] = True
+    history: ClassVar[int] = 1
+    history_fill: ClassVar[HistoryFill] = "pad_oldest"
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
 
     _observed: ObserveBuffer
     _roles: dict[ConnId, str]
     _sync: InputSynchronizer
+    _history: HistoryWindow | None
     _cameras: tuple[str, ...]
     _unstamped: int
     _refusing: set[str]
@@ -323,6 +354,7 @@ class ReactorRobotApp(ReactorApp):
                 f"{cls.__qualname__}.require_stamps must be True or False, "
                 f"got {cls.require_stamps!r}"
             )
+        _check_history(cls.__qualname__, cls.history, cls.history_fill, _fps_is_author_pinned(cls))
         check_roles(cls.__qualname__, cls.roles, cls.default_role)
         cls.__robot_command_roles__ = _command_roles(cls, cls.roles)
 
@@ -353,6 +385,7 @@ class ReactorRobotApp(ReactorApp):
             on_late=self.on_late,
             check_stamps=True,
         )
+        self._history = self._new_history()
         self._unstamped = 0
         self._refusing = set()
         self._policy_steps = 0
@@ -380,14 +413,17 @@ class ReactorRobotApp(ReactorApp):
         frame that joined in time. A capture handed out past
         ``sync_deadline_ms`` lists its late tracks, camera names or ``state``,
         in ``repeated`` or ``missing`` as ``on_late`` says; a repeated camera's
-        skew is that of the frame repeated, and a missing one has none.
-        Override to shape the observation; call ``super()`` to take the
-        capture. In a streamed session the camera readers take every video
-        frame as it arrives, so camera frames reach the policy only through
-        ``super()``: an override that reads ``self.media.<camera>`` itself
-        competes with the readers and gets at most the frames they have not
-        taken yet. Tracks that are not video, such as audio, stay the
-        override's to read.
+        skew is that of the frame repeated, and a missing one has none. With
+        ``history`` above 1, each frame is a ``(history, H, W, 3)`` array and
+        each state key a list of ``history`` values, oldest first, the
+        capture's last; ``skew_us``, ``repeated`` and ``missing`` describe the
+        capture's own instant. Override to shape the observation; call
+        ``super()`` to take the capture. In a streamed session the camera
+        readers take every video frame as it arrives, so camera frames reach
+        the policy only through ``super()``: an override that reads
+        ``self.media.<camera>`` itself competes with the readers and gets at
+        most the frames they have not taken yet. Tracks that are not video,
+        such as audio, stay the override's to read.
 
         Returns:
             The :class:`Observation`. An override returns whatever its
@@ -396,7 +432,10 @@ class ReactorRobotApp(ReactorApp):
         Raises:
             ApplicationError: :data:`NO_OBSERVATION`, when no capture newer
                 than the last one used has every camera's frame and its state.
-                The step is refused and nothing is taken.
+                The step is refused and nothing is taken. Also when
+                ``history_fill`` is ``"wait"`` and the newest capture's window
+                reaches back before what the session holds; that capture is
+                then used up.
         """
         taken = self._sync.take()
         if taken is None:
@@ -404,6 +443,17 @@ class ReactorRobotApp(ReactorApp):
         frames: dict[str, _Received] = dict(taken.frames)
         state: _Received | None = taken.data.get(STATE_TRACK)
         parts = {**frames} if state is None else {**frames, STATE_TRACK: state}
+        observed_frames: dict[str, np.ndarray] = {
+            name: part.item.data for name, part in frames.items()
+        }
+        observed_state: Mapping[str, Any] = {} if state is None else state.item
+        if self._history is not None:
+            windows = _windows(self._history, taken.capture_time_us, taken.skew_us, parts)
+            if windows is None:
+                raise ApplicationError(NO_OBSERVATION)
+            observed_frames = {name: np.stack(windows[name]) for name in observed_frames}
+            if state is not None:
+                observed_state = _stack_states(windows[STATE_TRACK])
         self._capture = _StepCapture(
             step=self._policy_steps,
             capture_time_us=taken.capture_time_us,
@@ -412,8 +462,8 @@ class ReactorRobotApp(ReactorApp):
         return Observation(
             step=self._policy_steps,
             capture_time_us=taken.capture_time_us,
-            frames={name: part.item.data for name, part in frames.items()},
-            state={} if state is None else state.item,
+            frames=observed_frames,
+            state=observed_state,
             skew_us={name: taken.skew_us[name] for name in frames},
             repeated=taken.repeated,
             missing=taken.missing,
@@ -681,7 +731,7 @@ class ReactorRobotApp(ReactorApp):
         if isinstance(event, SessionStarted | SessionEnded):
             async with self._step_lock:
                 self._observed.reset()
-                self._sync.reset()
+                self._reset_inputs()
                 self._refusing.clear()
                 if isinstance(event, SessionStarted):
                     self._policy_steps = 0
@@ -689,7 +739,7 @@ class ReactorRobotApp(ReactorApp):
         elif isinstance(event, ClientDisconnected) and (event.total == 0 or robot_left):
             async with self._step_lock:
                 self._observed.clear()
-                self._sync.reset()
+                self._reset_inputs()
                 self._refusing.clear()
 
     async def _run_streamed(self) -> None:
@@ -710,6 +760,7 @@ class ReactorRobotApp(ReactorApp):
             return self._live.is_set() and self._gate_drops == drops
 
         self._sync.reset()
+        self._history = self._new_history()
         self._refusing.clear()
         for entry in self._observed.entries():
             self._push_state(entry)
@@ -738,7 +789,7 @@ class ReactorRobotApp(ReactorApp):
                 reader.cancel()
             if readers:
                 await asyncio.wait(readers)
-            self._sync.reset()
+            self._reset_inputs()
         _raise_failed(readers)
 
     async def _policy_step(self, pacer: PolicyPacer) -> bool:
@@ -841,6 +892,7 @@ class ReactorRobotApp(ReactorApp):
             arrived_at=entry.received_at,
         )
         self._on_pushed(STATE_TRACK, pushed)
+        self._remember(STATE_TRACK, entry.capture_time_us, entry.state, pushed)
         return pushed
 
     def _take_frame(self, camera: str, frame: InputFrame, source: ConnId | None) -> None:
@@ -864,6 +916,7 @@ class ReactorRobotApp(ReactorApp):
             self._refusing.discard(camera)
         pushed = self._sync.push(camera, stamp, _Received(frame, now), arrived_at=now)
         self._on_pushed(camera, pushed)
+        self._remember(camera, stamp, frame.data, pushed)
         self._pushed.set()
 
     def _refuse_unstamped(self, camera: str) -> None:
@@ -884,6 +937,34 @@ class ReactorRobotApp(ReactorApp):
         """Log what the synchronizer did with an item."""
         if pushed == "stale":
             logger.debug("stale stamp dropped", track=track)
+
+    def _new_history(self) -> HistoryWindow | None:
+        """Return an empty history window for the class's settings, or ``None`` without one."""
+        if self.history == 1:
+            return None
+        period_us = max(1, round(1_000_000 / float(self.fps)))
+        deadline_ms = self.sync_deadline_ms or 0
+        return HistoryWindow(
+            (*self._cameras, STATE_TRACK),
+            length=self.history,
+            period_us=period_us,
+            fill=self.history_fill,
+            lag_us=period_us + _tolerance_us(self.sync_tolerance_ms) + _tolerance_us(deadline_ms),
+        )
+
+    def _remember(self, track: str, capture_time_us: int, item: Any, pushed: Pushed) -> None:
+        """Keep an item the synchronizer took in the history window, which a clock jump empties."""
+        if self._history is None or pushed == "stale":
+            return
+        if pushed == "jump":
+            self._history.reset()
+        self._history.push(track, capture_time_us, item)
+
+    def _reset_inputs(self) -> None:
+        """Drop everything the synchronizer and the history window hold."""
+        self._sync.reset()
+        if self._history is not None:
+            self._history.reset()
 
 
 ReactorRobotApp.__robot_command_roles__ = _command_roles(ReactorRobotApp, ReactorRobotApp.roles)
@@ -983,6 +1064,64 @@ def _check_late(owner: str, deadline_ms: Any, on_late: Any) -> None:
 def _tolerance_us(tolerance_ms: float) -> int:
     """Return *tolerance_ms* in whole microseconds."""
     return round(tolerance_ms * 1000)
+
+
+def _windows(
+    history: HistoryWindow,
+    capture_time_us: int,
+    skew_us: Mapping[str, int],
+    parts: Mapping[str, _Received],
+) -> dict[str, tuple[Any, ...]] | None:
+    """Return the history window of every track the capture holds, or ``None`` to wait."""
+    windows: dict[str, tuple[Any, ...]] = {}
+    for name, part in parts.items():
+        item = part.item if name == STATE_TRACK else part.item.data
+        window = history.window(
+            name,
+            capture_time_us,
+            capture_time_us + skew_us[name],
+            item,
+            fits=None if name == STATE_TRACK else _same_shape,
+        )
+        if window is None:
+            return None
+        windows[name] = window
+    return windows
+
+
+def _same_shape(older: Any, newest: Any) -> bool:
+    """Return whether two camera frames have the same shape, so they stack."""
+    return np.shape(older) == np.shape(newest)
+
+
+def _stack_states(states: tuple[Any, ...]) -> dict[str, list[Any]]:
+    """Return each key of *states* with its value in every one, oldest first.
+
+    A key missing from a state has ``None`` in that state's place.
+    """
+    keys = dict.fromkeys(key for state in states for key in state)
+    return {key: [state.get(key) for state in states] for key in keys}
+
+
+def _check_history(owner: str, history: Any, fill: Any, fps_pinned: bool) -> None:
+    """Check a class's ``history`` and ``history_fill`` settings.
+
+    Raises:
+        TypeError: ``history`` is not an ``int`` of at least 1, ``history_fill``
+            is not one of :data:`~reactor_runtime.apps.robot.history.HISTORY_FILL`,
+            or ``history`` is above 1 on a class that declares no ``fps``.
+    """
+    if isinstance(history, bool) or not isinstance(history, int) or history < 1:
+        raise TypeError(f"{owner}.history must be an int of at least 1, got {history!r}")
+    if not isinstance(fill, str) or fill not in HISTORY_FILL:
+        raise TypeError(
+            f"{owner}.history_fill must be one of {', '.join(HISTORY_FILL)}, got {fill!r}"
+        )
+    if history > 1 and not fps_pinned:
+        raise TypeError(
+            f"{owner}.history is {history}, which spaces its window 1 / fps apart, but the "
+            "class declares no fps; declare fps or set history to 1"
+        )
 
 
 def _raise_failed(readers: list[asyncio.Task[None]]) -> None:

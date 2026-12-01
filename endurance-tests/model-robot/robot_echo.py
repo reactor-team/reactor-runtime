@@ -17,8 +17,12 @@ class RobotEcho(TrackedEcho, ReactorRobotApp):
 
     The webcam is a camera: its reader takes every frame, and a step runs on
     the newest capture whose webcam frame and ``observe`` state share a stamp.
-    The model then echoes that frame as the tracked echo does.
+    Each observation holds a window of the last three instants, so the model
+    keeps the recent frames and states of the session; it echoes the
+    window's newest frame, the capture's own, as the tracked echo does.
     """
+
+    history = 3
 
     async def process_input(self) -> EchoInput:
         """Take the newest joined capture and hand its webcam frame to the echo."""
@@ -26,7 +30,7 @@ class RobotEcho(TrackedEcho, ReactorRobotApp):
         self.state._audio = _drain(cast(InputBuffer, self.media.mic))
         self.state._metadata = None
         return EchoInput(
-            frame=observation.frames["webcam"],
+            frame=observation.frames["webcam"][-1],
             effect=self.state.effect,
             intensity=self.state.intensity,
             caption=self.state.caption,
