@@ -93,6 +93,12 @@ from reactor_runtime.apps.robot.status import (
     runtime_now_us,
     sync_counts,
 )
+from reactor_runtime.apps.robot.stepped import (
+    STATE_TRACK,
+    CaptureRefused,
+    RequestedCapture,
+    requested_capture,
+)
 from reactor_runtime.apps.robot.sync import (
     ON_LATE,
     InputSynchronizer,
@@ -109,7 +115,13 @@ from reactor_runtime.core.model import (
     SessionEnded,
     SessionStarted,
 )
-from reactor_runtime.core.values import CommandFailure, ConnId, InputFrame, TrackKind
+from reactor_runtime.core.values import (
+    CommandFailure,
+    ConnId,
+    InputFrame,
+    RequestedStep,
+    TrackKind,
+)
 from reactor_runtime.interface.app import ReactorApp
 from reactor_runtime.interface.app.outcome import StepOutcome
 from reactor_runtime.interface.app.reactor_app import (
@@ -133,9 +145,6 @@ from reactor_runtime.interface.tracks import MediaInput, Output
 from reactor_runtime.log import get_logger
 
 logger = get_logger(__name__)
-
-STATE_TRACK = "state"
-"""The synchronizer track the robot state of each ``observe`` message lands on."""
 
 NO_OBSERVATION = "no observation"
 """The reason the default ``process_input()`` refuses a step when no capture is complete."""
@@ -560,10 +569,22 @@ class ReactorRobotApp(ReactorApp):
     own ``set_policy_enabled`` command fails when the class is defined.
 
     A stepped session runs the three hooks once per request, as on a
-    ``ReactorApp``. Its frames do not go through the synchronizer, so the
-    default ``process_input()`` refuses its steps with :data:`NO_OBSERVATION`;
-    and as its steps have no capture, nothing is delivered and an error from
-    ``generate()`` is re-raised, as on a ``ReactorApp``.
+    ``ReactorApp``. Each request carries one capture: a frame per camera,
+    stamped as the streamed frames are, and its state as an ``observe`` call
+    among the request's calls. The default ``process_input()`` builds the
+    :class:`Observation` from it with no synchronizer and nothing to wait
+    for, and checks its stamps as the streamed loop does: an unstamped frame
+    while ``require_stamps`` is on, a camera or a state stamped further than
+    ``sync_tolerance_ms`` from the ``sync_reference`` stamp, and a capture
+    stamped at or before the previous step's refuse the request with a
+    reason that says which, and a stamp more than
+    :data:`~reactor_runtime.apps.robot.sync.CLOCK_JUMP_US` away from the
+    previous step's is a clock jump, taken as the first of the new clock.
+    ``sync_deadline_ms`` and ``on_late`` do not apply: a request that lacks
+    a camera's frame or a state is refused. Every accepted step counts in
+    :attr:`Observation.step` and in its episode, as a streamed step does.
+    As its steps have no capture to answer yet, nothing is delivered and an
+    error from ``generate()`` is re-raised, as on a ``ReactorApp``.
     """
 
     episodes: ClassVar[EpisodeMode] = "explicit"
@@ -599,6 +620,8 @@ class ReactorRobotApp(ReactorApp):
     _gate_dropped: asyncio.Event
     """Set when the live gate drops, waking a loop that waits for its next slot."""
     _capture: _StepCapture | None
+    _requested: RequestedCapture | None
+    _requested_last_us: int | None
     _actions_failed: int
     _executed_timeouts: int
     _latency: LatencyWindow
@@ -713,6 +736,8 @@ class ReactorRobotApp(ReactorApp):
         self._gate_dropped = asyncio.Event()
         self._observing: set[asyncio.Task[None]] = set()
         self._capture = None
+        self._requested = None
+        self._requested_last_us = None
         self._actions_failed = 0
         self._executed_timeouts = 0
         self._latency = LatencyWindow()
@@ -762,6 +787,12 @@ class ReactorRobotApp(ReactorApp):
         not taken yet. Tracks that are not video, such as audio, stay the
         override's to read.
 
+        In a stepped session the capture is the request's: each camera's
+        newest frame, from the request or pushed since the last step, and the
+        ``observe`` state stamped nearest the reference stamp. The
+        observation has the same fields as a streamed one; ``repeated`` and
+        ``missing`` are always empty.
+
         Returns:
             The :class:`Observation`. An override returns whatever its
             ``generate()`` takes.
@@ -772,8 +803,13 @@ class ReactorRobotApp(ReactorApp):
                 The step is refused and nothing is taken. Also when
                 ``history_fill`` is ``"wait"`` and the newest capture's window
                 reaches back before what the session holds; that capture is
-                then used up.
+                then used up. In a stepped session, :data:`NO_OBSERVATION`
+                followed by the cameras that have no frame, leaving the frames
+                held; or the reason a stamp rule refused the capture, whose
+                frames are then used up.
         """
+        if self._stepped:
+            return self._requested_observation()
         taken = self._sync.take()
         if taken is None:
             raise ApplicationError(NO_OBSERVATION)
@@ -809,6 +845,125 @@ class ReactorRobotApp(ReactorApp):
             executed_rows=self._reports.take_rows(),
             episode=episode,
         )
+
+    def _requested_observation(self) -> Observation:
+        """Build the observation of a stepped step from the frames and states its request left.
+
+        The capture is kept in :attr:`_requested` until the step is accepted.
+
+        Raises:
+            ApplicationError: :data:`NO_OBSERVATION` with the cameras that hold
+                no frame, or the reason the capture breaks a stamp rule.
+        """
+        buffers = {name: self._input_buffers[name] for name in self._cameras}
+        empty = [name for name, buffer in buffers.items() if buffer.available == 0]
+        if empty:
+            raise ApplicationError(
+                f"{NO_OBSERVATION}: no frame on camera {', '.join(map(repr, empty))}"
+            )
+        frames: dict[str, InputFrame] = {}
+        for name, buffer in buffers.items():
+            read = buffer.try_read(1)
+            if read is None:
+                raise ApplicationError(f"{NO_OBSERVATION}: no frame on camera {name!r}")
+            frames[name] = read[0]
+        now = time.monotonic()
+        try:
+            capture = requested_capture(
+                frames,
+                self._observed.entries(),
+                reference=self._sync.reference,
+                tolerance_us=_tolerance_us(self.sync_tolerance_ms),
+                require_stamps=self.require_stamps,
+                last_us=self._requested_last_us,
+                now_us=round(now * 1_000_000),
+            )
+        except CaptureRefused as refused:
+            if refused.unstamped is not None:
+                self._unstamped += 1
+            logger.debug("requested capture refused", reason=str(refused))
+            raise ApplicationError(str(refused)) from None
+        observed_frames: dict[str, np.ndarray] = {
+            name: frame.data for name, frame in capture.frames.items()
+        }
+        observed_state: Mapping[str, Any] = capture.state.state
+        if self._history is not None:
+            if capture.jumped:
+                self._history.reset()
+            parts: dict[str, _Received] = {
+                name: _Received(frame, now) for name, frame in capture.frames.items()
+            }
+            parts[STATE_TRACK] = _Received(capture.state.state, capture.state.received_at)
+            for name, part in parts.items():
+                item = part.item if name == STATE_TRACK else part.item.data
+                self._history.push(name, capture.capture_time_us + capture.skew_us[name], item)
+            windows = _windows(self._history, capture.capture_time_us, capture.skew_us, parts)
+            if windows is None:
+                raise ApplicationError(NO_OBSERVATION)
+            observed_frames = {name: np.stack(windows[name]) for name in observed_frames}
+            observed_state = _stack_states(windows[STATE_TRACK])
+        self._requested = capture
+        episode = self._step_episode()
+        return Observation(
+            step=self._policy_steps,
+            capture_time_us=capture.capture_time_us,
+            frames=observed_frames,
+            state=observed_state,
+            task=None if episode is None else episode.task,
+            skew_us={name: capture.skew_us[name] for name in capture.frames},
+            episode=episode,
+        )
+
+    async def _run_requested_step(self, request: StepEnvelope) -> None:
+        """Write a step request's frames and run its step, as a ``ReactorApp`` does.
+
+        An accepted step also counts as one of the session's policy steps and
+        one of its episode's. The capture the default ``process_input()``
+        took becomes the one the next request's stamp must follow; a refused
+        step leaves the previous one in place.
+        """
+        async with self._step_lock:
+            session = self._sessions_started
+            for track, frames in request.media_input.items():
+                buffer = self._input_buffers.get(track)
+                if buffer is not None:
+                    for decode in frames:
+                        buffer.push(decode(), request.conn_id, session)
+            self._requested = None
+            try:
+                input = await self.process_input()
+            except ApplicationError as refused:
+                self._requested = None
+                self._refuse_step(request, session, str(refused) or type(refused).__name__)
+                return
+            self._take_requested()
+            self._policy_steps += 1
+            if self._episodes.running:
+                self._episodes.count_step()
+            self._steps_accepted += 1
+            accepted = RequestedStep(
+                request.conn_id,
+                request.request_id,
+                self._steps_accepted,
+                max_message_size=request.max_message_size,
+                stream_generation=request.stream_generation,
+            )
+            outcome = self._generate(input)
+            returned = await self.process_output(outcome)
+        report, files = await self._take_returned_files(_step_report(returned, outcome))
+        self._report_step(report, session, request=accepted, files=files)
+
+    def _take_requested(self) -> None:
+        """Keep the stamp of the capture an accepted stepped step took, and act on a clock jump."""
+        capture, self._requested = self._requested, None
+        if capture is None:
+            return
+        self._requested_last_us = capture.capture_time_us
+        if capture.jumped:
+            logger.warning("robot clock jumped between step requests")
+            self._latency.clear()
+            self._clock_offset_us = None
+            self._status_if_changed()
 
     async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
         """Turn what ``generate()`` did into what the client receives.
@@ -887,7 +1042,10 @@ class ReactorRobotApp(ReactorApp):
         message never reaches it.
         """
         entry = StampedState(capture_time_us, state, time.monotonic())
-        if self._push_state(entry) != "stale":
+        if self._stepped:
+            # A stepped step joins its state from the buffer, not the synchronizer.
+            self._observed.push(entry)
+        elif self._push_state(entry) != "stale":
             self._observed.push(entry)
         self._pushed.set()
 
@@ -1292,7 +1450,9 @@ class ReactorRobotApp(ReactorApp):
                 return
             async with self._step_lock:
                 if not self._episodes.running:
-                    await self._begin_episode(by="implicit", cut=True)
+                    # The request's own state is already held; the previous
+                    # episode's end dropped what came before it.
+                    await self._begin_episode(by="implicit", cut=False)
         await super()._dispatch_step(request)
 
     async def _dispatch_push(self, push: PushEnvelope) -> None:
@@ -1357,6 +1517,7 @@ class ReactorRobotApp(ReactorApp):
                 self._executed_timeouts = 0
                 self._latency.clear()
                 self._clock_offset_us = None
+                self._requested_last_us = None
                 self._status_base = self._sync.stats()
                 self._status_key = None
                 self._reports.reset()
@@ -1454,12 +1615,16 @@ class ReactorRobotApp(ReactorApp):
 
         Unlike :meth:`_reset_inputs`, the synchronizer keeps the stamps it
         saw, so a frame or state captured before the cut and arriving after it
-        is stale and never reaches the next episode.
+        is stale and never reaches the next episode. In a stepped session the
+        camera frames pushed and not yet used are dropped too.
         """
         self._sync.cut()
         if self._history is not None:
             self._history.reset()
         self._observed.clear()
+        if self._stepped:
+            for name in self._cameras:
+                self._input_buffers[name].clear()
 
     async def _run_streamed(self) -> None:
         """Feed the synchronizer from a reader per camera and run the policy loop.
