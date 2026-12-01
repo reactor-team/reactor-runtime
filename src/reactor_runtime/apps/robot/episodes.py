@@ -13,7 +13,8 @@ ends the episode and leaves the session ``idle``. The class's ``episodes``
 setting says who starts them: in ``"explicit"`` mode a client sends
 ``start_episode``; in ``"implicit"`` mode the first observation the policy
 steps on while none runs starts one. In both modes the robot leaving the
-session ends the episode it was in::
+session ends the episode it was in, and a class's ``max_episode_steps`` ends
+one once the policy ran that many steps in it::
 
     {"type": "start_episode", "data": {}}
     {"type": "end_episode", "data": {}}
@@ -72,8 +73,12 @@ NO_EPISODE = "no_episode"
 NOT_IN_EPISODE = "no episode is running"
 """The reason a step is refused while no episode is running and none starts on its own."""
 
-EpisodeEndReason = Literal["end_episode", "reset", "robot_left", "session_ended"]
-"""What ended an episode: ``end_episode``, ``reset``, the robot leaving, or the session ending."""
+EpisodeEndReason = Literal["end_episode", "reset", "robot_left", "session_ended", "max_episode_steps"]
+"""What ended an episode.
+
+``end_episode``, ``reset``, the robot leaving, the session ending, or the
+policy reaching the class's ``max_episode_steps`` in it.
+"""
 
 EPISODE_STARTED_ATTR = "__reactor_robot_episode_started__"
 EPISODE_ENDED_ATTR = "__reactor_robot_episode_ended__"
@@ -209,6 +214,7 @@ class EpisodeLifecycle:
         self._steps = 0
         self._started_at = 0.0
         self._ended_at = 0.0
+        self._ended_by: EpisodeEnd | None = None
 
     @property
     def phase(self) -> EpisodePhase:
@@ -241,6 +247,11 @@ class EpisodeLifecycle:
         end = time.monotonic() if self.running else self._ended_at
         return (end - self._started_at) * 1000.0
 
+    @property
+    def ended_by(self) -> EpisodeEnd | None:
+        """What ended the last episode; ``None`` while one runs, before any, or if not given."""
+        return self._ended_by
+
     def count_step(self) -> int:
         """Count one step of the running episode; return its number in it, from 0."""
         self._steps += 1
@@ -257,10 +268,11 @@ class EpisodeLifecycle:
         self._started += 1
         self._steps = 0
         self._started_at = time.monotonic()
+        self._ended_by = None
         return True
 
-    def end(self) -> bool:
-        """End the running episode; return ``False`` if none runs.
+    def end(self, by: EpisodeEnd | None = None) -> bool:
+        """End the running episode, ended *by* what, if given; return ``False`` if none runs.
 
         A refused end changes nothing.
         """
@@ -268,11 +280,12 @@ class EpisodeLifecycle:
             return False
         self._phase = "ended"
         self._ended_at = time.monotonic()
+        self._ended_by = by
         return True
 
     def reset(self) -> bool:
         """End the running episode, if any, and go back to ``idle``; return whether one ran."""
-        ended = self.end()
+        ended = self.end("reset")
         self._phase = "idle"
         return ended
 
@@ -281,3 +294,4 @@ class EpisodeLifecycle:
         self._phase = "idle"
         self._started = 0
         self._steps = 0
+        self._ended_by = None
