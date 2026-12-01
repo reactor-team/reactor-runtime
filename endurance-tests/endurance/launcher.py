@@ -264,6 +264,12 @@ def _observed_states(runner: Runner) -> int:
     return held
 
 
+def _connection_roles(runner: Runner) -> int:
+    """Count the connections a robot model keeps a role for, none for any other model."""
+    model = runner._bridge._model if runner._bridge is not None else None
+    return len(getattr(model, "_roles", ()))
+
+
 # The threads a recording runs for its own session; the reaper outlives sessions.
 _RECORDER_THREADS = frozenset({"recording-feed", "recording-watch"})
 
@@ -379,6 +385,7 @@ def build_app(
             "input_frames": _input_frames(runner),
             "step_requests": _step_requests(runner),
             "observed_states": _observed_states(runner),
+            "connection_roles": _connection_roles(runner),
             "recorder_threads": _recorder_threads(runner),
             "tasks": len(asyncio.all_tasks()),
             "executor_threads": _executor_threads(),
