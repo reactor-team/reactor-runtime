@@ -109,7 +109,12 @@ def test_the_table_has_every_command_of_the_contract() -> None:
 
 
 def test_join_is_open_to_every_role_and_observe_to_the_roles_that_step() -> None:
-    assert ReactorRobotApp.command_roles() == {"observe": {ROBOT}, "join": EVERY}
+    assert ReactorRobotApp.command_roles() == {
+        "observe": {ROBOT},
+        "join": EVERY,
+        "clock_offset": {ROBOT},
+        "get_robot_status": EVERY,
+    }
     assert Arm.command_roles()["observe"] == {ROBOT}
     assert Arm.command_roles()["join"] == EVERY
 
