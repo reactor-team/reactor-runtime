@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, dataclass_transform
 
+from reactor_runtime.apps.robot.executed import EXECUTED
 from reactor_runtime.apps.robot.status import CLOCK_OFFSET
 from reactor_runtime.core import fields as core_fields
 from reactor_runtime.core.fields import NO_DEFAULT, FieldInfo
@@ -324,8 +325,8 @@ def command_roles(app: type, roles: Mapping[str, Role]) -> Mapping[str, frozense
     name, or the inherited handler of the base that declared it, and a
     generated ``set_<field>`` takes them from the field of the state class
     *app* names. A command declared without roles maps to every role in
-    *roles*, except the built-in ``observe`` and ``clock_offset``, which map
-    to the roles that step.
+    *roles*, except the built-in ``observe``, ``clock_offset`` and
+    ``executed``, which map to the roles that step.
 
     Args:
         app: A robot policy class whose contract is built.
@@ -370,7 +371,7 @@ def command_roles(app: type, roles: Mapping[str, Role]) -> Mapping[str, frozense
                 f"({', '.join(roles)})"
             )
         table[name] = allowed
-    for robot_only in (OBSERVE, CLOCK_OFFSET):
+    for robot_only in (OBSERVE, CLOCK_OFFSET, EXECUTED):
         if robot_only in table:
             table[robot_only] = stepping_roles(roles)
     return MappingProxyType(table)
