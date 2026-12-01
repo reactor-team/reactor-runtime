@@ -39,6 +39,8 @@ class StampedViews(ReactorRobotApp):
     """Views both cameras and records the step of every ``generate()`` call."""
 
     media: TwoCameras
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
     require_stamps = False
 
     def __init__(self) -> None:

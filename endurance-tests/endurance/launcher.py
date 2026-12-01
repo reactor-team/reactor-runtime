@@ -285,6 +285,13 @@ def _executed_reports(runner: Runner) -> int:
     return 0 if reports is None else reports.held()
 
 
+def _running_episodes(runner: Runner) -> int:
+    """Count the episodes a robot model keeps running, none for any other model."""
+    model = runner._bridge._model if runner._bridge is not None else None
+    episodes = getattr(model, "_episodes", None)
+    return 1 if episodes is not None and episodes.running else 0
+
+
 # The threads a recording runs for its own session; the reaper outlives sessions.
 _RECORDER_THREADS = frozenset({"recording-feed", "recording-watch"})
 
@@ -402,6 +409,7 @@ def build_app(
             "observed_states": _observed_states(runner),
             "connection_roles": _connection_roles(runner),
             "executed_reports": _executed_reports(runner),
+            "running_episodes": _running_episodes(runner),
             "recorder_threads": _recorder_threads(runner),
             "tasks": len(asyncio.all_tasks()),
             "executor_threads": _executor_threads(),
