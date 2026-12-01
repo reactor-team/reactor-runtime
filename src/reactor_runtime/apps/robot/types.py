@@ -15,8 +15,9 @@ import numpy as np
 class Observation:
     """The camera frames and robot state of one capture, as ``generate()`` reads them.
 
-    Every frame and the state share one capture stamp, taken on the robot's
-    clock when it captured them. The mappings are read-only copies, so holding
+    Every frame and the state belong to one capture, stamped on the robot's
+    clock when it captured them; ``skew_us`` says how far each frame's own
+    stamp is from the capture's. The mappings are read-only copies, so holding
     an observation past ``generate()`` is safe; the frame arrays themselves are
     not copied.
 
