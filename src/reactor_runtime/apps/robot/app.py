@@ -18,6 +18,7 @@ from reactor_runtime.apps.robot.observe import (
 )
 from reactor_runtime.apps.robot.roles import (
     ALREADY_JOINED,
+    COMMAND_NOT_ALLOWED,
     DEFAULT_ROLES,
     NOT_JOINED,
     OPERATOR,
@@ -25,6 +26,7 @@ from reactor_runtime.apps.robot.roles import (
     Joined,
     Role,
     check_roles,
+    not_allowed_reason,
     unknown_role_reason,
 )
 from reactor_runtime.apps.robot.roles import command_roles as _command_roles
@@ -49,6 +51,8 @@ from reactor_runtime.interface.internal.reactor_core import (
     STEP_SESSION,
     CommandEnvelope,
     Inbound,
+    PushEnvelope,
+    StepEnvelope,
 )
 from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.interface.tracks import MediaInput, Output
@@ -152,6 +156,17 @@ class ReactorRobotApp(ReactorApp):
     Read it with :meth:`command_roles`. A command that names a role the class
     does not have fails when the class is defined.
 
+    Every command is checked against the sender's role when it is
+    dispatched: one the role may not send is answered with the
+    :data:`~reactor_runtime.apps.robot.roles.COMMAND_NOT_ALLOWED` code and a
+    reason naming the role and the command, and its handler is not called.
+    Only a role that steps may send ``observe``, request a step, send a
+    command as one of a step request's calls, or push frames to a stepped
+    session; a step request from any other role is refused, and its pushed
+    frames are dropped. ``join`` is open to every role, so a connection
+    checked against its default role can still take another. Commands with
+    no connection, such as a session's starting input, are not checked.
+
     Class attributes:
         roles: The roles a connection may play, by name. Defaults to
             :data:`~reactor_runtime.apps.robot.roles.DEFAULT_ROLES`: ``robot``,
@@ -246,7 +261,7 @@ class ReactorRobotApp(ReactorApp):
 
         Every command of the class's contract has an entry: the roles its
         ``@event`` or its state field named, or every role in :attr:`roles`
-        when it named none.
+        when it named none. ``observe`` maps to the roles that step.
         """
         return cls.__robot_command_roles__
 
@@ -464,37 +479,86 @@ class ReactorRobotApp(ReactorApp):
         return self.default_role if client is not None and client.system else None
 
     async def _run_command(self, envelope: CommandEnvelope) -> None:
-        """Refuse a command out of the join order, else run it as a ``ReactorApp`` does.
+        """Refuse a command out of the join order or the sender's role, else run it.
 
         A connection's first command is ``join``, sent once: any other command
         before it is answered with ``not_joined``, a second ``join`` with
-        ``already_joined``, and the handler is not called. The runtime's own
-        connection never joins, and a command with no connection, such as one
-        of the session's starting input, is not checked.
+        ``already_joined``. A command the sender's role may not send is
+        answered with ``command_not_allowed`` and a reason naming the role and
+        the command. A refused command's handler is not called. The runtime's
+        own connection never joins and plays ``default_role``; a command with
+        no connection, such as one of the session's starting input, is not
+        checked.
         """
         conn_id = envelope.conn_id
-        client = self._clients.get(conn_id) if conn_id is not None else None
-        if conn_id is not None and not (client is not None and client.system):
+        if conn_id is not None:
             name = type(envelope.command).name
-            joined = conn_id in self._roles
-            if name == "join" and joined:
-                logger.debug("join refused: the connection already joined")
-                self._fail(
-                    envelope,
-                    CommandFailure(
-                        ALREADY_JOINED,
-                        f"the connection already joined as {self._roles[conn_id]!r}",
-                    ),
+            client = self._clients.get(conn_id)
+            if not (client is not None and client.system):
+                joined = conn_id in self._roles
+                if name == "join" and joined:
+                    logger.debug("join refused: the connection already joined")
+                    self._fail(
+                        envelope,
+                        CommandFailure(
+                            ALREADY_JOINED,
+                            f"the connection already joined as {self._roles[conn_id]!r}",
+                        ),
+                    )
+                    return
+                if name != "join" and not joined:
+                    logger.debug("command refused: the connection has not joined", command=name)
+                    self._fail(
+                        envelope,
+                        CommandFailure(NOT_JOINED, f"{name} needs a join first"),
+                    )
+                    return
+            role = self._role_for(conn_id)
+            if role is not None:
+                reason = not_allowed_reason(
+                    role,
+                    name,
+                    self.command_roles().get(name, frozenset(self.roles)),
+                    in_step=envelope.step_request_id is not None,
+                    steps=self.roles[role].step,
                 )
-                return
-            if name != "join" and not joined:
-                logger.debug("command refused: the connection has not joined", command=name)
-                self._fail(
-                    envelope,
-                    CommandFailure(NOT_JOINED, f"{name} needs a join first"),
-                )
-                return
+                if reason is not None:
+                    logger.debug("command not allowed", command=name, role=role)
+                    self._fail(envelope, CommandFailure(COMMAND_NOT_ALLOWED, reason))
+                    return
         await super()._run_command(envelope)
+
+    async def _dispatch_step(self, request: StepEnvelope) -> None:
+        """Refuse a step request from a role that does not step, else take it as a ``ReactorApp``.
+
+        A connection that has not joined does not step. A request one of whose
+        calls was already refused is answered with that call's failure, as on
+        a ``ReactorApp``.
+        """
+        role = self._role_for(request.conn_id)
+        failed = (request.conn_id, request.request_id) in self._failed_step_calls
+        if (role is None or not self.roles[role].step) and not failed:
+            logger.debug("step request not allowed", role=role)
+            self._refuse_step(
+                request,
+                self._sessions_started,
+                "the connection has not joined, so it may not request a step"
+                if role is None
+                else f"role {role!r} does not step, so it may not request a step",
+            )
+            return
+        await super()._dispatch_step(request)
+
+    async def _dispatch_push(self, push: PushEnvelope) -> None:
+        """Drop frames pushed by a role that does not step, else write them as a ``ReactorApp``.
+
+        A connection that has not joined does not step.
+        """
+        role = self._role_for(push.conn_id)
+        if role is None or not self.roles[role].step:
+            logger.debug("pushed frames dropped: the role does not step", role=role)
+            return
+        await super()._dispatch_push(push)
 
     async def _dispatch_reactor_event(self, event: ReactorEvent) -> None:
         """Run the lifecycle as a ``ReactorApp`` does, then drop the inputs and roles it ends."""
