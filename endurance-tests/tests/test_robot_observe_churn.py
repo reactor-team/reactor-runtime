@@ -30,12 +30,15 @@ DESCRIPTION = (
     "and with every frame it sends an observe message carrying the frame's capture stamp "
     "and a robot state, more than the model's observe buffer holds, so the buffer fills "
     "and evicts. The model echoes a frame only once its state has joined it by stamp, so "
-    "every frame back went through the robot app's camera reader and synchronizer. Every "
+    "every frame back went through the robot app's camera reader and synchronizer. Its "
+    "observations hold a history of three instants, so it keeps a window of recent frames "
+    "and states. Every "
     "tenth frame the client also sends a malformed observe, which must be refused with "
     "invalid_observe. Before its first frame the client joins as robot, which must be "
     "answered with joined in that role, and asks for a role the model does not have, which "
     "must be refused with unknown_role. Once the client has left, the model must hold no "
-    "stamped state and no input waiting to be joined (live_observed_states), and no role "
+    "stamped state, no input waiting to be joined and nothing in its history window "
+    "(live_observed_states), and no role "
     "(live_connection_roles)."
 )
 

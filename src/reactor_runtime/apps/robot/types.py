@@ -28,9 +28,14 @@ class Observation:
             monotonic clock. It identifies the capture: the actions computed
             from this observation carry the same stamp back to the robot.
         frames: One RGB frame per camera, keyed by track name, each an
-            ``(height, width, 3)`` ``uint8`` array.
+            ``(height, width, 3)`` ``uint8`` array; with a policy ``history``
+            above 1, a ``(history, height, width, 3)`` array of the frames at
+            each instant of the window, oldest first.
         state: The robot state sent with the capture, as the JSON object the
-            robot sent. Empty when the capture carried no state.
+            robot sent. Empty when the capture carried no state. With a
+            policy ``history`` above 1, each key maps to a list of its value
+            at each instant of the window, oldest first, and ``None`` where
+            the state of an instant lacks the key.
         task: The task the policy is asked to perform, or ``None`` when no task
             is set.
         skew_us: Per camera, the stamp of its frame minus ``capture_time_us``,
