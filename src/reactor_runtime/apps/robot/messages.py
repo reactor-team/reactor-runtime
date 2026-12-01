@@ -6,7 +6,8 @@ which of its captures the result belongs to::
 
     {"type": "actions", "data": {"step": 7, "capture_time_us": 1712345678901,
      "chunk": [[0.1, 0.2], [0.15, 0.25]], "dt_ms": 20.0, "names": ["j0", "j1"],
-     "extra": {}, "generate_ms": 41.3, "observation_age_ms": 44.0}}
+     "extra": {}, "generate_ms": 41.3, "observation_age_ms": 44.0,
+     "capture_to_action_ms": 47.9}}
     {"type": "actions_failed", "data": {"step": 8, "capture_time_us": 1712345678934,
      "reason": "RuntimeError: CUDA out of memory"}}
 
@@ -62,6 +63,14 @@ class ActionsMessage(ModelMessage):
         description=(
             "Milliseconds from the runtime receiving the first frame or state of the capture "
             "to this message being sent, on the runtime's clock."
+        ),
+    )
+    capture_to_action_ms: float | None = MessageField(
+        default=None,
+        description=(
+            "Milliseconds from the capture on the robot to this message being sent, across "
+            "the robot's clock and the runtime's by the clock offset the robot reported, or "
+            "null before it reports one."
         ),
     )
 
