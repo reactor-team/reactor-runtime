@@ -279,7 +279,7 @@ async def test_the_first_unstamped_frame_of_each_session_is_warned_about(
     cameras = [
         getattr(record, "reactor_fields", {}).get("camera")
         for record in caplog.records
-        if "without a capture stamp" in record.getMessage()
+        if "unstamped frames refused" in record.getMessage()
     ]
     assert cameras == ["scene", "wrist"]
 
