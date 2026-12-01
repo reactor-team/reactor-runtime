@@ -82,12 +82,21 @@ class ViewEmitter:
         views: The output class of each camera's view, by camera name. Frames
             of any other camera are ignored.
         emit: Emits one view frame with its camera's frame interval.
+        on_emitted: Called with the camera and the frame's capture stamp,
+            ``None`` for an unstamped frame, after each emit that returned,
+            in emit order. Defaults to ``None``: nothing is called.
     """
 
-    def __init__(self, views: Mapping[str, type[Output]], emit: EmitView) -> None:
+    def __init__(
+        self,
+        views: Mapping[str, type[Output]],
+        emit: EmitView,
+        on_emitted: Callable[[str, int | None], None] | None = None,
+    ) -> None:
         """Create an emitter with nothing queued and no task running."""
         self._views = dict(views)
         self._emit = emit
+        self._on_emitted = on_emitted
         self._pacing = ViewPacing()
         self._pending: dict[str, deque[tuple[InputFrame, float | None]]] = {
             camera: deque(maxlen=VIEW_QUEUE) for camera in self._views
@@ -149,6 +158,8 @@ class ViewEmitter:
                     )
                 else:
                     self.emitted[camera] += 1
+                    if self._on_emitted is not None:
+                        self._on_emitted(camera, frame.capture_time_us)
 
 
 class PolicyPacer:

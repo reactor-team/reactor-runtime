@@ -190,6 +190,8 @@ async def test_the_actions_message_goes_on_the_wire_as_actions() -> None:
         "generate_ms",
         "observation_age_ms",
         "capture_to_action_ms",
+        "view_emitted",
+        "view_stamps",
     }
     assert ActionsFailed.name == "actions_failed"
 
