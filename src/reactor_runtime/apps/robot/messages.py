@@ -14,6 +14,13 @@ it, so a robot can drop a chunk that does not belong to the episode it is in::
     {"type": "actions_failed", "data": {"step": 8, "capture_time_us": 1712345678934,
      "reason": "RuntimeError: CUDA out of memory"}}
 
+In a stepped session the connection that requested the step reads its
+actions in the step's result instead: the result's ``data`` is the
+``actions`` message's ``data`` object, the same fields
+(:func:`actions_data`). Every other connection gets the ``actions`` message
+itself, and ``actions_failed`` goes to every connection but the requester,
+whose result carries the failure.
+
 ``episode_started`` and ``episode_ended`` mark each boundary of an episode,
 to every connection. The client whose ``start_episode`` started an episode
 also gets its ``episode_started`` as the command's reply::
@@ -44,6 +51,8 @@ class ActionsMessage(ModelMessage):
     :class:`~reactor_runtime.apps.robot.Actions`, after ``process_output()``
     and before the step's media, and only while the episode the step ran in
     is still running: a chunk computed in an episode that ended is never sent.
+    In a stepped session it goes to every connection but the one that
+    requested the step, which reads the same fields in the step's result.
     """
 
     name = "actions"
@@ -98,10 +107,23 @@ class ActionsMessage(ModelMessage):
     )
 
 
+def actions_data(message: ActionsMessage) -> dict[str, Any]:
+    """Return the fields of *message* as its ``data`` object on the wire, by field name.
+
+    A stepped step's result carries this as its ``data``, so the connection
+    that requested the step reads the same fields every other connection
+    reads in the ``actions`` message.
+    """
+    data: dict[str, Any] = message.to_wire_format()["data"]
+    return data
+
+
 class ActionsFailed(ModelMessage):
     """A step whose ``generate()`` raised, so its observation has no actions.
 
-    The policy loop goes on with the next observation.
+    The policy loop goes on with the next observation. In a stepped session it
+    goes to every connection but the one that requested the step, whose
+    result fails with the same reason.
     """
 
     step: int = MessageField(description="The step that failed, counted from 0 in the session.")
