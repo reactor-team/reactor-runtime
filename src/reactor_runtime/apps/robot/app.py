@@ -366,9 +366,11 @@ class ReactorRobotApp(ReactorApp):
 
     The robot reports how many rows of a chunk it played with the built-in
     ``executed`` command, ``{step, rows}``: the step of the ``actions``
-    message and the rows played, from the first. A report counts only for
-    the newest chunk sent; one for any other step is ignored. The rows of a
-    report that counts reach the next observation as
+    message and the rows played, from the first. Only a role that steps may
+    send it; one from any other role is refused with ``command_not_allowed``
+    and logged, and neither ends a wait nor reaches an observation. A
+    report counts only for the newest chunk sent; one for any other step is
+    ignored. The rows of a report that counts reach the next observation as
     :attr:`Observation.executed_rows`, whatever ``trigger`` says, and with
     ``trigger = "executed"`` the report is what lets that observation be
     taken. One whose ``step`` or ``rows`` is not an integer of at least 0 is
@@ -460,8 +462,8 @@ class ReactorRobotApp(ReactorApp):
 
         Every command of the class's contract has an entry: the roles its
         ``@event`` or its state field named, or every role in :attr:`roles`
-        when it named none. ``observe`` and ``clock_offset`` map to the roles
-        that step.
+        when it named none. ``observe``, ``clock_offset`` and ``executed`` map
+        to the roles that step.
         """
         return cls.__robot_command_roles__
 

@@ -6,7 +6,10 @@ with the built-in ``executed`` command::
     {"type": "executed", "data": {"step": 12, "rows": 8}}
 
 ``step`` is the step of the ``actions`` message whose chunk it played, and
-``rows`` how many of that chunk's rows it played, from the first. With the
+``rows`` how many of that chunk's rows it played, from the first. Only a role
+that steps, ``robot`` by default, may send it: the robot is the one playing the
+chunk, so a report from any other role is refused with ``command_not_allowed``
+and logged, and counts for nothing. With the
 class's ``trigger`` set to ``"executed"``, the policy loop waits for that report
 before it takes its next observation; with ``"tick"`` it never waits. Either
 way, the rows reported reach the next observation as
