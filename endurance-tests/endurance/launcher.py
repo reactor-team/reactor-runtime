@@ -253,14 +253,18 @@ def _step_requests(runner: Runner) -> int:
 def _observed_states(runner: Runner) -> int:
     """Count the stamped inputs a robot model keeps, none for any other model.
 
-    These are the states its ``observe`` messages left, and the states and
-    camera frames its synchronizer holds for a capture not yet joined.
+    These are the states its ``observe`` messages left, the states and
+    camera frames its synchronizer holds for a capture not yet joined, and
+    those its history window keeps for the observations to come.
     """
     model = runner._bridge._model if runner._bridge is not None else None
     held = len(getattr(model, "_observed", ()))
     sync = getattr(model, "_sync", None)
     if sync is not None:
         held += sum(sync.stats().buffered.values())
+    history = getattr(model, "_history", None)
+    if history is not None:
+        held += history.held()
     return held
 
 
