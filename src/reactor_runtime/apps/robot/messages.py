@@ -1,15 +1,25 @@
-"""What a robot policy tells every client: ``actions``, ``actions_failed`` and ``frames_refused``.
+"""What a robot policy tells every client: its actions, its episodes and its refused frames.
 
-Both are broadcast to every connection of the session and carry the step and
-the capture stamp of the observation the step ran on, so a robot can tell
-which of its captures the result belongs to::
+``actions`` and ``actions_failed`` are broadcast to every connection of the
+session and carry the step and the capture stamp of the observation the step
+ran on, so a robot can tell which of its captures the result belongs to.
+``actions`` also carries the episode the step ran in and the step's number in
+it, so a robot can drop a chunk that does not belong to the episode it is in::
 
     {"type": "actions", "data": {"step": 7, "capture_time_us": 1712345678901,
+     "episode_id": 2, "episode_step": 3,
      "chunk": [[0.1, 0.2], [0.15, 0.25]], "dt_ms": 20.0, "names": ["j0", "j1"],
      "extra": {}, "generate_ms": 41.3, "observation_age_ms": 44.0,
      "capture_to_action_ms": 47.9}}
     {"type": "actions_failed", "data": {"step": 8, "capture_time_us": 1712345678934,
      "reason": "RuntimeError: CUDA out of memory"}}
+
+``episode_started`` and ``episode_ended`` mark each boundary of an episode,
+to every connection::
+
+    {"type": "episode_started", "data": {"episode_id": 2}}
+    {"type": "episode_ended", "data": {"episode_id": 2, "outcome": "end_episode",
+     "steps": 41, "duration_ms": 2050.4}}
 
 ``frames_refused`` says a camera's frames are being dropped and why::
 
@@ -29,7 +39,8 @@ class ActionsMessage(ModelMessage):
 
     Sent once for every step whose ``generate()`` returned
     :class:`~reactor_runtime.apps.robot.Actions`, after ``process_output()``
-    and before the step's media.
+    and before the step's media, and only while the episode the step ran in
+    is still running: a chunk computed in an episode that ended is never sent.
     """
 
     name = "actions"
@@ -42,6 +53,15 @@ class ActionsMessage(ModelMessage):
             "The stamp of the capture the step observed, in microseconds on the robot's "
             "monotonic clock, as the robot sent it."
         )
+    )
+    episode_id: int = MessageField(
+        description=(
+            "The episode the step ran in, numbered from 1 in the session, as in "
+            "episode_started and episode_ended."
+        )
+    )
+    episode_step: int = MessageField(
+        description="The step's number in its episode, counted from 0 at the episode's start."
     )
     chunk: list[list[float]] = MessageField(
         description=(
@@ -101,3 +121,37 @@ class FramesRefused(ModelMessage):
 
     track: str = MessageField(description="The camera whose frames are dropped.")
     reason: str = MessageField(description="Why they are dropped, for a person to read.")
+
+
+class EpisodeStarted(ModelMessage):
+    """An episode that started: the policy steps from now on until it ends.
+
+    Sent to every connection after the ``episode_started`` hook ran and
+    before the episode's first ``actions``.
+    """
+
+    episode_id: int = MessageField(
+        description="The episode that started, numbered from 1 in the session."
+    )
+
+
+class EpisodeEnded(ModelMessage):
+    """An episode that ended: no ``actions`` of it is sent from now on.
+
+    Sent to every connection after the ``episode_ended`` hook ran, once for
+    every episode that started, including one the session's end cuts short.
+    """
+
+    episode_id: int = MessageField(description="The episode that ended.")
+    outcome: str = MessageField(
+        description=(
+            "What ended it: end_episode, reset, robot_left (the robot left the session) or "
+            "session_ended."
+        )
+    )
+    steps: int = MessageField(description="How many steps the policy ran in the episode.")
+    duration_ms: float = MessageField(
+        description=(
+            "Milliseconds from the episode's start to its end, on the runtime's monotonic clock."
+        )
+    )
