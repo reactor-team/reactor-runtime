@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
 from reactor_runtime.apps.robot.loop import PolicyPacer, read_camera
-from reactor_runtime.apps.robot.messages import ActionsFailed, ActionsMessage
+from reactor_runtime.apps.robot.messages import ActionsFailed, ActionsMessage, FramesRefused
 from reactor_runtime.apps.robot.observe import (
     INVALID_OBSERVE,
     ObserveBuffer,
@@ -31,7 +31,7 @@ from reactor_runtime.apps.robot.roles import (
     unknown_role_reason,
 )
 from reactor_runtime.apps.robot.roles import command_roles as _command_roles
-from reactor_runtime.apps.robot.sync import ON_LATE, InputSynchronizer, OnLate
+from reactor_runtime.apps.robot.sync import ON_LATE, InputSynchronizer, OnLate, Pushed
 from reactor_runtime.apps.robot.types import Actions, Observation
 from reactor_runtime.core.fields import InputField
 from reactor_runtime.core.model import (
@@ -99,8 +99,7 @@ class ReactorRobotApp(ReactorApp):
     stamps of the ``sync_reference`` track; every other track joins it with
     its item stamped closest to the reference stamp, at most
     ``sync_tolerance_ms`` away, so cameras stamped independently of the state
-    and of each other still form one capture. A frame that carries no
-    capture stamp cannot be joined and is dropped and counted. A capture one
+    and of each other still form one capture. A capture one
     of whose tracks has nothing to join with waits for it, at most
     ``sync_deadline_ms`` after the capture's reference item reached the
     runtime, as measured on the runtime's clock, never against the robot's
@@ -111,6 +110,19 @@ class ReactorRobotApp(ReactorApp):
     as on a ``ReactorApp``. ``generate()`` runs on a worker thread, so the
     readers keep taking frames meanwhile; command handlers and lifecycle
     hooks still wait for the step to end.
+
+    A frame that carries no ``capture_time_us`` is refused while
+    ``require_stamps`` is on, as it is by default: it is dropped and counted,
+    and every connection is told with ``frames_refused``
+    (:class:`~reactor_runtime.apps.robot.messages.FramesRefused`), once per
+    camera until a frame of that camera carries a stamp again. The stamps of
+    each camera, and of the state, must increase: a frame or state stamped at
+    or before the newest one of its track is stale, dropped and counted. A
+    stamp more than :data:`~reactor_runtime.apps.robot.sync.CLOCK_JUMP_US`
+    (10 s) before or after the newest stamp of any track means the robot's
+    clock jumped, as when the robot restarts: the synchronizer and the
+    ``observe`` states held are dropped, and the item is kept as the first
+    of the new clock. A smaller step back is stale, not a jump.
 
     The default ``process_input()`` takes the newest complete capture not
     used yet and builds its :class:`Observation`; with none, it refuses the
@@ -198,6 +210,12 @@ class ReactorRobotApp(ReactorApp):
             them in :attr:`Observation.missing`. ``"drop"``, the default,
             discards the capture. Anything else fails when the class is
             defined.
+        require_stamps: Whether a camera frame must carry its
+            ``capture_time_us``. Defaults to ``True``: an unstamped frame is
+            refused. ``False`` stamps an unstamped frame with when it reached
+            the runtime, in microseconds on the runtime's monotonic clock, so
+            it only joins frames and states stamped on that clock. A value
+            that is not a ``bool`` fails when the class is defined.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -229,6 +247,7 @@ class ReactorRobotApp(ReactorApp):
     sync_tolerance_ms: ClassVar[float] = SYNC_TOLERANCE_MS
     sync_deadline_ms: ClassVar[float | None] = None
     on_late: ClassVar[OnLate] = "drop"
+    require_stamps: ClassVar[bool] = True
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
 
     _observed: ObserveBuffer
@@ -236,6 +255,7 @@ class ReactorRobotApp(ReactorApp):
     _sync: InputSynchronizer
     _cameras: tuple[str, ...]
     _unstamped: int
+    _refusing: set[str]
     _policy_steps: int
     _capture: _StepCapture | None
 
@@ -249,6 +269,11 @@ class ReactorRobotApp(ReactorApp):
             )
         _check_sync(cls.__qualname__, cameras, cls.sync_reference, cls.sync_tolerance_ms)
         _check_late(cls.__qualname__, cls.sync_deadline_ms, cls.on_late)
+        if not isinstance(cls.require_stamps, bool):
+            raise TypeError(
+                f"{cls.__qualname__}.require_stamps must be True or False, "
+                f"got {cls.require_stamps!r}"
+            )
         check_roles(cls.__qualname__, cls.roles, cls.default_role)
         cls.__robot_command_roles__ = _command_roles(cls, cls.roles)
 
@@ -277,8 +302,10 @@ class ReactorRobotApp(ReactorApp):
                 None if self.sync_deadline_ms is None else _tolerance_us(self.sync_deadline_ms)
             ),
             on_late=self.on_late,
+            check_stamps=True,
         )
         self._unstamped = 0
+        self._refusing = set()
         self._policy_steps = 0
         self._capture = None
 
@@ -408,8 +435,8 @@ class ReactorRobotApp(ReactorApp):
             logger.debug("observe refused", reason=str(refused))
             raise CommandError(INVALID_OBSERVE, str(refused)) from None
         entry = StampedState(stamp, robot_state, time.monotonic())
-        self._observed.push(entry)
         self._push_state(entry)
+        self._observed.push(entry)
 
     @event(name="join", description="Take a role in the session.")
     def _join(
@@ -528,6 +555,7 @@ class ReactorRobotApp(ReactorApp):
         """
         drops = self._gate_drops
         self._sync.reset()
+        self._refusing.clear()
         for entry in self._observed.entries():
             self._push_state(entry)
         readers = [
@@ -646,20 +674,51 @@ class ReactorRobotApp(ReactorApp):
 
     def _push_state(self, entry: StampedState) -> None:
         """Hand one stamped robot state to the synchronizer, with when it arrived."""
-        self._sync.push(
+        self._on_pushed(
             STATE_TRACK,
-            entry.capture_time_us,
-            _Received(entry.state, entry.received_at),
-            arrived_at=entry.received_at,
+            self._sync.push(
+                STATE_TRACK,
+                entry.capture_time_us,
+                _Received(entry.state, entry.received_at),
+                arrived_at=entry.received_at,
+            ),
         )
 
     def _take_frame(self, camera: str, frame: InputFrame) -> None:
-        """Hand one camera frame to the synchronizer, or count it when it has no stamp."""
-        if frame.capture_time_us is None:
-            self._unstamped += 1
-            return
+        """Hand one camera frame to the synchronizer, or refuse it when it has no stamp."""
         now = time.monotonic()
-        self._sync.push(camera, frame.capture_time_us, _Received(frame, now), arrived_at=now)
+        stamp = frame.capture_time_us
+        if stamp is None:
+            if self.require_stamps:
+                self._refuse_unstamped(camera)
+                return
+            stamp = round(now * 1_000_000)
+        else:
+            self._refusing.discard(camera)
+        pushed = self._sync.push(camera, stamp, _Received(frame, now), arrived_at=now)
+        self._on_pushed(camera, pushed)
+
+    def _refuse_unstamped(self, camera: str) -> None:
+        """Count an unstamped frame and tell every connection the first time in a row."""
+        self._unstamped += 1
+        if camera in self._refusing:
+            return
+        self._refusing.add(camera)
+        reason = (
+            f"frames on camera {camera!r} carry no capture_time_us; this policy requires "
+            "every frame to be stamped with its capture time, so they are dropped"
+        )
+        logger.warning("unstamped frames refused", camera=camera)
+        if self._out_broadcast is not None:
+            self._out_broadcast(FramesRefused(track=camera, reason=reason))
+
+    def _on_pushed(self, track: str, pushed: Pushed) -> None:
+        """Log what the synchronizer did with an item, and drop old states on a clock jump."""
+        if pushed == "stale":
+            logger.debug("stale stamp dropped", track=track)
+        elif pushed == "jump":
+            logger.warning("robot clock jumped: the synchronizer starts over", track=track)
+            self._observed.clear()
 
 
 ReactorRobotApp.__robot_command_roles__ = _command_roles(ReactorRobotApp, ReactorRobotApp.roles)
