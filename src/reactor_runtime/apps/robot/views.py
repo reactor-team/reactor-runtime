@@ -11,10 +11,17 @@ schema like any other track, and a client resumes it to watch it.
 
 Each view plays out at its camera's own rate, as :class:`ViewPacing`
 measures it from the interval between the camera's frames.
+
+A frame emitted on a view carries no ``capture_time_us``: output frames have
+no stamp of their own. :class:`ViewStamps` records, per view and in emit order,
+the stamp of every frame emitted, and the class sends the newest of them in
+each ``actions`` and ``robot_status``, so a client watching a view can give
+each frame its stamp by the order the frames arrive in.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -25,6 +32,9 @@ VIEW_SUFFIX = "_view"
 
 MAX_VIEW_INTERVAL_S = 1.0
 """The longest interval between two frames of a camera that sets its view's rate, in seconds."""
+
+VIEW_STAMPS = 64
+"""How many of the newest stamps emitted on each view a message carries."""
 
 
 def view_name(camera: str) -> str:
@@ -87,6 +97,59 @@ class ViewPacing:
         if not 0 < interval <= MAX_VIEW_INTERVAL_S:
             return None
         return interval
+
+
+class ViewStamps:
+    """The capture stamps of the frames emitted on each view, in emit order.
+
+    Each view counts the frames emitted on it and keeps the stamps of the
+    newest *size*, oldest first. With ``emitted`` frames counted and ``k``
+    stamps kept, the stamp at position ``i`` is that of frame number
+    ``emitted - k + i``, counting the view's frames from 0; messages that
+    list overlapping windows therefore line up by that number. A frame that
+    reached the view without a stamp is recorded as ``None``, so every frame
+    emitted has its place.
+
+    A frame is recorded once its emit returned. Emits drop frames rather
+    than wait (``drop=True``), so a frame recorded may still never reach a
+    connection whose playout is behind; a client matching by arrival order
+    stays in step only while none is dropped on its way.
+
+    Args:
+        cameras: The cameras that have a view. Stamps of any other camera
+            are ignored.
+        size: How many of the newest stamps each view keeps. Defaults to
+            :data:`VIEW_STAMPS`.
+    """
+
+    def __init__(self, cameras: Iterable[str], size: int = VIEW_STAMPS) -> None:
+        """Create a record with no frame emitted on any of *cameras*' views."""
+        self._stamps: dict[str, deque[int | None]] = {
+            camera: deque(maxlen=size) for camera in cameras
+        }
+        self._emitted: dict[str, int] = dict.fromkeys(self._stamps, 0)
+
+    def add(self, camera: str, capture_time_us: int | None) -> None:
+        """Record that a frame stamped *capture_time_us* was emitted on *camera*'s view."""
+        stamps = self._stamps.get(camera)
+        if stamps is None:
+            return
+        stamps.append(capture_time_us)
+        self._emitted[camera] += 1
+
+    def emitted(self) -> dict[str, int]:
+        """Return how many frames were emitted on each view, by camera name."""
+        return dict(self._emitted)
+
+    def stamps(self) -> dict[str, list[int | None]]:
+        """Return the stamps of the newest frames emitted on each view, oldest first."""
+        return {camera: list(stamps) for camera, stamps in self._stamps.items()}
+
+    def reset(self) -> None:
+        """Forget every frame emitted, so each view counts from 0 again."""
+        for stamps in self._stamps.values():
+            stamps.clear()
+        self._emitted = dict.fromkeys(self._stamps, 0)
 
 
 def resolve_views(owner: str, cameras: tuple[str, ...], views: Any) -> tuple[str, ...]:

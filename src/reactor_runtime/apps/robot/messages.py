@@ -1,15 +1,22 @@
 """What a robot policy tells every client: ``actions``, ``actions_failed`` and ``frames_refused``.
 
-Both are broadcast to every connection of the session and carry the step and
-the capture stamp of the observation the step ran on, so a robot can tell
-which of its captures the result belongs to::
+``actions`` and ``actions_failed`` are broadcast to every connection of the
+session and carry the step and the capture stamp of the observation the step
+ran on, so a robot can tell which of its captures the result belongs to::
 
     {"type": "actions", "data": {"step": 7, "capture_time_us": 1712345678901,
      "chunk": [[0.1, 0.2], [0.15, 0.25]], "dt_ms": 20.0, "names": ["j0", "j1"],
      "extra": {}, "generate_ms": 41.3, "observation_age_ms": 44.0,
+     "view_emitted": {"scene": 1204},
+     "view_stamps": {"scene": [..., 1712345678868, 1712345678901]},
      "capture_to_action_ms": 47.9}}
     {"type": "actions_failed", "data": {"step": 8, "capture_time_us": 1712345678934,
      "reason": "RuntimeError: CUDA out of memory"}}
+
+``view_emitted`` and ``view_stamps`` give the stamps of the newest frames
+emitted on each camera's view
+(:class:`~reactor_runtime.apps.robot.views.ViewStamps`), which output frames
+do not carry themselves.
 
 ``frames_refused`` says a camera's frames are being dropped and why::
 
@@ -64,6 +71,20 @@ class ActionsMessage(ModelMessage):
             "Milliseconds from the runtime receiving the first frame or state of the capture "
             "to this message being sent, on the runtime's clock."
         ),
+    )
+    view_emitted: dict[str, int] = MessageField(
+        description=(
+            "Frames emitted in the session on each camera's view, by camera name; empty when "
+            "the class views no camera."
+        )
+    )
+    view_stamps: dict[str, list[int | None]] = MessageField(
+        description=(
+            "The capture_time_us of the newest frames emitted on each camera's view, by camera "
+            "name, oldest first, null for a frame that had none. The last is the stamp of the "
+            "view's frame number view_emitted - 1, counted from 0, so a client gives each view "
+            "frame its stamp by the order the frames arrive in."
+        )
     )
     capture_to_action_ms: float | None = MessageField(
         default=None,
