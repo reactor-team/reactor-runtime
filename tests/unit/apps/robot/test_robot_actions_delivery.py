@@ -185,6 +185,8 @@ async def test_the_actions_message_goes_on_the_wire_as_actions() -> None:
     assert set(wire["data"]) == {
         "step",
         "capture_time_us",
+        "episode_id",
+        "episode_step",
         "chunk",
         "dt_ms",
         "names",

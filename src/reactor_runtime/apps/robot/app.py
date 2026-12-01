@@ -41,7 +41,13 @@ from reactor_runtime.apps.robot.loop import (
     ViewEmitter,
     read_camera,
 )
-from reactor_runtime.apps.robot.messages import ActionsFailed, ActionsMessage, FramesRefused
+from reactor_runtime.apps.robot.messages import (
+    ActionsFailed,
+    ActionsMessage,
+    EpisodeEnded,
+    EpisodeStarted,
+    FramesRefused,
+)
 from reactor_runtime.apps.robot.observe import (
     INVALID_OBSERVE,
     ObserveBuffer,
@@ -253,6 +259,16 @@ class ReactorRobotApp(ReactorApp):
     receive the :class:`~reactor_runtime.apps.robot.Episode`. They run on the
     event loop under the step lock, and an error they raise is logged.
 
+    Every connection hears each boundary: ``episode_started``
+    (:class:`~reactor_runtime.apps.robot.messages.EpisodeStarted`) once the
+    ``episode_started`` hook returned and before the episode's first
+    ``actions``, and ``episode_ended``
+    (:class:`~reactor_runtime.apps.robot.messages.EpisodeEnded`) once the
+    ``episode_ended`` hook returned, with what ended it as its ``outcome``,
+    the steps it ran and how long it lasted. Each observation names its
+    episode in :attr:`Observation.episode`, and each ``actions`` names it
+    in ``episode_id``, with the step's number in it as ``episode_step``.
+
     Class attributes:
         episodes: Who starts an episode. ``"explicit"``, the default: a
             client, with ``start_episode``; until then the policy does not
@@ -388,8 +404,10 @@ class ReactorRobotApp(ReactorApp):
     :class:`Actions` sends an ``actions`` message
     (:class:`~reactor_runtime.apps.robot.messages.ActionsMessage`) to every
     connection, stamped with the step and the ``capture_time_us`` of its
-    observation, before the step's media and report. This delivery is the
-    class's own: ``process_output()`` cannot replace or suppress it, only add
+    observation and with its episode, before the step's media and report.
+    Actions whose episode is no longer running when they would leave are
+    not sent: no chunk of an episode that ended reaches a client. This
+    delivery is the class's own: ``process_output()`` cannot replace or suppress it, only add
     to it. Actions whose ``extra`` cannot be written as JSON are not sent; the
     step is answered with ``actions_failed`` instead and reported with the
     error. Every step that ran is reported with :meth:`complete_step`, as on a
@@ -621,9 +639,10 @@ class ReactorRobotApp(ReactorApp):
         values, oldest first, the capture's last; ``skew_us``, ``repeated``
         and ``missing`` describe the capture's own instant. Its
         ``executed_rows`` holds the robot's ``executed`` report for the newest
-        chunk sent, if one came in and no earlier observation took it.
-        Override to shape
-        the observation; call ``super()`` to take the capture.
+        chunk sent, if one came in and no earlier observation took it. Its
+        ``episode`` is the running episode or, in ``"implicit"`` mode with none
+        running, the one this observation's step starts. Override to shape the
+        observation; call ``super()`` to take the capture.
 
         Returns:
             The :class:`Observation`. An override returns whatever its
@@ -668,6 +687,7 @@ class ReactorRobotApp(ReactorApp):
             repeated=taken.repeated,
             missing=taken.missing,
             executed_rows=self._reports.take_rows(),
+            episode=self._step_episode(),
         )
 
     async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
@@ -935,6 +955,18 @@ class ReactorRobotApp(ReactorApp):
         """
         return self._episodes.phase
 
+    def _step_episode(self) -> Episode | None:
+        """Return the episode the next policy step runs in, or ``None`` if it runs in none.
+
+        That is the running episode or, in ``"implicit"`` mode with none
+        running, the one the step starts.
+        """
+        if self._episodes.running:
+            return Episode(self._episodes.started)
+        if self.episodes == "implicit":
+            return Episode(self._episodes.started + 1)
+        return None
+
     def robot_status(self) -> RobotStatus:
         """Return the session's ``robot_status`` as it stands now.
 
@@ -1097,9 +1129,10 @@ class ReactorRobotApp(ReactorApp):
         await self._call_hook(
             self.__robot_episode_hooks__.get("episode_started"), None, episode=Episode(index)
         )
+        await self.send(EpisodeStarted(episode_id=index))
 
     async def _finish_episode(self, by: EpisodeEnd) -> None:
-        """End the running episode, drop the inputs it held and run the ``episode_ended`` hook.
+        """End the running episode, drop its inputs, run ``episode_ended`` and tell every client.
 
         The caller holds the step lock and has checked that an episode runs.
         """
@@ -1111,6 +1144,14 @@ class ReactorRobotApp(ReactorApp):
             self.__robot_episode_hooks__.get("episode_ended"),
             None,
             episode=Episode(index, ended_by=by),
+        )
+        await self.send(
+            EpisodeEnded(
+                episode_id=index,
+                outcome=by,
+                steps=self._episodes.steps,
+                duration_ms=self._episodes.duration_ms,
+            )
         )
 
     def _cut_inputs(self) -> None:
@@ -1244,6 +1285,11 @@ class ReactorRobotApp(ReactorApp):
                     self._capture = _StepCapture(
                         observation.step, observation.capture_time_us, time.monotonic()
                     )
+                episode_step = self._episodes.count_step()
+                if self._capture is not None:
+                    self._capture = replace(
+                        self._capture, episode=self._episodes.started, episode_step=episode_step
+                    )
                 self._policy_steps += 1
                 input_ms = (time.perf_counter() - input_started) * 1000.0
                 self._report_input_waits(session)
@@ -1277,13 +1323,21 @@ class ReactorRobotApp(ReactorApp):
         """Send the step's actions to every connection; return why they were not sent, if not.
 
         Sends nothing for a step whose ``generate()`` did not return
-        :class:`Actions`, or whose capture is unknown.
+        :class:`Actions`, whose capture is unknown, or whose episode is no
+        longer running, as when ``process_output()`` ended it.
         """
         actions = outcome.result
         capture = self._capture
         if outcome.error is not None or not isinstance(actions, Actions) or capture is None:
             if isinstance(actions, Actions) and capture is None:
                 logger.warning("actions not sent: the step's input is not an Observation")
+            return None
+        if not self._episodes.running or self._episodes.started != capture.episode:
+            logger.info(
+                "actions not sent: their episode ended",
+                step=capture.step,
+                episode=capture.episode,
+            )
             return None
         extra = dict(actions.extra)
         try:
@@ -1304,6 +1358,8 @@ class ReactorRobotApp(ReactorApp):
             ActionsMessage(
                 step=capture.step,
                 capture_time_us=capture.capture_time_us,
+                episode_id=capture.episode,
+                episode_step=capture.episode_step,
                 chunk=actions.chunk.tolist(),
                 dt_ms=actions.dt_ms,
                 names=None if actions.names is None else list(actions.names),
@@ -1478,11 +1534,17 @@ class _Received:
 
 @dataclass(frozen=True, slots=True)
 class _StepCapture:
-    """The capture the running step observed: its step, its stamp and when it first arrived."""
+    """The capture the running step observed: its step, its stamp and when it first arrived.
+
+    ``episode`` and ``episode_step`` are the episode the step runs in and the
+    step's number in it, set once the step is in its episode.
+    """
 
     step: int
     capture_time_us: int
     received_at: float
+    episode: int = 0
+    episode_step: int = 0
 
 
 def _status_key(status: RobotStatus) -> tuple[Any, ...]:
