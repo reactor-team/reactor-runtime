@@ -6,7 +6,7 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
@@ -52,6 +52,7 @@ from reactor_runtime.apps.robot.sync import (
     SyncStats,
 )
 from reactor_runtime.apps.robot.types import Actions, Observation
+from reactor_runtime.apps.robot.views import declare_views, resolve_views
 from reactor_runtime.core.fields import InputField
 from reactor_runtime.core.model import (
     ClientDisconnected,
@@ -260,6 +261,17 @@ class ReactorRobotApp(ReactorApp):
             the window holds in each of them. ``"wait"`` refuses the step
             with :data:`NO_OBSERVATION` until every camera and the state go
             back far enough. Anything else fails when the class is defined.
+        views: The cameras that get a view, the output a client watches the
+            camera on, by name. Defaults to ``None``: every camera. ``()``
+            views none. Each camera viewed gets a video output named
+            ``<camera>_view`` (:func:`~reactor_runtime.apps.robot.views.view_name`),
+            declared when the class is defined; to a client it is an
+            ordinary output, listed in the contract and the schema with the
+            class's own, which a client resumes to watch the camera. Read the
+            outputs with :meth:`view_outputs`. A value that is a string or
+            not a collection, or that names a camera the class does not
+            have or one camera twice, fails when the class is defined, and
+            so does a view whose name is also one of the class's inputs.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -323,6 +335,8 @@ class ReactorRobotApp(ReactorApp):
     require_stamps: ClassVar[bool] = True
     history: ClassVar[int] = 1
     history_fill: ClassVar[HistoryFill] = "pad_oldest"
+    views: ClassVar[Collection[str] | None] = None
+    __robot_views__: ClassVar[Mapping[str, type[Output]]] = {}
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
 
     _observed: ObserveBuffer
@@ -359,6 +373,19 @@ class ReactorRobotApp(ReactorApp):
         _check_history(cls.__qualname__, cls.history, cls.history_fill, _fps_is_author_pinned(cls))
         check_roles(cls.__qualname__, cls.roles, cls.default_role)
         cls.__robot_command_roles__ = _command_roles(cls, cls.roles)
+        cls.__robot_views__ = declare_views(
+            cls, resolve_views(cls.__qualname__, cameras, cls.views), _input_names(cls)
+        )
+
+    @classmethod
+    def view_outputs(cls) -> Mapping[str, type[Output]]:
+        """Return the output class of each camera's view, by camera name.
+
+        One entry per camera the class's ``views`` names, in the order the
+        cameras are declared; each class holds the one video track
+        ``<camera>_view``. Empty when the class views no camera.
+        """
+        return cls.__robot_views__
 
     @classmethod
     def command_roles(cls) -> Mapping[str, frozenset[str]]:
@@ -1024,6 +1051,15 @@ def _camera_names(cls: type[ReactorApp]) -> tuple[str, ...]:
         return ()
     _, inputs = holder
     return tuple(name for name, info in inputs.__tracks__.items() if info.kind is TrackKind.VIDEO)
+
+
+def _input_names(cls: type[ReactorApp]) -> tuple[str, ...]:
+    """Return every input track *cls* declares, video or audio."""
+    holder = cls._find_holder(MediaInput)
+    if holder is None:
+        return ()
+    _, inputs = holder
+    return tuple(inputs.__tracks__)
 
 
 def _check_sync(owner: str, cameras: tuple[str, ...], reference: Any, tolerance_ms: Any) -> None:
