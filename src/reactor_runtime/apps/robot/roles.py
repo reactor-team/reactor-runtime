@@ -40,7 +40,7 @@ from types import MappingProxyType
 from typing import Any
 
 from reactor_runtime.apps.robot.executed import EXECUTED
-from reactor_runtime.apps.robot.status import CLOCK_OFFSET
+from reactor_runtime.apps.robot.status import CLOCK_OFFSET, SET_POLICY_ENABLED
 from reactor_runtime.core import fields as core_fields
 from reactor_runtime.core.fields import NO_DEFAULT, FieldInfo
 from reactor_runtime.interface.events.decorators import (
@@ -151,6 +151,11 @@ def unknown_role_reason(role: Any, roles: Mapping[str, Role]) -> str | None:
 def stepping_roles(roles: Mapping[str, Role]) -> frozenset[str]:
     """Return the names of the roles in *roles* that step."""
     return frozenset(name for name, role in roles.items() if role.step)
+
+
+def watching_roles(roles: Mapping[str, Role]) -> frozenset[str]:
+    """Return the names of the roles in *roles* that do not step."""
+    return frozenset(name for name, role in roles.items() if not role.step)
 
 
 def not_allowed_reason(
@@ -302,7 +307,8 @@ def command_roles(app: type, roles: Mapping[str, Role]) -> Mapping[str, frozense
     ``set_<field>`` takes them from the field of the state class *app* names.
     A command declared without roles maps to every role in *roles*, except
     the built-in ``observe``, ``clock_offset`` and ``executed``, which map to
-    the roles that step.
+    the roles that step, and ``set_policy_enabled``, which maps to the roles
+    that do not.
 
     Args:
         app: A robot policy class.
@@ -346,6 +352,8 @@ def command_roles(app: type, roles: Mapping[str, Role]) -> Mapping[str, frozense
     for robot_only in (OBSERVE, CLOCK_OFFSET, EXECUTED):
         if robot_only in table:
             table[robot_only] = stepping_roles(roles)
+    if SET_POLICY_ENABLED in table:
+        table[SET_POLICY_ENABLED] = watching_roles(roles)
     return MappingProxyType(table)
 
 
