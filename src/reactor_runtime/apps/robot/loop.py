@@ -6,7 +6,9 @@ reach the :class:`~reactor_runtime.apps.robot.sync.InputSynchronizer` while
 ``generate()`` runs. Before that, a reader hands the frame to the
 :class:`ViewEmitter`, which emits it on the camera's view without the
 reader waiting for it. The policy loop asks for an observation at the pace a
-:class:`PolicyPacer` sets.
+:class:`PolicyPacer` sets and, with the class's ``trigger`` set to
+``"executed"``, once the robot has reported the previous chunk played
+(:class:`~reactor_runtime.apps.robot.executed.ExecutedReports`).
 """
 
 from __future__ import annotations

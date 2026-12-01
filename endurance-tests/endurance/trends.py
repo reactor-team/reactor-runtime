@@ -147,6 +147,10 @@ class Sample:
     # Connections a robot model still keeps a role for, with no client
     # connected.
     live_connection_roles: int = 0
+    # What a robot model still keeps of its executed reports, the chunk it
+    # sent, the report it waits for and the rows reported, with no client
+    # connected.
+    live_executed_reports: int = 0
 
 
 def cpu_deltas(samples: list[Sample]) -> list[float]:
@@ -456,6 +460,7 @@ ZERO_FIELDS = (
     "live_avatar_replies",
     "live_observed_states",
     "live_connection_roles",
+    "live_executed_reports",
 )
 
 

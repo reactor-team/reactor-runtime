@@ -52,6 +52,13 @@ class Observation:
         missing: The cameras that have no frame in this observation, and so no
             key in ``frames``, and ``"state"`` when the capture's state did
             not arrive in time and ``state`` is empty. Empty by default.
+        executed_rows: How many rows of the newest chunk sent before this
+            observation the robot reports it played, from the first, with
+            the ``executed`` message; a policy with ``trigger = "executed"``
+            has it on every step that follows one that sent a chunk. ``None`` when no chunk
+            was sent yet, the robot has not reported the newest one, or an
+            earlier observation already took its report. Defaults to
+            ``None``.
     """
 
     step: int
@@ -62,6 +69,7 @@ class Observation:
     skew_us: Mapping[str, int] = field(default_factory=dict)
     repeated: frozenset[str] = frozenset()
     missing: frozenset[str] = frozenset()
+    executed_rows: int | None = None
 
     def __post_init__(self) -> None:
         """Keep read-only copies of the mappings and sets the caller passed."""
