@@ -13,6 +13,15 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from reactor_runtime.apps.robot.episodes import (
+    EPISODE_MODES,
+    EPISODE_RUNNING,
+    NO_EPISODE,
+    NOT_IN_EPISODE,
+    EpisodeLifecycle,
+    EpisodeMode,
+    EpisodePhase,
+)
 from reactor_runtime.apps.robot.executed import (
     INVALID_EXECUTED,
     TRIGGERS,
@@ -206,7 +215,33 @@ class ReactorRobotApp(ReactorApp):
     checked against its default role can still take another. Commands with
     no connection, such as a session's starting input, are not checked.
 
+    The policy runs inside episodes
+    (:mod:`~reactor_runtime.apps.robot.episodes`), one at a time: a session
+    is ``idle`` until an episode starts, ``running`` while it runs, and
+    ``ended`` once it ends, until the next one starts or ``reset`` brings it
+    back to ``idle``. ``generate()`` is called only while an episode runs; a
+    step with none running is refused, as one with no observation is, and
+    the captures meanwhile are left to the synchronizer. The built-in
+    commands, open to every role, are ``start_episode``, refused with
+    :data:`~reactor_runtime.apps.robot.episodes.EPISODE_RUNNING` while one
+    runs, ``end_episode``, refused with
+    :data:`~reactor_runtime.apps.robot.episodes.NO_EPISODE` while none
+    runs, and ``reset``, which ends the running episode, if any, and is
+    never refused. The robot leaving ends the running episode: the last
+    connection whose role steps leaving, or the last connection of any role.
+    A session starts ``idle``, and its end drops its episodes. Read the
+    phase with :meth:`episode_phase`. A subclass that declares its own
+    ``start_episode``, ``end_episode`` or ``reset`` command fails when the
+    class is defined.
+
     Class attributes:
+        episodes: Who starts an episode. ``"explicit"``, the default: a
+            client, with ``start_episode``; until then the policy does not
+            step. ``"implicit"``: the first observation the streamed policy
+            loop takes while none runs, or the first step request of a
+            stepped session, starts one, so a robot that never sends
+            ``start_episode`` still gets its actions. Anything else fails
+            when the class is defined.
         roles: The roles a connection may play, by name. Defaults to
             :data:`~reactor_runtime.apps.robot.roles.DEFAULT_ROLES`: ``robot``,
             which steps, and ``operator``, which does not. A class that is not
@@ -416,6 +451,7 @@ class ReactorRobotApp(ReactorApp):
     ``generate()`` is re-raised, as on a ``ReactorApp``.
     """
 
+    episodes: ClassVar[EpisodeMode] = "explicit"
     roles: ClassVar[Mapping[str, Role]] = DEFAULT_ROLES
     default_role: ClassVar[str] = OPERATOR
     sync_reference: ClassVar[str | None] = None
@@ -432,6 +468,7 @@ class ReactorRobotApp(ReactorApp):
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
 
     _observed: ObserveBuffer
+    _episodes: EpisodeLifecycle
     _roles: dict[ConnId, str]
     _sync: InputSynchronizer
     _history: HistoryWindow | None
@@ -474,6 +511,11 @@ class ReactorRobotApp(ReactorApp):
                 f"got {cls.trigger!r}"
             )
         check_executed_timeout(cls.__qualname__, cls.executed_timeout_ms)
+        if not isinstance(cls.episodes, str) or cls.episodes not in EPISODE_MODES:
+            raise TypeError(
+                f"{cls.__qualname__}.episodes must be one of {', '.join(EPISODE_MODES)}, "
+                f"got {cls.episodes!r}"
+            )
         check_roles(cls.__qualname__, cls.roles, cls.default_role)
         cls.__robot_command_roles__ = _command_roles(cls, cls.roles)
         cls.__robot_views__ = declare_views(
@@ -503,9 +545,10 @@ class ReactorRobotApp(ReactorApp):
         return cls.__robot_command_roles__
 
     def _on_loop_ready(self) -> None:
-        """Create the loop-bound state: roles, observe buffer, synchronizer and policy switch."""
+        """Create the loop-bound roles, episodes, observe buffer, synchronizer and policy switch."""
         super()._on_loop_ready()
         self._roles = {}
+        self._episodes = EpisodeLifecycle()
         self._observed = ObserveBuffer()
         self._cameras = _camera_names(type(self))
         self._sync = InputSynchronizer(
@@ -819,6 +862,53 @@ class ReactorRobotApp(ReactorApp):
         """Answer the sender with the session's ``robot_status``."""
         return self._status()
 
+    @event(name="start_episode", description="Start an episode: the policy runs until it ends.")
+    def _start_episode(self) -> None:
+        """Start an episode from ``idle`` or ``ended``.
+
+        Raises:
+            CommandError: ``episode_running``, while an episode is running. It
+                goes on.
+        """
+        if not self._episodes.start():
+            raise CommandError(
+                EPISODE_RUNNING,
+                "an episode is already running; end it with end_episode or reset first",
+            )
+        logger.info("episode started", episode=self._episodes.started)
+
+    @event(name="end_episode", description="End the running episode: the policy stops.")
+    def _end_episode(self) -> None:
+        """End the running episode; the session is ``ended`` until the next one starts.
+
+        Raises:
+            CommandError: ``no_episode``, while no episode is running.
+        """
+        if not self._episodes.end():
+            raise CommandError(
+                NO_EPISODE, f"no episode is running; the session is {self._episodes.phase}"
+            )
+        logger.info("episode ended", episode=self._episodes.started, by="end_episode")
+
+    @event(
+        name="reset",
+        description="End the running episode, if any, and go back to idle.",
+    )
+    def _reset(self) -> None:
+        """End the running episode, if any, and leave the session ``idle``; never refused."""
+        if self._episodes.reset():
+            logger.info("episode ended", episode=self._episodes.started, by="reset")
+
+    def episode_phase(self) -> EpisodePhase:
+        """Return where the session stands in its episode life cycle.
+
+        Returns:
+            ``"idle"`` before its first episode and after ``reset``,
+            ``"running"`` while an episode runs and the policy steps,
+            ``"ended"`` once it ended, until the next one starts.
+        """
+        return self._episodes.phase
+
     def robot_status(self) -> RobotStatus:
         """Return the session's ``robot_status`` as it stands now.
 
@@ -877,7 +967,10 @@ class ReactorRobotApp(ReactorApp):
         """Refuse a step request from a role that does not step, else take it as a ``ReactorApp``.
 
         A request one of whose calls was already refused is answered with that
-        call's failure, as on a ``ReactorApp``.
+        call's failure, as on a ``ReactorApp``. One that would run while no
+        episode is running is refused with
+        :data:`~reactor_runtime.apps.robot.episodes.NOT_IN_EPISODE` in
+        ``"explicit"`` mode, and starts an episode in ``"implicit"`` mode.
         """
         role = self._role_for(request.conn_id)
         failed = (request.conn_id, request.request_id) in self._failed_step_calls
@@ -889,6 +982,12 @@ class ReactorRobotApp(ReactorApp):
                 f"role {role!r} does not step, so it may not request a step",
             )
             return
+        if not failed and self._step_closed() is None and not self._episodes.running:
+            if self.episodes == "explicit":
+                logger.debug("step request refused: no episode is running")
+                self._refuse_step(request, self._sessions_started, NOT_IN_EPISODE)
+                return
+            self._start_implicit_episode()
         await super()._dispatch_step(request)
 
     async def _dispatch_push(self, push: PushEnvelope) -> None:
@@ -900,13 +999,29 @@ class ReactorRobotApp(ReactorApp):
         await super()._dispatch_push(push)
 
     async def _dispatch_reactor_event(self, event: ReactorEvent) -> None:
-        """Run the lifecycle as a ``ReactorApp`` does, then drop the inputs and roles it ends."""
+        """Run the lifecycle as a ``ReactorApp`` does, then drop the inputs and roles it ends.
+
+        The robot leaving ends the running episode: the last connection whose
+        role steps, or the last connection of any role. A session starts and
+        ends with no episode.
+        """
         await super()._dispatch_reactor_event(event)
         if isinstance(event, ClientDisconnected):
+            left = self._role_for(event.conn_id)
             self._roles.pop(event.conn_id, None)
+            if self._episodes.running and (
+                event.total == 0 or (self.roles[left].step and not self._robot_connected())
+            ):
+                # Under the step lock, so a step that is running ends inside its episode.
+                async with self._step_lock:
+                    if self._episodes.end():
+                        logger.info(
+                            "episode ended", episode=self._episodes.started, by="robot_left"
+                        )
         elif isinstance(event, SessionEnded):
             self._roles.clear()
         if isinstance(event, SessionStarted | SessionEnded):
+            self._episodes.clear()
             self._observed.reset()
             self._reset_inputs()
             self._unstamped = 0
@@ -927,6 +1042,19 @@ class ReactorRobotApp(ReactorApp):
             self._reports.reset()
         if isinstance(event, ClientDisconnected):
             self._status_if_changed()
+
+    def _robot_connected(self) -> bool:
+        """Return whether a connection whose role steps is still connected."""
+        return any(
+            self.roles[self._role_for(conn_id)].step
+            for conn_id, client in self._clients.items()
+            if not client.system
+        )
+
+    def _start_implicit_episode(self) -> None:
+        """Start the episode a step starts on its own in ``"implicit"`` mode."""
+        self._episodes.start()
+        logger.info("episode started", episode=self._episodes.started, by="implicit")
 
     async def _run_streamed(self) -> None:
         """Feed the synchronizer from a reader per camera and run the policy loop.
@@ -1027,6 +1155,8 @@ class ReactorRobotApp(ReactorApp):
             self._capture = None
             try:
                 try:
+                    if not self._episodes.running and self.episodes == "explicit":
+                        raise ApplicationError(NOT_IN_EPISODE)
                     observation = await self.process_input()
                 except ApplicationError as refused:
                     self._report_input_waits(session, report=False)
@@ -1039,6 +1169,8 @@ class ReactorRobotApp(ReactorApp):
                     return False
                 pacer.started()
                 self._last_refusal = None
+                if not self._episodes.running:
+                    self._start_implicit_episode()
                 if isinstance(observation, Observation) and self._capture is None:
                     self._capture = _StepCapture(
                         observation.step, observation.capture_time_us, time.monotonic()

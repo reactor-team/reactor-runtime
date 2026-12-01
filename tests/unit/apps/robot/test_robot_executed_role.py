@@ -36,6 +36,8 @@ class Policy(ReactorRobotApp):
     """Waits for the robot's report on each chunk and records the observations it saw."""
 
     media: OneCamera
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
     trigger = "executed"
 
     def __init__(self) -> None:
