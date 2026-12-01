@@ -30,7 +30,11 @@ from endurance.report import DEFAULT_OUTPUT_DIR
 from google.protobuf import struct_pb2
 
 from reactor_runtime.apps.robot.roles import ROBOT, UNKNOWN_ROLE
-from reactor_runtime.codes import INVALID_COMMAND
+from reactor_runtime.apps.robot.status import (
+    CLOCK_OFFSET,
+    GET_ROBOT_STATUS,
+    INVALID_CLOCK_OFFSET,
+)
 from reactor_wire.v1 import common_pb2, data_pb2, model_pb2
 
 DESCRIPTION = (
@@ -45,7 +49,10 @@ DESCRIPTION = (
     "tenth frame the client also sends a malformed observe, which must be refused with "
     "invalid_command. Before its first frame the client asks for a role the model does not "
     "have, which must be refused with unknown_role, then joins as robot, which must be "
-    "answered with joined in that role. Once the client has left, the model must hold no "
+    "answered with joined in that role. It then reports its clock offset, which must be "
+    "acknowledged, a malformed one, which must be refused with invalid_clock_offset, and "
+    "asks for get_robot_status, which must be answered with robot_status. Once the client "
+    "has left, the model must hold no "
     "stamped state, no input waiting to be joined and nothing in its history window "
     "(live_observed_states), and no role "
     "(live_connection_roles)."
@@ -63,8 +70,10 @@ class ObserveClient(V1Client):
     back with a bodyless acknowledgment, and its ``join`` as ``robot`` as
     ``joined`` in that role; a malformed observe or a ``join`` in a role the
     model lacks must come back refused with ``invalid_command`` or
-    ``unknown_role``. Any other answer, or none, is listed in
-    :attr:`unanswered`.
+    ``unknown_role``. After joining it reports a clock offset, owed an
+    acknowledgement, and a malformed one, owed ``invalid_clock_offset``, and
+    asks for ``get_robot_status``, owed a ``robot_status``. Any other answer,
+    or none, is listed in :attr:`unanswered`.
     """
 
     def __init__(self, runtime: RuntimeEndpoint, session_id: str) -> None:
@@ -77,6 +86,8 @@ class ObserveClient(V1Client):
         self._refusals: dict[str, str] = {}
         # Request ids of the joins as the robot, owed a joined reply.
         self._joins: set[str] = set()
+        # Request ids of the status requests, owed a robot_status reply.
+        self._statuses: set[str] = set()
         self._join_sent = False
 
     def _on_tick(self) -> None:
@@ -101,6 +112,16 @@ class ObserveClient(V1Client):
         n = self._frames
         self._frames += 1
         self._stamp = time.monotonic_ns() // 1000
+        if n == 0:
+            with self._lock:
+                self._pending["offset"] = (CLOCK_OFFSET, frozenset({None}))
+                self._pending["offset-refused"] = (CLOCK_OFFSET, frozenset())
+                self._refusals["offset-refused"] = INVALID_CLOCK_OFFSET
+                self._pending["status"] = (GET_ROBOT_STATUS, frozenset({"message"}))
+                self._statuses.add("status")
+            self._send_command(CLOCK_OFFSET, "offset", {"offset_us": 0})
+            self._send_command(CLOCK_OFFSET, "offset-refused", {"offset_us": "soon"})
+            self._send_command(GET_ROBOT_STATUS, "status", {})
         request_id = f"observe-{n}"
         with self._lock:
             # A valid observe is answered by a bodyless ack only.
@@ -164,6 +185,15 @@ class ObserveClient(V1Client):
                     self._failed.append(
                         f"join ({request_id}): answered with {reply.type} as {role!r}, "
                         f"not joined as {ROBOT!r}"
+                    )
+                    return
+            if request_id in self._statuses and payload == "message":
+                self._statuses.discard(request_id)
+                if message.message.type != "robot_status":
+                    self._pending.pop(request_id, None)
+                    self._failed.append(
+                        f"get_robot_status ({request_id}): answered with "
+                        f"{message.message.type}, not robot_status"
                     )
                     return
         super()._answered(request_id, payload, message)
