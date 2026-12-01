@@ -25,6 +25,9 @@ argument, ``roles``::
 
         @event(name="home", roles=("operator",))
         def home(self) -> None: ...
+
+A command the sender's role may not send is answered with the
+:data:`COMMAND_NOT_ALLOWED` code and never reaches its handler.
 """
 
 from __future__ import annotations
@@ -54,6 +57,13 @@ OPERATOR = "operator"
 
 UNKNOWN_ROLE = "unknown_role"
 """The error code a ``join`` is refused with when its role is missing or not one of the class's."""
+
+COMMAND_NOT_ALLOWED = "command_not_allowed"
+"""The error code a command is refused with when the sender's role may not send it."""
+
+OBSERVE = "observe"
+"""The built-in command that carries the robot state of one capture; only a role that steps
+may send it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +135,34 @@ def unknown_role_reason(role: Any, roles: Mapping[str, Role]) -> str | None:
         return f"join needs role, one of: {names}"
     if not isinstance(role, str) or role not in roles:
         return f"join role must be one of: {names}; got {role!r}"
+    return None
+
+
+def stepping_roles(roles: Mapping[str, Role]) -> frozenset[str]:
+    """Return the names of the roles in *roles* that step."""
+    return frozenset(name for name, role in roles.items() if role.step)
+
+
+def not_allowed_reason(
+    role: str, command: str, allowed: frozenset[str], *, in_step: bool, steps: bool
+) -> str | None:
+    """Return why a connection playing *role* may not send *command*, or ``None`` when it may.
+
+    Args:
+        role: The sender's role.
+        command: The command's name.
+        allowed: The roles that may send *command*.
+        in_step: Whether the command is one of a step request's calls.
+        steps: Whether *role* steps.
+
+    Returns:
+        A reason naming the role and the command, or ``None``.
+    """
+    if role not in allowed:
+        names = ", ".join(sorted(allowed)) or "no role"
+        return f"role {role!r} may not send {command!r}; it is open to: {names}"
+    if in_step and not steps:
+        return f"role {role!r} does not step, so it may not send {command!r} in a step request"
     return None
 
 
@@ -252,7 +290,8 @@ def command_roles(app: type, roles: Mapping[str, Role]) -> Mapping[str, frozense
     name, the most-derived ``@event`` handler sets the roles, an inherited
     handler keeps those of the base that declared it, and a generated
     ``set_<field>`` takes them from the field of the state class *app* names.
-    A command declared without roles maps to every role in *roles*.
+    A command declared without roles maps to every role in *roles*, except
+    the built-in ``observe``, which maps to the roles that step.
 
     Args:
         app: A robot policy class.
@@ -293,6 +332,8 @@ def command_roles(app: type, roles: Mapping[str, Role]) -> Mapping[str, frozense
                     f"({', '.join(roles)})"
                 )
             table[handler.name] = allowed
+    if OBSERVE in table:
+        table[OBSERVE] = stepping_roles(roles)
     return MappingProxyType(table)
 
 
