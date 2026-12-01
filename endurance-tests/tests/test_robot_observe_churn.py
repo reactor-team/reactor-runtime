@@ -1,4 +1,4 @@
-"""robot_observe_churn: the v1 churn on a robot model, the client sending stamped state."""
+"""robot_observe_churn: the v1 churn on a robot model, the client joining and sending state."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from endurance.report import DEFAULT_OUTPUT_DIR
 from google.protobuf import struct_pb2
 
 from reactor_runtime.apps.robot.observe import INVALID_OBSERVE
+from reactor_runtime.apps.robot.roles import ROBOT, UNKNOWN_ROLE
 from reactor_wire.v1 import common_pb2, data_pb2, model_pb2
 
 DESCRIPTION = (
@@ -31,8 +32,11 @@ DESCRIPTION = (
     "and evicts. The model echoes a frame only once its state has joined it by stamp, so "
     "every frame back went through the robot app's camera reader and synchronizer. Every "
     "tenth frame the client also sends a malformed observe, which must be refused with "
-    "invalid_observe. Once the client has left, the model must hold no stamped state "
-    "and no input waiting to be joined (live_observed_states)."
+    "invalid_observe. Before its first frame the client joins as robot, which must be "
+    "answered with joined in that role, and asks for a role the model does not have, which "
+    "must be refused with unknown_role. Once the client has left, the model must hold no "
+    "stamped state and no input waiting to be joined (live_observed_states), and no role "
+    "(live_connection_roles)."
 )
 
 # One malformed observe per this many frames.
@@ -41,10 +45,13 @@ _REQUEST = common_pb2.MessageKind.MESSAGE_KIND_REQUEST
 
 
 class ObserveClient(V1Client):
-    """A :class:`V1Client` that also sends its robot state with every frame, both stamped alike.
+    """A :class:`V1Client` that joins as the robot and sends its state with every frame.
 
-    A malformed observe it sends must come back refused with
-    ``invalid_observe``; any other answer is listed in :attr:`unanswered`.
+    The frame and its state are stamped alike. Its ``join`` as ``robot`` must
+    come back as ``joined`` in that role, and a malformed observe or a
+    ``join`` in a role the model lacks must come back refused with
+    ``invalid_observe`` or ``unknown_role``; any other answer is listed in
+    :attr:`unanswered`.
     """
 
     def __init__(self, runtime: RuntimeEndpoint, session_id: str) -> None:
@@ -53,15 +60,26 @@ class ObserveClient(V1Client):
         self._frames = 0
         # The capture stamp of the frame about to be pushed and of its state.
         self._stamp = 0
-        # Request ids of the malformed observes, owed a refusal.
-        self._refusals: set[str] = set()
+        # Request ids owed a refusal, with the error code each is owed.
+        self._refusals: dict[str, str] = {}
+        # Request ids of the joins as the robot, owed a joined reply.
+        self._joins: set[str] = set()
 
     def _on_tick(self) -> None:
         super()._on_tick()
         n = self._frames
         self._frames += 1
         self._stamp = time.monotonic_ns() // 1000
-        self._send_observe(
+        if n == 0:
+            with self._lock:
+                self._pending["join"] = ("join", frozenset({"message"}))
+                self._joins.add("join")
+                self._pending["join-refused"] = ("join", frozenset())
+                self._refusals["join-refused"] = UNKNOWN_ROLE
+            self._send_command("join", "join", {"role": ROBOT})
+            self._send_command("join", "join-refused", {"role": "pilot"})
+        self._send_command(
+            "observe",
             f"observe-{n}",
             {"capture_time_us": self._stamp, "state": {"joints": [n % 7, 0.5]}},
         )
@@ -69,8 +87,8 @@ class ObserveClient(V1Client):
             request_id = f"observe-refused-{n}"
             with self._lock:
                 self._pending[request_id] = ("observe", frozenset())
-                self._refusals.add(request_id)
-            self._send_observe(request_id, {"capture_time_us": "late", "state": [n]})
+                self._refusals[request_id] = INVALID_OBSERVE
+            self._send_command("observe", request_id, {"capture_time_us": "late", "state": [n]})
 
     async def _push_frame(self, frame: tuple[bytes, int, int]) -> None:
         """Push a webcam frame stamped with the capture stamp its observe carries."""
@@ -85,30 +103,42 @@ class ObserveClient(V1Client):
         )
         await asyncio.sleep(1 / _FPS)
 
-    def _send_observe(self, request_id: str, data: dict[str, Any]) -> None:
+    def _send_command(self, name: str, request_id: str, data: dict[str, Any]) -> None:
         args = struct_pb2.Struct()
         args.update(data)
         self._data.send(
             data_pb2.DataClientMessage(
                 request_id=request_id,
                 kind=_REQUEST,
-                command=model_pb2.Command(type="observe", data=args),
+                command=model_pb2.Command(type=name, data=args),
             ).SerializeToString(),
             binary=True,
         )
 
     def _answered(self, request_id: str, payload: str | None, message: Any) -> None:
         with self._lock:
-            owed_refusal = request_id in self._refusals
-            self._refusals.discard(request_id)
-            if owed_refusal and self._pending.pop(request_id, None) is not None:
+            owed = self._refusals.pop(request_id, None)
+            if owed is not None and (pending := self._pending.pop(request_id, None)) is not None:
                 code = message.error.code if payload == "error" else None
-                if code != INVALID_OBSERVE:
+                if code != owed:
                     self._failed.append(
-                        f"observe ({request_id}): answered with {code or payload or 'nothing'}, "
-                        f"not {INVALID_OBSERVE}"
+                        f"{pending[0]} ({request_id}): answered with "
+                        f"{code or payload or 'nothing'}, not {owed}"
                     )
                 return
+            if request_id in self._joins and payload == "message":
+                self._joins.discard(request_id)
+                reply = message.message
+                role = (
+                    reply.data.fields["role"].string_value if "role" in reply.data.fields else None
+                )
+                if (reply.type, role) != ("joined", ROBOT):
+                    self._pending.pop(request_id, None)
+                    self._failed.append(
+                        f"join ({request_id}): answered with {reply.type} as {role!r}, "
+                        f"not joined as {ROBOT!r}"
+                    )
+                    return
         super()._answered(request_id, payload, message)
 
 

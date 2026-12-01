@@ -135,6 +135,9 @@ class Sample:
     # Stamped robot inputs a robot model still keeps, observe states and the
     # synchronizer's held frames and states, with no client connected.
     live_observed_states: int = 0
+    # Connections a robot model still keeps a role for, with no client
+    # connected.
+    live_connection_roles: int = 0
 
 
 def cpu_deltas(samples: list[Sample]) -> list[float]:
@@ -441,6 +444,7 @@ ZERO_FIELDS = (
     "live_local_files",
     "live_recorder_threads",
     "live_observed_states",
+    "live_connection_roles",
 )
 
 

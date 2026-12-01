@@ -1,0 +1,287 @@
+"""A ReactorRobotApp gives each connection a role, taken with ``join`` and answered with ``joined``.
+
+The commands go through the contract as a client's would, then to the app's
+command dispatch; the replies are what each connection would read back.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from typing import Any, ClassVar
+
+import pytest
+
+from reactor_runtime import ApplicationError, ReactorApp
+from reactor_runtime.apps.robot import ReactorRobotApp
+from reactor_runtime.apps.robot.roles import (
+    DEFAULT_ROLES,
+    OPERATOR,
+    ROBOT,
+    UNKNOWN_ROLE,
+    Joined,
+    Role,
+)
+from reactor_runtime.core.model import (
+    ClientConnected,
+    ClientDisconnected,
+    EndReason,
+    SessionEnded,
+    SessionStarted,
+)
+from reactor_runtime.core.values import CommandFailure, ConnId
+from reactor_runtime.interface.client import ClientInfo
+from reactor_runtime.interface.internal.reactor_core import CommandEnvelope
+from reactor_runtime.interface.model.contract import ModelContract
+
+ARM = ConnId(1001)
+VIEWER = ConnId(1002)
+
+
+class Policy(ReactorRobotApp):
+    """A policy that never steps: only its commands run here."""
+
+    async def process_input(self) -> None:
+        raise ApplicationError("no observation")
+
+
+class Arena(Policy):
+    """A policy with roles of its own, and a default other than ``operator``."""
+
+    roles: ClassVar[Mapping[str, Role]] = {"pilot": Role(step=True), "judge": Role()}
+    default_role = "judge"
+
+
+@pytest.fixture(autouse=True)
+def _seed_registries(
+    isolate_interface_registries: None, register_model: Callable[[type], None]
+) -> None:
+    register_model(Policy)
+    register_model(Arena)
+
+
+Reply = tuple[ConnId, Any, Any]
+
+
+def _ready(app: ReactorApp) -> list[Reply]:
+    replies: list[Reply] = []
+    app._on_loop_ready()
+    app.bind_output(
+        broadcast=lambda message: None,
+        addressed=lambda conn, message, request: replies.append((conn, message, request)),
+        media=lambda chunk: None,
+        step=lambda step: None,
+    )
+    return replies
+
+
+async def _live(app: ReactorApp, *conns: ConnId) -> None:
+    await app._dispatch_reactor_event(SessionStarted("s"))
+    for total, conn in enumerate(conns, start=1):
+        await app._dispatch_reactor_event(ClientConnected(conn, total))
+
+
+async def _join(app: ReactorApp, conn: ConnId, request_id: str = "j", **data: Any) -> None:
+    command = ModelContract.of(type(app)).validate("join", data)
+    await app._dispatch_command(CommandEnvelope(command, conn, request_id))
+
+
+def _client(conn: ConnId) -> ClientInfo:
+    return ClientInfo(id=conn, joined_at=0.0)
+
+
+def test_every_robot_app_declares_join() -> None:
+    schema = ModelContract.of(Policy).render_schema(name="policy")
+
+    assert "join" in schema.commands
+    assert "join" in ModelContract.of(ReactorRobotApp).commands
+
+
+def test_the_default_roles_are_robot_which_steps_and_operator() -> None:
+    assert dict(DEFAULT_ROLES) == {ROBOT: Role(step=True), OPERATOR: Role(step=False)}
+    assert ReactorRobotApp.roles == DEFAULT_ROLES
+    assert ReactorRobotApp.default_role == OPERATOR
+    assert Joined.name == "joined"
+
+
+async def test_join_in_an_existing_role_answers_joined_to_that_connection() -> None:
+    app = Policy()
+    replies = _ready(app)
+    await _live(app, ARM, VIEWER)
+
+    await _join(app, ARM, "join-1", role=ROBOT)
+
+    [(conn, message, request_id)] = replies
+    assert (conn, request_id) == (ARM, "join-1")
+    assert isinstance(message, Joined)
+    assert message.to_wire_format()["data"] == {"role": ROBOT, "step": True}
+    assert app.role_of(_client(ARM)) == ROBOT
+    assert app.role_of(_client(VIEWER)) == OPERATOR
+
+
+async def test_join_as_operator_answers_a_role_that_does_not_step() -> None:
+    app = Policy()
+    replies = _ready(app)
+    await _live(app, VIEWER)
+
+    await _join(app, VIEWER, role=OPERATOR)
+
+    [(_, message, _)] = replies
+    assert message.to_wire_format()["data"] == {"role": OPERATOR, "step": False}
+
+
+@pytest.mark.parametrize(
+    ("data", "said"),
+    [
+        ({"role": "pilot"}, "got 'pilot'"),
+        ({"role": "Robot"}, "got 'Robot'"),
+        ({"role": 3}, "got 3"),
+        ({}, "join needs role"),
+    ],
+)
+async def test_a_role_that_does_not_exist_is_refused(data: dict[str, Any], said: str) -> None:
+    app = Policy()
+    replies = _ready(app)
+    await _live(app, ARM)
+
+    await _join(app, ARM, "bad", **data)
+
+    [(conn, failure, request_id)] = replies
+    assert (conn, request_id) == (ARM, "bad")
+    assert isinstance(failure, CommandFailure)
+    assert failure.code == UNKNOWN_ROLE
+    assert said in failure.message
+    assert "robot, operator" in failure.message
+    assert app.role_of(_client(ARM)) == OPERATOR
+
+
+async def test_a_refused_join_keeps_the_role_already_taken() -> None:
+    app = Policy()
+    _ready(app)
+    await _live(app, ARM)
+    await _join(app, ARM, role=ROBOT)
+
+    await _join(app, ARM, role="pilot")
+
+    assert app.role_of(_client(ARM)) == ROBOT
+
+
+async def test_a_later_join_replaces_the_role() -> None:
+    app = Policy()
+    _ready(app)
+    await _live(app, ARM)
+    await _join(app, ARM, role=ROBOT)
+
+    await _join(app, ARM, role=OPERATOR)
+
+    assert app.role_of(_client(ARM)) == OPERATOR
+
+
+async def test_a_connection_that_never_joins_plays_the_default_role() -> None:
+    app = Policy()
+    _ready(app)
+    await _live(app, ARM)
+
+    assert app.role_of(_client(ARM)) == OPERATOR
+
+
+async def test_any_number_of_connections_play_the_same_role() -> None:
+    app = Policy()
+    replies = _ready(app)
+    conns = [ConnId(1001 + n) for n in range(3)]
+    await _live(app, *conns)
+
+    for conn in conns:
+        await _join(app, conn, role=ROBOT)
+
+    assert all(isinstance(message, Joined) for _, message, _ in replies)
+    assert [app.role_of(_client(conn)) for conn in conns] == [ROBOT] * 3
+
+
+async def test_a_class_declares_its_own_roles_and_default() -> None:
+    app = Arena()
+    replies = _ready(app)
+    await _live(app, ARM, VIEWER)
+
+    await _join(app, ARM, role="pilot")
+    await _join(app, VIEWER, "refused", role=ROBOT)
+
+    assert replies[0][1].to_wire_format()["data"] == {"role": "pilot", "step": True}
+    failure = replies[1][1]
+    assert isinstance(failure, CommandFailure)
+    assert failure.code == UNKNOWN_ROLE
+    assert "pilot, judge" in failure.message
+    assert app.role_of(_client(ARM)) == "pilot"
+    assert app.role_of(_client(VIEWER)) == "judge"
+
+
+async def test_a_connection_that_leaves_drops_its_role() -> None:
+    app = Policy()
+    _ready(app)
+    await _live(app, ARM, VIEWER)
+    await _join(app, ARM, role=ROBOT)
+    await _join(app, VIEWER, role=ROBOT)
+
+    await app._dispatch_reactor_event(ClientDisconnected(ARM, 1))
+
+    assert app._roles == {VIEWER: ROBOT}
+    assert app.role_of(_client(ARM)) == OPERATOR
+
+
+async def test_the_disconnected_hook_still_reads_the_role() -> None:
+    from reactor_runtime import disconnected
+
+    seen: list[str] = []
+
+    class Watching(Policy):
+        @disconnected
+        def left(self, client: ClientInfo) -> None:
+            seen.append(self.role_of(client))
+
+    app = Watching()
+    _ready(app)
+    await _live(app, ARM)
+    await _join(app, ARM, role=ROBOT)
+
+    await app._dispatch_reactor_event(ClientDisconnected(ARM, 0))
+
+    assert seen == [ROBOT]
+    assert app._roles == {}
+
+
+async def test_the_session_end_drops_every_role() -> None:
+    app = Policy()
+    _ready(app)
+    await _live(app, ARM, VIEWER)
+    await _join(app, ARM, role=ROBOT)
+
+    await app._dispatch_reactor_event(SessionEnded("s", EndReason.STOPPED))
+
+    assert app._roles == {}
+
+
+def test_a_subclass_cannot_declare_its_own_join() -> None:
+    from reactor_runtime import event
+
+    with pytest.raises(ValueError, match="duplicate command name 'join'"):
+
+        class Shadowing(ReactorRobotApp):
+            @event(name="join")
+            def mine(self, role: str) -> None:
+                pass
+
+
+@pytest.mark.parametrize(
+    ("roles", "default_role", "said"),
+    [
+        ({}, "operator", "non-empty mapping"),
+        (["robot"], "robot", "non-empty mapping"),
+        ({"": Role()}, "", "non-empty strings"),
+        ({"robot": True}, "robot", "must be a Role"),
+        (DEFAULT_ROLES, "pilot", "default_role must be one of its roles"),
+    ],
+)
+def test_invalid_role_settings_fail_when_the_class_is_defined(
+    roles: Any, default_role: Any, said: str
+) -> None:
+    with pytest.raises(TypeError, match=said):
+        type("Broken", (ReactorRobotApp,), {"roles": roles, "default_role": default_role})
