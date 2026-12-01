@@ -8,7 +8,7 @@ message (:class:`RobotStatus`)::
      "sync": {"pushed": 1650, "dropped": 0, "taken": 412, "skipped": 3, ...},
      "buffered": {"scene": 1, "state": 2},
      "observe": {"accepted": 825, "evicted": 793, "buffered": 32},
-     "unstamped": 0, "actions_failed": 0, "clock_offset_us": -1520,
+     "unstamped": 0, "actions_failed": 0, "executed_timeouts": 0, "clock_offset_us": -1520,
      "capture_to_action_p50_ms": 48.2, "capture_to_action_p95_ms": 61.7,
      "policy_enabled": true}}
 
@@ -115,6 +115,12 @@ class RobotStatus(ModelMessage):
     )
     actions_failed: int = MessageField(
         description="Steps in the session answered with actions_failed instead of actions."
+    )
+    executed_timeouts: int = MessageField(
+        description=(
+            "Waits for the robot's executed report in the session that ran past "
+            "executed_timeout_ms, so the loop went on without it."
+        )
     )
     clock_offset_us: int | None = MessageField(
         description=(
