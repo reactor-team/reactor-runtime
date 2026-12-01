@@ -3,17 +3,19 @@
 A robot stamps every frame and its state with one ``capture_time_us`` per
 capture, and they reach the runtime separately: each camera on its own track,
 the state on the data channel. The :class:`InputSynchronizer` holds the newest
-of each in a ring per track and hands out a complete set, one item per track,
-all with the same stamp::
+of each in a ring per track and hands out a complete set, one item per track::
 
-    sync = InputSynchronizer(tracks=("scene", "wrist"), data_tracks=("state",))
+    sync = InputSynchronizer(
+        tracks=("scene", "wrist"), data_tracks=("state",), tolerance_us=5_000
+    )
     sync.push("scene", 1_000, scene_frame)
-    sync.push("wrist", 1_000, wrist_frame)
+    sync.push("wrist", 3_000, wrist_frame)
     sync.push("state", 1_000, {"joints": [0.1, 0.2]})
-    inputs = sync.take()  # InputSet(capture_time_us=1000, frames={...}, data={...})
+    inputs = sync.take()  # InputSet(capture_time_us=1000, ..., skew_us={"wrist": 2000, ...})
 
-A set is complete when every track holds an item with exactly the stamp of an
-item on the reference track.
+A set is complete when every track holds an item whose stamp is within
+``tolerance_us`` of the stamp of an item on the reference track. With the
+default tolerance of zero, the stamps must be equal.
 """
 
 from __future__ import annotations
@@ -30,24 +32,30 @@ SYNC_BUFFER_SIZE = 8
 
 @dataclass(frozen=True)
 class InputSet:
-    """The items of one capture, one per track, all with the same stamp.
+    """The items of one capture, one per track, each stamped within the tolerance.
 
     Attributes:
-        capture_time_us: The stamp every item carries, in microseconds on the
-            robot's clock.
+        capture_time_us: The stamp of the reference track's item, in
+            microseconds on the robot's clock.
         frames: The item of each camera track, keyed by track name. Read-only.
         data: The item of each data track, keyed by track name. Read-only;
             empty when the synchronizer has no data tracks.
+        skew_us: For every track, camera and data alike, the stamp of its item
+            minus ``capture_time_us``, in microseconds: zero for the reference
+            track and for an item stamped exactly with it. Read-only; empty
+            when the set was built without it.
     """
 
     capture_time_us: int
     frames: Mapping[str, Any]
     data: Mapping[str, Any] = field(default_factory=dict)
+    skew_us: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Keep read-only copies of the mappings the caller passed."""
         object.__setattr__(self, "frames", MappingProxyType(dict(self.frames)))
         object.__setattr__(self, "data", MappingProxyType(dict(self.data)))
+        object.__setattr__(self, "skew_us", MappingProxyType(dict(self.skew_us)))
 
 
 @dataclass(frozen=True)
@@ -66,7 +74,8 @@ class SyncStats:
         skipped: Complete sets passed over because a newer complete set was
             taken first.
         trimmed: Items discarded by a take because their stamp was not newer
-            than the set it handed out, the items of that set included.
+            than both the set's stamp and the item the set used on their
+            track, the items of that set included.
         resets: Calls to :meth:`InputSynchronizer.reset`.
         buffered: Items each track holds now, keyed by track name. Read-only.
     """
@@ -112,12 +121,23 @@ class _Ring:
         self.items.insert(at - 1, item)
         return 1
 
-    def get(self, capture_time_us: int) -> tuple[bool, Any]:
-        """Return whether an item has exactly *capture_time_us*, and the item."""
-        at = bisect.bisect_left(self.stamps, capture_time_us)
-        if at < len(self.stamps) and self.stamps[at] == capture_time_us:
-            return True, self.items[at]
-        return False, None
+    def nearest(self, capture_time_us: int, tolerance_us: int, after_us: int | None) -> int | None:
+        """Return where the item closest to *capture_time_us* is, or ``None``.
+
+        Only items stamped within *tolerance_us* of it, and newer than
+        *after_us* when given, are candidates; of two equally close, the newer
+        one wins.
+        """
+        low = bisect.bisect_left(self.stamps, capture_time_us - tolerance_us)
+        high = bisect.bisect_right(self.stamps, capture_time_us + tolerance_us)
+        best: int | None = None
+        for at in range(low, high):
+            if after_us is not None and self.stamps[at] <= after_us:
+                continue
+            distance = abs(self.stamps[at] - capture_time_us)
+            if best is None or distance <= abs(self.stamps[best] - capture_time_us):
+                best = at
+        return best
 
     def trim(self, through_us: int) -> int:
         """Discard every item stamped *through_us* or older and return how many."""
@@ -131,7 +151,7 @@ class _Ring:
 
 
 class InputSynchronizer:
-    """Hand out the newest capture whose every track has arrived, joined by exact stamp.
+    """Hand out the newest capture whose every track has arrived, joined by stamp.
 
     Each track keeps its newest ``buffer`` items in a ring ordered by stamp. An
     item whose stamp the ring already holds replaces the one held. When a ring
@@ -139,10 +159,15 @@ class InputSynchronizer:
     ring holds is dropped on arrival.
 
     :meth:`take` looks at the stamps on the reference track, newest first, and
-    hands out the first one every other track also holds exactly. Only a set
-    newer than the last one taken is handed out, so a capture reaches the
-    policy at most once and never after a newer one. Taking a set discards,
-    on every track, the items stamped at or before it.
+    hands out the first one every other track can match: each other track
+    gives its item closest to that stamp, at most ``tolerance_us`` away on
+    either side, and of two equally close the newer. The set's stamp is the
+    reference item's, and :attr:`InputSet.skew_us` says how far each track's
+    item is from it. Only a set newer than the last one taken is handed out,
+    and on each track only an item newer than the one the last set used, so a
+    capture reaches the policy at most once and never after a newer one.
+    Taking a set discards, on every track, the items stamped at or before the
+    set's stamp or the item it used there, whichever is newer.
 
     A track can run at most ``buffer`` captures ahead of the slowest one. If
     the robot state, say, arrives more than ``buffer`` captures before the
@@ -165,11 +190,14 @@ class InputSynchronizer:
         buffer: How many items each track keeps, and so how many captures a
             track can run ahead of the slowest one and still join. At least 1.
             Defaults to :data:`SYNC_BUFFER_SIZE`.
+        tolerance_us: How far, in microseconds and on either side, a track's
+            stamp may be from the reference stamp and still join its set. At
+            least 0. Defaults to 0: the stamps must be equal.
 
     Raises:
         ValueError: There is no track at all, a track name appears twice,
-            ``reference`` is not one of the tracks, or ``buffer`` is less
-            than 1.
+            ``reference`` is not one of the tracks, ``buffer`` is less than
+            1, or ``tolerance_us`` is negative.
     """
 
     def __init__(
@@ -178,6 +206,7 @@ class InputSynchronizer:
         data_tracks: Sequence[str] = (),
         reference: str | None = None,
         buffer: int = SYNC_BUFFER_SIZE,
+        tolerance_us: int = 0,
     ) -> None:
         """Create a synchronizer with an empty ring per track."""
         if isinstance(tracks, str) or isinstance(data_tracks, str):
@@ -198,10 +227,14 @@ class InputSynchronizer:
             )
         if buffer < 1:
             raise ValueError(f"each track keeps at least 1 item, got buffer={buffer}")
+        if tolerance_us < 0:
+            raise ValueError(f"the tolerance is at least 0, got tolerance_us={tolerance_us}")
         self._reference = reference
         self._buffer = buffer
+        self._tolerance_us = tolerance_us
         self._rings = {name: _Ring(buffer) for name in names}
         self._last_taken: int | None = None
+        self._last_used: dict[str, int] = {}
         self._pushed = 0
         self._dropped = 0
         self._taken = 0
@@ -229,6 +262,11 @@ class InputSynchronizer:
         """The most items each track keeps."""
         return self._buffer
 
+    @property
+    def tolerance_us(self) -> int:
+        """How far, in microseconds, a track's stamp may be from the reference stamp."""
+        return self._tolerance_us
+
     def push(self, track: str, capture_time_us: int, item: Any) -> None:
         """Hold *item* on *track* under its capture stamp.
 
@@ -251,8 +289,9 @@ class InputSynchronizer:
         """Return the newest complete set newer than the last one taken, or ``None``.
 
         A set handed out discards, on every track, the items stamped at or
-        before it, and complete sets older than it count as skipped. ``None``
-        changes nothing.
+        before the set's stamp or the item it used there, whichever is newer,
+        and complete sets older than it count as skipped. ``None`` changes
+        nothing.
         """
         reference = self._rings[self._reference]
         for at in range(len(reference) - 1, -1, -1):
@@ -268,14 +307,16 @@ class InputSynchronizer:
                 if (self._last_taken is None or older > self._last_taken)
                 and self._join(older) is not None
             )
-            for ring in self._rings.values():
-                self._trimmed += ring.trim(stamp)
+            for name, ring in self._rings.items():
+                self._trimmed += ring.trim(max(stamp, joined[name][0]))
             self._last_taken = stamp
+            self._last_used = {name: used for name, (used, _) in joined.items()}
             self._taken += 1
             return InputSet(
                 capture_time_us=stamp,
-                frames={name: joined[name] for name in self._tracks},
-                data={name: joined[name] for name in self._data_tracks},
+                frames={name: joined[name][1] for name in self._tracks},
+                data={name: joined[name][1] for name in self._data_tracks},
+                skew_us={name: used - stamp for name, (used, _) in joined.items()},
             )
         return None
 
@@ -287,6 +328,7 @@ class InputSynchronizer:
         for ring in self._rings.values():
             ring.clear()
         self._last_taken = None
+        self._last_used = {}
         self._resets += 1
 
     def stats(self) -> SyncStats:
@@ -301,12 +343,12 @@ class InputSynchronizer:
             buffered={name: len(ring) for name, ring in self._rings.items()},
         )
 
-    def _join(self, stamp: int) -> dict[str, Any] | None:
-        """Return the item of every track stamped exactly *stamp*, or ``None`` if one lacks it."""
-        joined: dict[str, Any] = {}
+    def _join(self, stamp: int) -> dict[str, tuple[int, Any]] | None:
+        """Return the stamp and item each track matches *stamp* with, or ``None`` if one can't."""
+        joined: dict[str, tuple[int, Any]] = {}
         for name, ring in self._rings.items():
-            found, item = ring.get(stamp)
-            if not found:
+            at = ring.nearest(stamp, self._tolerance_us, self._last_used.get(name))
+            if at is None:
                 return None
-            joined[name] = item
+            joined[name] = (ring.stamps[at], ring.items[at])
         return joined
