@@ -27,6 +27,7 @@ from reactor_runtime.apps.robot.roles import (
     check_roles,
     unknown_role_reason,
 )
+from reactor_runtime.apps.robot.roles import command_roles as _command_roles
 from reactor_runtime.apps.robot.sync import InputSynchronizer
 from reactor_runtime.apps.robot.types import Actions, Observation
 from reactor_runtime.core.fields import InputField
@@ -113,6 +114,16 @@ class ReactorRobotApp(ReactorApp):
     with :meth:`role_of`. A subclass that declares its own ``join`` command
     fails when the class is defined.
 
+    A command names the roles that may send it with
+    :func:`reactor_runtime.apps.robot.event` and
+    :func:`reactor_runtime.apps.robot.InputField`, the runtime's own with a
+    ``roles`` argument; a command that names none is open to every role. When
+    the class is defined it builds its table of the roles that may send each
+    command, from its own commands and those it inherits, as its contract
+    does: an ``@event`` a subclass re-applies replaces the roles with its own.
+    Read it with :meth:`command_roles`. A command that names a role the class
+    does not have fails when the class is defined.
+
     Class attributes:
         roles: The roles a connection may play, by name. Defaults to
             :data:`~reactor_runtime.apps.robot.roles.DEFAULT_ROLES`: ``robot``,
@@ -156,6 +167,7 @@ class ReactorRobotApp(ReactorApp):
 
     roles: ClassVar[Mapping[str, Role]] = DEFAULT_ROLES
     default_role: ClassVar[str] = OPERATOR
+    __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
 
     _observed: ObserveBuffer
     _roles: dict[ConnId, str]
@@ -173,6 +185,17 @@ class ReactorRobotApp(ReactorApp):
                 "robot state takes in each observation; rename the camera"
             )
         check_roles(cls.__qualname__, cls.roles, cls.default_role)
+        cls.__robot_command_roles__ = _command_roles(cls, cls.roles)
+
+    @classmethod
+    def command_roles(cls) -> Mapping[str, frozenset[str]]:
+        """Return the names of the roles that may send each command, by command name.
+
+        Every command of the class's contract has an entry: the roles its
+        ``@event`` or its state field named, or every role in :attr:`roles`
+        when it named none.
+        """
+        return cls.__robot_command_roles__
 
     def _on_loop_ready(self) -> None:
         """Create the loop-bound state: the roles, the observe buffer and the synchronizer."""
@@ -494,6 +517,9 @@ class ReactorRobotApp(ReactorApp):
             self._unstamped += 1
             return
         self._sync.push(camera, frame.capture_time_us, _Received(frame, time.monotonic()))
+
+
+ReactorRobotApp.__robot_command_roles__ = _command_roles(ReactorRobotApp, ReactorRobotApp.roles)
 
 
 @dataclass(frozen=True, slots=True)

@@ -146,7 +146,14 @@ async def _run_for(app: ReactorApp, seconds: float = 0.02) -> None:
 def test_the_package_exports_the_app_its_step_types_and_role() -> None:
     import reactor_runtime.apps.robot as robot
 
-    assert robot.__all__ == ["Actions", "Observation", "ReactorRobotApp", "Role"]
+    assert robot.__all__ == [
+        "Actions",
+        "InputField",
+        "Observation",
+        "ReactorRobotApp",
+        "Role",
+        "event",
+    ]
     assert issubclass(ReactorRobotApp, ReactorApp)
 
 
