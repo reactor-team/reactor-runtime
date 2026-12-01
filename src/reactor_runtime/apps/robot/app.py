@@ -6,15 +6,24 @@ import asyncio
 import contextlib
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, ClassVar
 
 from reactor_runtime.apps.robot.loop import PolicyPacer, read_camera
 from reactor_runtime.apps.robot.messages import ActionsFailed, ActionsMessage
 from reactor_runtime.apps.robot.observe import (
     ObserveBuffer,
     StampedState,
+)
+from reactor_runtime.apps.robot.roles import (
+    DEFAULT_ROLES,
+    OPERATOR,
+    UNKNOWN_ROLE,
+    Joined,
+    Role,
+    check_roles,
+    unknown_role_reason,
 )
 from reactor_runtime.apps.robot.sync import InputSynchronizer
 from reactor_runtime.apps.robot.types import Actions, Observation
@@ -25,11 +34,12 @@ from reactor_runtime.core.model import (
     SessionEnded,
     SessionStarted,
 )
-from reactor_runtime.core.values import InputFrame, TrackKind
+from reactor_runtime.core.values import ConnId, InputFrame, TrackKind
 from reactor_runtime.interface.app import ReactorApp
 from reactor_runtime.interface.app.outcome import StepOutcome
 from reactor_runtime.interface.app.reactor_app import _REFUSED_SLEEP, _step_report
 from reactor_runtime.interface.app.step_completed import StepCompleted
+from reactor_runtime.interface.client import ClientInfo
 from reactor_runtime.interface.events.decorators import event
 from reactor_runtime.interface.events.errors import ApplicationError
 from reactor_runtime.interface.internal.reactor_core import (
@@ -108,7 +118,29 @@ class ReactorRobotApp(ReactorApp):
     captures that completed while it ran instead of queueing them, and the
     synchronizer counts them.
 
+    Every connection plays one of the class's ``roles``. A connection takes
+    its role with the built-in ``join`` command, ``{role}``, and is answered,
+    on that connection only, with ``joined``
+    (:class:`~reactor_runtime.apps.robot.roles.Joined`): the role and whether
+    it steps. A later ``join`` replaces the role. A role that is missing or
+    not one of the class's is refused with the
+    :data:`~reactor_runtime.apps.robot.roles.UNKNOWN_ROLE` code, and the
+    connection keeps the role it had. A connection that never joins plays
+    ``default_role``. Any number of connections may play the same role. A
+    connection's role is dropped when it leaves or the session ends; read it
+    with :meth:`role_of`. A subclass that declares its own ``join`` command
+    fails when the class is defined.
+
     Class attributes:
+        roles: The roles a connection may play, by name. Defaults to
+            :data:`~reactor_runtime.apps.robot.roles.DEFAULT_ROLES`: ``robot``,
+            which steps, and ``operator``, which does not. A class that is not
+            a non-empty mapping of names to
+            :class:`~reactor_runtime.apps.robot.roles.Role` fails when it is
+            defined.
+        default_role: The role of a connection that has not joined. Defaults
+            to ``operator``. One that is not a name in ``roles`` fails when
+            the class is defined.
         fps: The rate the policy loop runs at, in steps per second, when the
             class declares it: steps start on a fixed grid of ``1 / fps``
             seconds and a step that overruns its slot skips the slots it
@@ -141,7 +173,11 @@ class ReactorRobotApp(ReactorApp):
     ``generate()`` is re-raised, as on a ``ReactorApp``.
     """
 
+    roles: ClassVar[Mapping[str, Role]] = DEFAULT_ROLES
+    default_role: ClassVar[str] = OPERATOR
+
     _observed: ObserveBuffer
+    _roles: dict[ConnId, str]
     _sync: InputSynchronizer
     _cameras: tuple[str, ...]
     _unstamped: int
@@ -176,10 +212,12 @@ class ReactorRobotApp(ReactorApp):
                 f"{cls.__qualname__} declares a camera named {STATE_TRACK!r}, the name the "
                 "robot state takes in each observation; rename the camera"
             )
+        check_roles(cls.__qualname__, cls.roles, cls.default_role)
 
     def _on_loop_ready(self) -> None:
-        """Create the loop-bound state: the observe buffer and the synchronizer."""
+        """Create the loop-bound state: the roles, the observe buffer and the synchronizer."""
         super()._on_loop_ready()
+        self._roles = {}
         self._observed = ObserveBuffer()
         self._cameras = _camera_names(type(self))
         self._sync = InputSynchronizer(tracks=self._cameras, data_tracks=(STATE_TRACK,))
@@ -345,10 +383,46 @@ class ReactorRobotApp(ReactorApp):
             await self._run_command(envelope)
         finally:
             self._report_command_timing(envelope, session, taken, taken, time.monotonic())
+    @event(name="join", description="Take a role in the session.")
+    def _join(
+        self,
+        role: Any = InputField(default=None, description="The role to play, by name."),
+        client: ClientInfo | None = None,
+    ) -> Joined:
+        """Give the sending connection *role* and answer it with ``joined``.
+
+        Raises:
+            CommandError: ``unknown_role``, when the role is missing or not one
+                of the class's ``roles``. The connection keeps its role.
+        """
+        refused = unknown_role_reason(role, self.roles)
+        if refused is not None:
+            logger.debug("join refused", reason=refused)
+            raise CommandError(UNKNOWN_ROLE, refused)
+        name: str = role
+        if client is not None:
+            self._roles[client.id] = name
+        return Joined(role=name, step=self.roles[name].step)
+
+    def role_of(self, client: ClientInfo) -> str:
+        """Return the role *client* plays: the one it joined, else ``default_role``.
+
+        Args:
+            client: The connection, as a handler's reserved ``client``
+                parameter or a lifecycle hook receives it.
+
+        Returns:
+            A name in :attr:`roles`.
+        """
+        return self._roles.get(client.id, self.default_role)
 
     async def _dispatch_reactor_event(self, event: ReactorEvent) -> None:
-        """Run the lifecycle as a ``ReactorApp`` does, then drop the inputs it ends."""
+        """Run the lifecycle as a ``ReactorApp`` does, then drop the inputs and roles it ends."""
         await super()._dispatch_reactor_event(event)
+        if isinstance(event, ClientDisconnected):
+            self._roles.pop(event.conn_id, None)
+        elif isinstance(event, SessionEnded):
+            self._roles.clear()
         if isinstance(event, SessionStarted | SessionEnded):
             async with self._step_lock:
                 self._observed.reset()

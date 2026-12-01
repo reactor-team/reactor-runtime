@@ -165,19 +165,19 @@ async def _run_for(app: ReactorApp, seconds: float = 0.02) -> None:
         await task
 
 
-def test_the_package_exports_the_app_and_its_step_types() -> None:
+def test_the_package_exports_the_app_its_step_types_and_role() -> None:
     import reactor_runtime.apps.robot as robot
 
-    assert robot.__all__ == ["Actions", "Observation", "ReactorRobotApp"]
+    assert robot.__all__ == ["Actions", "Observation", "ReactorRobotApp", "Role"]
     assert issubclass(ReactorRobotApp, ReactorApp)
 
 
-def test_a_subclass_builds_the_contract_of_a_reactor_app_plus_observe() -> None:
+def test_a_subclass_builds_the_contract_of_a_reactor_app_plus_observe_and_join() -> None:
     plain = ModelContract.of(PlainPolicy).render_schema(name="policy")
     robot = ModelContract.of(RobotPolicy).render_schema(name="policy")
 
     assert set(plain.commands) == {"home", "set_task", "set_paused"}
-    assert set(robot.commands) == {*plain.commands, "observe"}
+    assert set(robot.commands) == {*plain.commands, "observe", "join"}
     assert {name: robot.commands[name] for name in plain.commands} == plain.commands
     assert robot.tracks == plain.tracks
     assert set(robot.tracks) == {"scene", "scene_view"}
