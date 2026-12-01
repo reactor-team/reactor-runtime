@@ -274,6 +274,17 @@ def _connection_roles(runner: Runner) -> int:
     return len(getattr(model, "_roles", ()))
 
 
+def _executed_reports(runner: Runner) -> int:
+    """Count what a robot model keeps of its ``executed`` reports, none for any other model.
+
+    These are the step of the newest chunk it sent, the report it waits for
+    and the rows reported for the next observation.
+    """
+    model = runner._bridge._model if runner._bridge is not None else None
+    reports = getattr(model, "_reports", None)
+    return 0 if reports is None else reports.held()
+
+
 # The threads a recording runs for its own session; the reaper outlives sessions.
 _RECORDER_THREADS = frozenset({"recording-feed", "recording-watch"})
 
@@ -390,6 +401,7 @@ def build_app(
             "step_requests": _step_requests(runner),
             "observed_states": _observed_states(runner),
             "connection_roles": _connection_roles(runner),
+            "executed_reports": _executed_reports(runner),
             "recorder_threads": _recorder_threads(runner),
             "tasks": len(asyncio.all_tasks()),
             "executor_threads": _executor_threads(),
