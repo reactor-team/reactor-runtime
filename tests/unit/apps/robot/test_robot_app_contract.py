@@ -168,6 +168,7 @@ def test_a_subclass_builds_the_contract_of_a_reactor_app_plus_the_robot_commands
         "join",
         "clock_offset",
         "get_robot_status",
+        "executed",
     }
     assert {name: robot.commands[name] for name in plain.commands} == plain.commands
     assert robot.tracks == plain.tracks

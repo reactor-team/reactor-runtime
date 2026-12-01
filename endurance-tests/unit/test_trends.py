@@ -138,6 +138,7 @@ def test_exact_metrics_cover_every_count() -> None:
         "live_recorder_threads",
         "live_observed_states",
         "live_connection_roles",
+        "live_executed_reports",
         "tasks",
         "child_processes",
     ]
@@ -177,6 +178,15 @@ def test_a_connection_role_left_behind_fails_its_cycle() -> None:
     [roles] = [m for m in exact_metrics(samples) if m.name == "live_connection_roles"]
 
     assert roles.status == "fail"
+
+
+def test_an_executed_report_left_behind_fails_its_cycle() -> None:
+    samples = _samples(4)
+    samples[2] = dataclasses.replace(samples[2], live_executed_reports=1)
+
+    [reports] = [m for m in exact_metrics(samples) if m.name == "live_executed_reports"]
+
+    assert reports.status == "fail"
 
 
 def test_a_step_decoder_left_alive_fails_its_cycle() -> None:

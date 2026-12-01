@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import time
@@ -12,8 +13,21 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from reactor_runtime.apps.robot.executed import (
+    INVALID_EXECUTED,
+    TRIGGERS,
+    ExecutedError,
+    ExecutedReports,
+    Trigger,
+    parse_executed,
+)
 from reactor_runtime.apps.robot.history import HISTORY_FILL, HistoryFill, HistoryWindow
-from reactor_runtime.apps.robot.loop import PolicyPacer, ViewEmitter, read_camera
+from reactor_runtime.apps.robot.loop import (
+    READ_POLL_S,
+    PolicyPacer,
+    ViewEmitter,
+    read_camera,
+)
 from reactor_runtime.apps.robot.messages import ActionsFailed, ActionsMessage, FramesRefused
 from reactor_runtime.apps.robot.observe import (
     INVALID_OBSERVE,
@@ -293,6 +307,16 @@ class ReactorRobotApp(ReactorApp):
             not a collection, or that names a camera the class does not
             have or one camera twice, fails when the class is defined, and
             so does a view whose name is also one of the class's inputs.
+        trigger: What lets the policy loop take its next observation once a
+            step has sent its ``actions``. ``"tick"``, the default: the
+            loop's own pace alone. ``"executed"``: the robot's ``executed``
+            report for that step's chunk as well, so the next observation
+            is taken once the robot has played the chunk. The first step of
+            a session does not wait, nor does a step after one that sent no
+            chunk, as when ``generate()`` raised; and the wait is dropped
+            when the policy loop starts, when the last client leaves, and
+            when the robot's clock jumps. Anything else fails when the
+            class is defined.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -340,6 +364,19 @@ class ReactorRobotApp(ReactorApp):
     way. A subclass that declares its own ``clock_offset`` or
     ``get_robot_status`` command fails when the class is defined.
 
+    The robot reports how many rows of a chunk it played with the built-in
+    ``executed`` command, ``{step, rows}``: the step of the ``actions``
+    message and the rows played, from the first. A report counts only for
+    the newest chunk sent; one for any other step is ignored. The rows of a
+    report that counts reach the next observation as
+    :attr:`Observation.executed_rows`, whatever ``trigger`` says, and with
+    ``trigger = "executed"`` the report is what lets that observation be
+    taken. One whose ``step`` or ``rows`` is not an integer of at least 0 is
+    refused with the
+    :data:`~reactor_runtime.apps.robot.executed.INVALID_EXECUTED` code. A
+    subclass that declares its own ``executed`` command fails when the class
+    is defined.
+
     A stepped session runs the three hooks once per request, as on a
     ``ReactorApp``. Its frames do not go through the synchronizer, so the
     default ``process_input()`` refuses its steps with :data:`NO_OBSERVATION`;
@@ -358,6 +395,7 @@ class ReactorRobotApp(ReactorApp):
     history_fill: ClassVar[HistoryFill] = "pad_oldest"
     views: ClassVar[Collection[str] | None] = None
     __robot_views__: ClassVar[Mapping[str, type[Output]]] = {}
+    trigger: ClassVar[Trigger] = "tick"
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
 
     _observed: ObserveBuffer
@@ -377,6 +415,7 @@ class ReactorRobotApp(ReactorApp):
     _status_to: ConnId | None
     _views: ViewEmitter | None
     _view_stamps: ViewStamps
+    _reports: ExecutedReports
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
@@ -394,6 +433,11 @@ class ReactorRobotApp(ReactorApp):
                 f"got {cls.require_stamps!r}"
             )
         _check_history(cls.__qualname__, cls.history, cls.history_fill, _fps_is_author_pinned(cls))
+        if not isinstance(cls.trigger, str) or cls.trigger not in TRIGGERS:
+            raise TypeError(
+                f"{cls.__qualname__}.trigger must be one of {', '.join(TRIGGERS)}, "
+                f"got {cls.trigger!r}"
+            )
         check_roles(cls.__qualname__, cls.roles, cls.default_role)
         cls.__robot_command_roles__ = _command_roles(cls, cls.roles)
         cls.__robot_views__ = declare_views(
@@ -451,6 +495,7 @@ class ReactorRobotApp(ReactorApp):
         self._status_to = None
         self._views = None
         self._view_stamps = ViewStamps(self.view_outputs())
+        self._reports = ExecutedReports()
 
     async def process_input(self) -> Any:
         """Return the observation of the newest complete capture not used yet.
@@ -468,7 +513,10 @@ class ReactorRobotApp(ReactorApp):
         one has none. With ``history`` above 1, each frame is a
         ``(history, H, W, 3)`` array and each state key a list of ``history``
         values, oldest first, the capture's last; ``skew_us``, ``repeated``
-        and ``missing`` describe the capture's own instant. Override to shape
+        and ``missing`` describe the capture's own instant. Its
+        ``executed_rows`` holds the robot's ``executed`` report for the newest
+        chunk sent, if one came in and no earlier observation took it.
+        Override to shape
         the observation; call ``super()`` to take the capture.
 
         Returns:
@@ -513,6 +561,7 @@ class ReactorRobotApp(ReactorApp):
             skew_us={name: taken.skew_us[name] for name in frames},
             repeated=taken.repeated,
             missing=taken.missing,
+            executed_rows=self._reports.take_rows(),
         )
 
     async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
@@ -598,6 +647,37 @@ class ReactorRobotApp(ReactorApp):
         entry = StampedState(stamp, robot_state, time.monotonic())
         self._push_state(entry)
         self._observed.push(entry)
+
+    @event(
+        name="executed",
+        description=(
+            "Report how many rows of a step's actions chunk the robot played, from the first."
+        ),
+    )
+    def _executed(
+        self,
+        step: Any = InputField(
+            default=None,
+            description="The step of the actions message whose chunk was played.",
+        ),
+        rows: Any = InputField(
+            default=None,
+            description="How many rows of the chunk were played, from the first.",
+        ),
+    ) -> None:
+        """Take the robot's report on a chunk it played, or refuse a malformed one.
+
+        Raises:
+            CommandError: ``invalid_executed``, when ``step`` or ``rows`` is
+                missing, not an integer, or negative. Nothing is kept.
+        """
+        try:
+            played_step, played_rows = parse_executed(step, rows)
+        except ExecutedError as refused:
+            logger.debug("executed refused", reason=str(refused))
+            raise CommandError(INVALID_EXECUTED, str(refused)) from None
+        if not self._reports.report(played_step, played_rows):
+            logger.debug("executed ignored: not the newest chunk sent", step=played_step)
 
     @event(name="join", description="Take a role in the session.")
     def _join(
@@ -759,19 +839,23 @@ class ReactorRobotApp(ReactorApp):
             self._status_base = self._sync.stats()
             self._status_key = None
             self._view_stamps.reset()
+            self._reports.reset()
             if isinstance(event, SessionStarted):
                 self._policy_steps = 0
         elif isinstance(event, ClientDisconnected) and event.total == 0:
             self._observed.clear()
             self._reset_inputs()
+            self._reports.reset()
         if isinstance(event, ClientDisconnected):
             self._status_if_changed()
 
     async def _run_streamed(self) -> None:
         """Feed the synchronizer from a reader per camera and run the policy loop.
 
-        Starts from the states the session already holds and no frame, and
-        drops everything the synchronizer holds once the gate drops.
+        Starts from the states the session already holds, no frame and no
+        ``executed`` report awaited, and drops everything the synchronizer
+        holds once the gate drops. With ``trigger = "executed"``, a step
+        that sent a chunk holds the next one until the robot reports it.
 
         Raises:
             Exception: Whatever :meth:`process_output` raised, which by default
@@ -782,6 +866,7 @@ class ReactorRobotApp(ReactorApp):
         self._sync.reset()
         self._history = self._new_history()
         self._refusing.clear()
+        self._reports.reset()
         for entry in self._observed.entries():
             self._push_state(entry)
         views = ViewEmitter(self.view_outputs(), self._emit_view, self._view_stamps.add)
@@ -801,6 +886,12 @@ class ReactorRobotApp(ReactorApp):
         try:
             while self._live.is_set() and self._gate_drops == drops:
                 _raise_failed(readers)
+                if self._reports.awaiting is not None:
+                    # Bounded, so the loop sees the gate drop while it waits.
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(READ_POLL_S):
+                            await self._reports.wait()
+                    continue
                 await pacer.wait()
                 if not (self._live.is_set() and self._gate_drops == drops):
                     break
@@ -918,6 +1009,7 @@ class ReactorRobotApp(ReactorApp):
                 view_stamps=self._view_stamps.stamps(),
             )
         )
+        self._reports.sent(capture.step, wait=self.trigger == "executed")
         return None
 
     async def _send_status_every(self, interval_s: float) -> None:
@@ -1030,6 +1122,7 @@ class ReactorRobotApp(ReactorApp):
             self._observed.clear()
             self._latency.clear()
             self._clock_offset_us = None
+            self._reports.reset()
             self._status_if_changed()
 
     def _new_history(self) -> HistoryWindow | None:
