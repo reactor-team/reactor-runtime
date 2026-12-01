@@ -97,6 +97,7 @@ from reactor_runtime.apps.robot.stepped import (
     STATE_TRACK,
     CaptureRefused,
     RequestedCapture,
+    StepViews,
     requested_capture,
 )
 from reactor_runtime.apps.robot.sync import (
@@ -453,8 +454,13 @@ class ReactorRobotApp(ReactorApp):
             shows; an unstamped frame carries none. All the
             media of one connection share one playout queue, though, so a
             connection watching several views at once plays them at the rate
-            of the frame queued last. A stepped session emits nothing on
-            them. Read the
+            of the frame queued last. In a stepped session, each request's
+            frames are emitted on their views, with ``drop=True`` and the
+            same per-camera pacing, before ``process_input()`` sees the
+            request (:class:`~reactor_runtime.apps.robot.stepped.StepViews`);
+            the runner streams no media in a stepped session, so those
+            frames reach no client yet; each carries its capture stamp in its
+            frame metadata, as a streamed view frame does. Read the
             outputs with :meth:`view_outputs`. A value that is a string or
             not a collection, or that names a camera the class does not
             have or one camera twice, fails when the class is defined, and
@@ -630,6 +636,7 @@ class ReactorRobotApp(ReactorApp):
     _status_key: tuple[Any, ...] | None
     _status_to: ConnId | None
     _views: ViewEmitter | None
+    _step_views: StepViews
     _reports: ExecutedReports
     _policy_on: asyncio.Event
 
@@ -746,6 +753,7 @@ class ReactorRobotApp(ReactorApp):
         self._status_key = None
         self._status_to = None
         self._views = None
+        self._step_views = StepViews(self.view_outputs(), self._emit_view)
         self._reports = ExecutedReports(
             None if self.executed_timeout_ms is None else self.executed_timeout_ms / 1000.0
         )
@@ -927,21 +935,29 @@ class ReactorRobotApp(ReactorApp):
         )
 
     async def _run_requested_step(self, request: StepEnvelope) -> None:
-        """Write a step request's frames and run its step, as a ``ReactorApp`` does.
+        """Write a step request's frames, show them on the views and run its step.
 
-        An accepted step also counts as one of the session's policy steps and
-        one of its episode's. The capture the default ``process_input()``
+        The request's frames are emitted on their cameras' views before
+        ``process_input()`` runs, refused step or not
+        (:class:`~reactor_runtime.apps.robot.stepped.StepViews`). An accepted
+        step also counts as one of the session's policy steps and one of its
+        episode's. The capture the default ``process_input()``
         took becomes the one the next request's stamp must follow; a refused
         step leaves the previous one in place, unless its capture filled a
         ``"wait"`` history window, which uses it up.
         """
         async with self._step_lock:
             session = self._sessions_started
+            arrived_at = time.monotonic()
+            written: dict[str, list[InputFrame]] = {}
             for track, frames in request.media_input.items():
                 buffer = self._input_buffers.get(track)
                 if buffer is not None:
                     for decode in frames:
-                        buffer.push(decode(), request.conn_id, session)
+                        frame = decode()
+                        buffer.push(frame, request.conn_id, session)
+                        written.setdefault(track, []).append(frame)
+            await self._step_views.emit(written, arrived_at)
             self._requested = None
             try:
                 input = await self.process_input()
@@ -1535,6 +1551,7 @@ class ReactorRobotApp(ReactorApp):
                 self._requested_last_us = None
                 self._status_base = self._sync.stats()
                 self._status_key = None
+                self._step_views.reset()
                 self._reports.reset()
                 if isinstance(event, SessionStarted):
                     self._policy_steps = 0
