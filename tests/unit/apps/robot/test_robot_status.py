@@ -163,6 +163,7 @@ def test_robot_status_goes_on_the_wire_with_every_field() -> None:
         "observe",
         "unstamped",
         "actions_failed",
+        "executed_timeouts",
         "clock_offset_us",
         "capture_to_action_p50_ms",
         "capture_to_action_p95_ms",
