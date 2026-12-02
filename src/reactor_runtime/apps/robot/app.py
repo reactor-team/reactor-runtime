@@ -13,7 +13,7 @@ from typing import Any, ClassVar
 import numpy as np
 
 from reactor_runtime.apps.robot.history import HISTORY_FILL, HistoryFill, HistoryWindow
-from reactor_runtime.apps.robot.loop import PolicyPacer, read_camera
+from reactor_runtime.apps.robot.loop import PolicyPacer, ViewEmitter, read_camera
 from reactor_runtime.apps.robot.messages import ActionsFailed, ActionsMessage, FramesRefused
 from reactor_runtime.apps.robot.observe import (
     INVALID_OBSERVE,
@@ -267,7 +267,22 @@ class ReactorRobotApp(ReactorApp):
             ``<camera>_view`` (:func:`~reactor_runtime.apps.robot.views.view_name`),
             declared when the class is defined; to a client it is an
             ordinary output, listed in the contract and the schema with the
-            class's own, which a client resumes to watch the camera. Read the
+            class's own, which a client resumes to watch the camera. In a
+            streamed session, a camera's reader hands every frame it takes,
+            stamped or not, to the camera's view before it goes to the
+            synchronizer, and the view emits it with ``drop=True``: the
+            reader never waits for the emit, and a view whose emit is slow
+            keeps its :data:`~reactor_runtime.apps.robot.loop.VIEW_QUEUE`
+            newest frames and drops older ones, so a slow viewer never slows
+            the reader or the policy. The runtime encodes each view itself,
+            so a viewer's request for a keyframe stops at the runtime and
+            never reaches the robot. A view plays out at its camera's frame
+            interval, measured from consecutive capture stamps
+            (:class:`~reactor_runtime.apps.robot.views.ViewPacing`); all the
+            media of one connection share one playout queue, though, so a
+            connection watching several views at once plays them at the rate
+            of the frame queued last. A stepped session emits nothing on
+            them. Read the
             outputs with :meth:`view_outputs`. A value that is a string or
             not a collection, or that names a camera the class does not
             have or one camera twice, fails when the class is defined, and
@@ -354,6 +369,7 @@ class ReactorRobotApp(ReactorApp):
     _status_base: SyncStats
     _status_key: tuple[Any, ...] | None
     _status_to: ConnId | None
+    _views: ViewEmitter | None
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
@@ -426,6 +442,7 @@ class ReactorRobotApp(ReactorApp):
         self._status_base = self._sync.stats()
         self._status_key = None
         self._status_to = None
+        self._views = None
 
     async def process_input(self) -> Any:
         """Return the observation of the newest complete capture not used yet.
@@ -758,8 +775,16 @@ class ReactorRobotApp(ReactorApp):
         self._refusing.clear()
         for entry in self._observed.entries():
             self._push_state(entry)
+        views = ViewEmitter(self.view_outputs(), self._emit_view)
+        self._views = views
+        views.start()
+
+        def read(camera: str, frame: InputFrame) -> None:
+            views.offer(camera, frame)
+            self._take_frame(camera, frame)
+
         readers = [
-            asyncio.create_task(read_camera(name, self._input_buffers[name], self._take_frame))
+            asyncio.create_task(read_camera(name, self._input_buffers[name], read))
             for name in self._cameras
         ]
         heartbeat = asyncio.create_task(self._send_status_every(STATUS_INTERVAL_S))
@@ -779,8 +804,13 @@ class ReactorRobotApp(ReactorApp):
             for reader in readers:
                 reader.cancel()
             await asyncio.wait([heartbeat, *readers])
+            await views.stop()
             self._reset_inputs()
         _raise_failed(readers)
+
+    async def _emit_view(self, output: Output, interval_s: float | None) -> None:
+        """Emit one view frame at its camera's rate, dropping it downstream rather than waiting."""
+        await self.emit(output, compute_time=interval_s, drop=True)
 
     async def _policy_step(self, pacer: PolicyPacer) -> bool:
         """Run one step of the policy loop; return whether it ran or was refused."""
