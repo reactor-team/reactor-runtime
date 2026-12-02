@@ -66,9 +66,12 @@ def _ready(app: ReactorApp) -> list[Reply]:
     return replies
 
 
-async def _live(app: ReactorApp) -> None:
+async def _live(app: ReactorRobotApp) -> None:
     await app._dispatch_reactor_event(SessionStarted("s"))
     await app._dispatch_reactor_event(ClientConnected(ROBOT, 1))
+    # The connection plays the robot, the role that may send observe; its join
+    # reply is left out of the replies the tests read.
+    app._roles[ROBOT] = "robot"
 
 
 async def _observe(app: ReactorApp, request_id: str | None = None, **data: Any) -> None:

@@ -12,9 +12,11 @@ from typing import Any, ClassVar
 import pytest
 
 from reactor_runtime import ApplicationError, ReactorApp
-from reactor_runtime.apps.robot import ReactorRobotApp
+from reactor_runtime.apps.robot import ReactorRobotApp, event
 from reactor_runtime.apps.robot.roles import (
+    COMMAND_NOT_ALLOWED,
     DEFAULT_ROLES,
+    OBSERVE,
     OPERATOR,
     ROBOT,
     UNKNOWN_ROLE,
@@ -51,12 +53,21 @@ class Arena(Policy):
     default_role = "judge"
 
 
+class Desk(Policy):
+    """A policy with a command only an operator may send."""
+
+    @event(name="home", description="Go home.", roles=(OPERATOR,))
+    def home(self) -> None:
+        pass
+
+
 @pytest.fixture(autouse=True)
 def _seed_registries(
     isolate_interface_registries: None, register_model: Callable[[type], None]
 ) -> None:
     register_model(Policy)
     register_model(Arena)
+    register_model(Desk)
 
 
 Reply = tuple[ConnId, Any, Any]
@@ -89,6 +100,10 @@ def _client(conn: ConnId) -> ClientInfo:
     return ClientInfo(id=conn, joined_at=0.0)
 
 
+def _commands(cls: type[ReactorRobotApp], role: str) -> list[str]:
+    return [command for command, roles in cls.command_roles().items() if role in roles]
+
+
 def test_every_robot_app_declares_join() -> None:
     schema = ModelContract.of(Policy).render_schema(name="policy")
 
@@ -113,7 +128,11 @@ async def test_join_in_an_existing_role_answers_joined_to_that_connection() -> N
     [(conn, message, request_id)] = replies
     assert (conn, request_id) == (ARM, "join-1")
     assert isinstance(message, Joined)
-    assert message.to_wire_format()["data"] == {"role": ROBOT, "step": True}
+    assert message.to_wire_format()["data"] == {
+        "role": ROBOT,
+        "step": True,
+        "commands": _commands(Policy, ROBOT),
+    }
     assert app.role_of(_client(ARM)) == ROBOT
     assert app.role_of(_client(VIEWER)) == OPERATOR
 
@@ -126,7 +145,44 @@ async def test_join_as_operator_answers_a_role_that_does_not_step() -> None:
     await _join(app, VIEWER, role=OPERATOR)
 
     [(_, message, _)] = replies
-    assert message.to_wire_format()["data"] == {"role": OPERATOR, "step": False}
+    assert message.to_wire_format()["data"] == {
+        "role": OPERATOR,
+        "step": False,
+        "commands": _commands(Policy, OPERATOR),
+    }
+
+
+async def test_joined_lists_the_commands_the_role_may_send() -> None:
+    app = Desk()
+    replies = _ready(app)
+    await _live(app, ARM, VIEWER)
+
+    await _join(app, ARM, role=ROBOT)
+    await _join(app, VIEWER, role=OPERATOR)
+
+    robot = replies[0][1].to_wire_format()["data"]["commands"]
+    operator = replies[1][1].to_wire_format()["data"]["commands"]
+    assert "join" in robot
+    assert "join" in operator
+    assert OBSERVE in robot
+    assert OBSERVE not in operator
+    assert "home" in operator
+    assert "home" not in robot
+
+
+async def test_a_command_joined_does_not_list_is_refused() -> None:
+    app = Desk()
+    replies = _ready(app)
+    await _live(app, ARM)
+    await _join(app, ARM, role=ROBOT)
+    assert "home" not in replies[0][1].to_wire_format()["data"]["commands"]
+
+    command = ModelContract.of(Desk).validate("home", {})
+    await app._dispatch_command(CommandEnvelope(command, ARM, "home-1"))
+
+    failure = replies[1][1]
+    assert isinstance(failure, CommandFailure)
+    assert failure.code == COMMAND_NOT_ALLOWED
 
 
 @pytest.mark.parametrize(
@@ -205,7 +261,11 @@ async def test_a_class_declares_its_own_roles_and_default() -> None:
     await _join(app, ARM, role="pilot")
     await _join(app, VIEWER, "refused", role=ROBOT)
 
-    assert replies[0][1].to_wire_format()["data"] == {"role": "pilot", "step": True}
+    assert replies[0][1].to_wire_format()["data"] == {
+        "role": "pilot",
+        "step": True,
+        "commands": _commands(Arena, "pilot"),
+    }
     failure = replies[1][1]
     assert isinstance(failure, CommandFailure)
     assert failure.code == UNKNOWN_ROLE
