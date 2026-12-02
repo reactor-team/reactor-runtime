@@ -85,9 +85,11 @@ DEFAULT_ROLES: Mapping[str, Role] = MappingProxyType({ROBOT: Role(step=True), OP
 
 
 class Joined(ModelMessage):
-    """The answer to a ``join``: the role the connection now plays.
+    """The answer to a ``join``: the role the connection now plays and what it may send.
 
-    Sent to the connection that joined, never broadcast.
+    Sent to the connection that joined, never broadcast. ``commands`` lists the
+    commands the role may send, so a client offers those and no other: any
+    other command is refused with ``command_not_allowed``.
     """
 
     role: str = MessageField(description="The role the connection plays from now on.")
@@ -95,6 +97,12 @@ class Joined(ModelMessage):
         description=(
             "Whether the role drives the policy: sends the robot's captures, its observe "
             "state and its step requests."
+        )
+    )
+    commands: list[str] = MessageField(
+        description=(
+            "The commands the role may send, by name, in the order of the model's contract; "
+            "any other command is refused with command_not_allowed."
         )
     )
 
