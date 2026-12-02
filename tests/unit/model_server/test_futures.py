@@ -104,8 +104,6 @@ class _Model(ModelServer[int, int]):
     ``step()``, as a pipeline whose work starts there does.
     """
 
-    max_batch = 4
-
     def __init__(self) -> None:
         self.requests: queue.Queue[list[ServerRequest[int]]] = queue.Queue()
         self.futures: queue.Queue[Future[int]] = queue.Queue()
@@ -548,7 +546,7 @@ def test_a_callback_that_fails_marks_the_server_unhealthy(
     monkeypatch.undo()
     with rig.server._cond:
         rig.server._pending.clear()
-        rig.server._policy.finished(list(rig.server._connections))
+        rig.server._policy.finished(list(rig.server._connections), time.monotonic())
 
 
 def test_a_result_the_session_cannot_take_closes_it(
