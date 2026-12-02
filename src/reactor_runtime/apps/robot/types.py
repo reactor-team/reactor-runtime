@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+from reactor_runtime.apps.robot.episodes import Episode
+
 
 @dataclass(frozen=True)
 class Observation:
@@ -54,6 +56,10 @@ class Observation:
             was sent yet, the robot has not reported the newest one, or an
             earlier observation already took its report. Defaults to
             ``None``.
+        episode: The episode the step runs in, as its hooks receive it while
+            it runs; its ``index`` is the ``episode_id`` the step's actions
+            carry. ``None`` when the observation was built outside an
+            episode, as a stepped session's override may build one.
     """
 
     step: int
@@ -65,6 +71,7 @@ class Observation:
     repeated: frozenset[str] = frozenset()
     missing: frozenset[str] = frozenset()
     executed_rows: int | None = None
+    episode: Episode | None = None
 
     def __post_init__(self) -> None:
         """Keep read-only copies of the mappings and sets the caller passed."""

@@ -30,11 +30,17 @@ A policy hears each boundary with the :func:`episode_started` and
         @episode_ended
         def finish(self, episode: Episode) -> None:
             logger.info("episode over", index=episode.index, by=episode.ended_by)
+
+Every connection hears them too, as ``episode_started`` and ``episode_ended``
+(:mod:`~reactor_runtime.apps.robot.messages`), and each ``actions`` names the
+episode its chunk was computed in. A chunk computed in an episode that ended
+is never sent.
 """
 
 from __future__ import annotations
 
 import inspect
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -192,6 +198,9 @@ class EpisodeLifecycle:
         """Create a life cycle in the ``idle`` phase, with no episode yet."""
         self._phase: EpisodePhase = "idle"
         self._started = 0
+        self._steps = 0
+        self._started_at = 0.0
+        self._ended_at = 0.0
 
     @property
     def phase(self) -> EpisodePhase:
@@ -208,6 +217,27 @@ class EpisodeLifecycle:
         """How many episodes have started since the life cycle was created or cleared."""
         return self._started
 
+    @property
+    def steps(self) -> int:
+        """How many steps the running episode, or the last one, has run; 0 before any."""
+        return self._steps
+
+    @property
+    def duration_ms(self) -> float:
+        """Milliseconds the last episode ran, from its start to its end, on a monotonic clock.
+
+        While an episode runs, how long it has run so far; 0 before any.
+        """
+        if self._started == 0:
+            return 0.0
+        end = time.monotonic() if self.running else self._ended_at
+        return (end - self._started_at) * 1000.0
+
+    def count_step(self) -> int:
+        """Count one step of the running episode; return its number in it, from 0."""
+        self._steps += 1
+        return self._steps - 1
+
     def start(self) -> bool:
         """Start an episode from ``idle`` or ``ended``; return ``False`` if one already runs.
 
@@ -217,6 +247,8 @@ class EpisodeLifecycle:
             return False
         self._phase = "running"
         self._started += 1
+        self._steps = 0
+        self._started_at = time.monotonic()
         return True
 
     def end(self) -> bool:
@@ -227,6 +259,7 @@ class EpisodeLifecycle:
         if self._phase != "running":
             return False
         self._phase = "ended"
+        self._ended_at = time.monotonic()
         return True
 
     def reset(self) -> bool:
@@ -239,3 +272,4 @@ class EpisodeLifecycle:
         """Go back to ``idle`` with no episode, as at the start of a session."""
         self._phase = "idle"
         self._started = 0
+        self._steps = 0
