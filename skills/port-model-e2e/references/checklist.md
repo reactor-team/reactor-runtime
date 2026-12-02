@@ -187,10 +187,14 @@ cleanup to finish (`/health` returns `state: available`) before taking each samp
 - host RSS of every process;
 - `/dev/shm` used bytes inside the container (`df -B1 /dev/shm`).
 
-Each series must settle to a constant level. A rising floor or a steady climb fails. When device
-usage grows, record memory per PID and distinguish live tensor allocations from caching allocator
-reservations. For growing live allocations, force `gc.collect()` and sample again. Inspect referrers
-for live objects that remain.
+Each series must settle to a constant level. When device usage grows, record GPU memory per PID and
+compare `torch.cuda.memory_allocated()` with `torch.cuda.memory_reserved()` in the model workers.
+Growth confined to reservations passes if it plateaus within any stated memory limit. A rising floor
+or a steady climb in any series fails.
+
+For growth in any series, run `gc.collect()` in the relevant Python processes and sample again.
+A drop after collection points to a reference cycle. Inspect referrers of live objects to find what
+still holds memory.
 
 **C6. Pinned host memory is bounded and recorded.** Record each process's page-locked total after
 warm-up and after a full session, and name what holds it. **Pass:** the total is flat across

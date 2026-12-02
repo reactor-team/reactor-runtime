@@ -155,6 +155,16 @@ weights root; Phase 2 a conditions file, a trajectory and the stage map; Phase 3
 that generates one chunk per call (or "not needed"); Phase 4 a workspace; Phase 5 a step-by-step
 comparison; Phase 6 a served model; Phase 7 a table; Phase 8 a page and its address.
 
+### Optional Reactor Serve handoff after Phase 6
+
+If the target is Reactor Serve, use the Phase 6 workspace with the
+[remote deployment workflow](../port-model-without-gpu/SKILL.md). Keep weights outside the image
+and make `build.run` independent of workspace files. See
+[Deploy & Update](https://docs.reactor.inc/deploy/platform/deploy) for current CLI commands.
+Replay the baseline inputs and a live control in Sandbox using the
+[browser check](references/serving.md#4-reaching-the-served-port-from-a-browser), then end the test
+session and release any capacity allocated for the test.
+
 ## Phase 0: Orient
 
 - **The node can run GPU containers.** Every later phase builds and runs Docker images on this

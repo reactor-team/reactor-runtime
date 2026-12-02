@@ -170,9 +170,11 @@ pattern). Live controls ride every step input.
   session itself ends, its connections are torn down without `@disconnected` (see that
   decorator's docstring), so the counter never returns to zero and the next session
   runs on the last one's state.
-- **A scene reset invalidates in-flight chunks.** If a reset or new anchor can arrive during
-  generation, carry the scene ID from the step input into its result. Check it in `process_output()`
-  before publishing frames, counters, or completion events. Test a reset while a chunk is in flight.
+- **A seed reset invalidates in-flight chunks.** Extend the
+  [`seed_id` / `applied_seed_id` handshake](../../../examples/waypoint/waypoint.py) by advancing
+  `seed_id` on every reset, even when the seed image stays the same. Echo the input's `seed_id` in
+  each result. In `process_output()`, drop a result with an old ID before updating `applied_seed_id`
+  or publishing frames or progress. Test a reset while a chunk is in flight.
 
 ## 6. Warm-up covers every shape a client can produce
 

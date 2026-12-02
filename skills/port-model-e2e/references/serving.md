@@ -144,6 +144,9 @@ model's schema. Both are the same kind of client. It decides nothing
 about correctness: the replay (Phase 5) and the checks in §3 already ran on
 the node, through the same runtime, with the client on `localhost`.
 
+When the model emits pre-roll, wait for a progress message confirming a
+generated chunk before recording Sandbox output as evidence.
+
 Two kinds of traffic go from the person's browser to the node:
 
 - **Signalling** is plain HTTP on the serve port. When the browser can reach
@@ -178,46 +181,3 @@ All of the following hold before this phase is done:
   Sandbox.
 
 After that, a person plays the model.
-
-## Deploy to Reactor Serve
-
-When the requested target is Reactor Serve, build remotely from the model
-workspace. Follow [Deploy & Update](https://docs.reactor.inc/deploy/platform/deploy)
-for the current CLI and deployment syntax. Set `model.name` in `reactor.yaml`
-to `your-org/your-model` and verify the account with `reactor whoami` before
-deploying. Use an allocated region and the GPU type and count the model supports.
-
-```sh
-export REACTOR_PROJECTS_ENABLED=1
-reactor deploy production --desired 1 --gpu NVIDIA_B200x1 --require-regions "$REGION" \
-  --weights "$WEIGHTS"
-```
-
-Set `WEIGHTS` to the prepared directory or pinned `hf://` reference. The
-platform mounts the weight set before `load()`. Keep the weights out of the
-image. Declare image dependencies in `reactor.yaml`. A `build.run` step runs
-before the workspace is copied into the image, so fetch pinned sources by
-revision and keep the step independent of workspace files.
-If a Hub snapshot stalls in weight synchronization, verify the prepared files
-against the pinned revision, push the snapshot with `reactor weights push`,
-and deploy its weight-set digest.
-
-Check allocator settings against the framework version pinned in the image.
-PyTorch 2.9 reads `PYTORCH_CUDA_ALLOC_CONF` for CUDA allocator settings.
-If PyTorch DCP stalls while converting checkpoint slices on the CPU, test
-`OMP_NUM_THREADS` and `MKL_NUM_THREADS` against the same image and weight set.
-Verify startup and Sandbox output before changing the upstream loader.
-
-Check `reactor status production` and `reactor environment instances production`
-for rollout status. When a running instance reports ready, select **Production**
-and `your-org/your-model` in the [Reactor Sandbox](https://reactor-sandbox.vercel.app/).
-For a staging deployment, create a session for `your-org/your-model:staging`
-with the Serve API and attach to its session ID in Sandbox.
-Record the instance region and the response if session creation returns a
-capacity error. Retry in a region with a working session route. After the session
-starts, send the baseline's inputs and a live control, then save video from the
-actual output track as evidence. When the model emits pre-roll, wait for a progress
-message confirming a generated chunk before recording. End test sessions through the
-[session API](https://docs.reactor.inc/platform-api/sessions/end-a-session) if
-the client leaves them open. If the instance is only for testing, release
-capacity with `reactor scale production --desired 0`.
