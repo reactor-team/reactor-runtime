@@ -157,12 +157,18 @@ def test_the_package_exports_the_app_its_step_types_and_role() -> None:
     assert issubclass(ReactorRobotApp, ReactorApp)
 
 
-def test_a_subclass_builds_the_contract_of_a_reactor_app_plus_observe_and_join() -> None:
+def test_a_subclass_builds_the_contract_of_a_reactor_app_plus_the_robot_commands() -> None:
     plain = ModelContract.of(PlainPolicy).render_schema(name="policy")
     robot = ModelContract.of(RobotPolicy).render_schema(name="policy")
 
     assert set(plain.commands) == {"home", "set_task", "set_paused"}
-    assert set(robot.commands) == {*plain.commands, "observe", "join"}
+    assert set(robot.commands) == {
+        *plain.commands,
+        "observe",
+        "join",
+        "clock_offset",
+        "get_robot_status",
+    }
     assert {name: robot.commands[name] for name in plain.commands} == plain.commands
     assert robot.tracks == plain.tracks
     assert set(robot.tracks) == {"scene", "scene_view"}

@@ -22,6 +22,11 @@ from google.protobuf import struct_pb2
 
 from reactor_runtime.apps.robot.observe import INVALID_OBSERVE
 from reactor_runtime.apps.robot.roles import ROBOT, UNKNOWN_ROLE
+from reactor_runtime.apps.robot.status import (
+    CLOCK_OFFSET,
+    GET_ROBOT_STATUS,
+    INVALID_CLOCK_OFFSET,
+)
 from reactor_wire.v1 import common_pb2, data_pb2, model_pb2
 
 DESCRIPTION = (
@@ -36,7 +41,10 @@ DESCRIPTION = (
     "tenth frame the client also sends a malformed observe, which must be refused with "
     "invalid_observe. Before its first frame the client joins as robot, which must be "
     "answered with joined in that role, and asks for a role the model does not have, which "
-    "must be refused with unknown_role. Once the client has left, the model must hold no "
+    "must be refused with unknown_role. It then reports its clock offset, which must be "
+    "acknowledged, a malformed one, which must be refused with invalid_clock_offset, and "
+    "asks for get_robot_status, which must be answered with robot_status. Once the client "
+    "has left, the model must hold no "
     "stamped state, no input waiting to be joined and nothing in its history window "
     "(live_observed_states), and no role "
     "(live_connection_roles)."
@@ -54,7 +62,9 @@ class ObserveClient(V1Client):
     come back as ``joined`` in that role, and a malformed observe or a
     ``join`` in a role the model lacks must come back refused with
     ``invalid_observe`` or ``unknown_role``; any other answer is listed in
-    :attr:`unanswered`.
+    :attr:`unanswered`. After joining it reports a clock offset, owed an
+    acknowledgement, and a malformed one, owed ``invalid_clock_offset``, and
+    asks for ``get_robot_status``, owed a ``robot_status``.
     """
 
     def __init__(self, runtime: RuntimeEndpoint, session_id: str) -> None:
@@ -67,6 +77,8 @@ class ObserveClient(V1Client):
         self._refusals: dict[str, str] = {}
         # Request ids of the joins as the robot, owed a joined reply.
         self._joins: set[str] = set()
+        # Request ids of the status requests, owed a robot_status reply.
+        self._statuses: set[str] = set()
 
     def _on_tick(self) -> None:
         super()._on_tick()
@@ -81,6 +93,15 @@ class ObserveClient(V1Client):
                 self._refusals["join-refused"] = UNKNOWN_ROLE
             self._send_command("join", "join", {"role": ROBOT})
             self._send_command("join", "join-refused", {"role": "pilot"})
+            with self._lock:
+                self._pending["offset"] = (CLOCK_OFFSET, frozenset({None}))
+                self._pending["offset-refused"] = (CLOCK_OFFSET, frozenset())
+                self._refusals["offset-refused"] = INVALID_CLOCK_OFFSET
+                self._pending["status"] = (GET_ROBOT_STATUS, frozenset({"message"}))
+                self._statuses.add("status")
+            self._send_command(CLOCK_OFFSET, "offset", {"offset_us": 0})
+            self._send_command(CLOCK_OFFSET, "offset-refused", {"offset_us": "soon"})
+            self._send_command(GET_ROBOT_STATUS, "status", {})
         self._send_command(
             "observe",
             f"observe-{n}",
@@ -140,6 +161,15 @@ class ObserveClient(V1Client):
                     self._failed.append(
                         f"join ({request_id}): answered with {reply.type} as {role!r}, "
                         f"not joined as {ROBOT!r}"
+                    )
+                    return
+            if request_id in self._statuses and payload == "message":
+                self._statuses.discard(request_id)
+                if message.message.type != "robot_status":
+                    self._pending.pop(request_id, None)
+                    self._failed.append(
+                        f"get_robot_status ({request_id}): answered with "
+                        f"{message.message.type}, not robot_status"
                     )
                     return
         super()._answered(request_id, payload, message)
