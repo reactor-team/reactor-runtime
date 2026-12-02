@@ -52,7 +52,7 @@ from reactor_runtime.apps.robot.sync import (
     SyncStats,
 )
 from reactor_runtime.apps.robot.types import Actions, Observation
-from reactor_runtime.apps.robot.views import declare_views, resolve_views
+from reactor_runtime.apps.robot.views import ViewStamps, declare_views, resolve_views
 from reactor_runtime.core.fields import InputField
 from reactor_runtime.core.model import (
     ClientDisconnected,
@@ -282,7 +282,13 @@ class ReactorRobotApp(ReactorApp):
             media of one connection share one playout queue, though, so a
             connection watching several views at once plays them at the rate
             of the frame queued last. A stepped session emits nothing on
-            them. Read the
+            them. A view frame carries no ``capture_time_us``, so every
+            ``actions`` and ``robot_status`` lists, per view, how many frames
+            the session emitted on it and the stamps of the newest
+            :data:`~reactor_runtime.apps.robot.views.VIEW_STAMPS` of them, in
+            emit order (:class:`~reactor_runtime.apps.robot.views.ViewStamps`),
+            for a client to give each frame its stamp by the order the frames
+            arrive in; the count starts over with each session. Read the
             outputs with :meth:`view_outputs`. A value that is a string or
             not a collection, or that names a camera the class does not
             have or one camera twice, fails when the class is defined, and
@@ -370,6 +376,7 @@ class ReactorRobotApp(ReactorApp):
     _status_key: tuple[Any, ...] | None
     _status_to: ConnId | None
     _views: ViewEmitter | None
+    _view_stamps: ViewStamps
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
@@ -443,6 +450,7 @@ class ReactorRobotApp(ReactorApp):
         self._status_key = None
         self._status_to = None
         self._views = None
+        self._view_stamps = ViewStamps(self.view_outputs())
 
     async def process_input(self) -> Any:
         """Return the observation of the newest complete capture not used yet.
@@ -750,6 +758,7 @@ class ReactorRobotApp(ReactorApp):
             self._clock_offset_us = None
             self._status_base = self._sync.stats()
             self._status_key = None
+            self._view_stamps.reset()
             if isinstance(event, SessionStarted):
                 self._policy_steps = 0
         elif isinstance(event, ClientDisconnected) and event.total == 0:
@@ -775,7 +784,7 @@ class ReactorRobotApp(ReactorApp):
         self._refusing.clear()
         for entry in self._observed.entries():
             self._push_state(entry)
-        views = ViewEmitter(self.view_outputs(), self._emit_view)
+        views = ViewEmitter(self.view_outputs(), self._emit_view, self._view_stamps.add)
         self._views = views
         views.start()
 
@@ -905,6 +914,8 @@ class ReactorRobotApp(ReactorApp):
                 capture_to_action_ms=self._latency.latency_ms(
                     capture.capture_time_us, sent_us, self._clock_offset_us
                 ),
+                view_emitted=self._view_stamps.emitted(),
+                view_stamps=self._view_stamps.stamps(),
             )
         )
         return None
@@ -932,6 +943,8 @@ class ReactorRobotApp(ReactorApp):
             clock_offset_us=self._clock_offset_us,
             capture_to_action_p50_ms=p50,
             capture_to_action_p95_ms=p95,
+            view_emitted=self._view_stamps.emitted(),
+            view_stamps=self._view_stamps.stamps(),
         )
 
     def _connections(self) -> dict[str, int]:

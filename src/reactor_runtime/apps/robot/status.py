@@ -9,7 +9,8 @@ message (:class:`RobotStatus`)::
      "buffered": {"scene": 1, "state": 2},
      "observe": {"accepted": 825, "refused": 0, "evicted": 793, "buffered": 32},
      "unstamped": 0, "actions_failed": 0, "clock_offset_us": -1520,
-     "capture_to_action_p50_ms": 48.2, "capture_to_action_p95_ms": 61.7}}
+     "capture_to_action_p50_ms": 48.2, "capture_to_action_p95_ms": 61.7,
+     "view_emitted": {"scene": 1204}, "view_stamps": {"scene": [..., 1712345678901]}}}
 
 The latency from a capture on the robot to its ``actions`` leaving the runtime
 spans two clocks: the capture stamp is on the robot's, the send on the
@@ -19,6 +20,10 @@ the robot's, in microseconds. ``runtime_time_us``, the runtime's clock when a
 ``robot_status`` is written, is what a robot measures it against: the reply
 to ``get_robot_status`` halfway through its round trip. Until an offset is
 reported, the latency is unknown and reported as ``null``.
+
+``view_emitted`` and ``view_stamps`` carry the stamps of the frames emitted on
+each camera's view, as ``actions`` does, so a client watching a view keeps
+them while no step runs.
 """
 
 from __future__ import annotations
@@ -124,6 +129,20 @@ class RobotStatus(ModelMessage):
     capture_to_action_p95_ms: float | None = MessageField(
         description=(
             "The 95th percentile of the same latency, or null without a clock offset or a step."
+        )
+    )
+    view_emitted: dict[str, int] = MessageField(
+        description=(
+            "Frames emitted in the session on each camera's view, by camera name; empty when "
+            "the class views no camera."
+        )
+    )
+    view_stamps: dict[str, list[int | None]] = MessageField(
+        description=(
+            "The capture_time_us of the newest frames emitted on each camera's view, by camera "
+            "name, oldest first, null for a frame that had none. The last is the stamp of the "
+            "view's frame number view_emitted - 1, counted from 0, so a client gives each view "
+            "frame its stamp by the order the frames arrive in."
         )
     )
 
