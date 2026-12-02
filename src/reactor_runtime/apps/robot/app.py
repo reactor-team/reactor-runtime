@@ -7,7 +7,7 @@ import contextlib
 import json
 import math
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
@@ -18,9 +18,12 @@ from reactor_runtime.apps.robot.episodes import (
     EPISODE_RUNNING,
     NO_EPISODE,
     NOT_IN_EPISODE,
+    Episode,
+    EpisodeEnd,
     EpisodeLifecycle,
     EpisodeMode,
     EpisodePhase,
+    episode_hooks,
 )
 from reactor_runtime.apps.robot.executed import (
     INVALID_EXECUTED,
@@ -233,6 +236,22 @@ class ReactorRobotApp(ReactorApp):
     phase with :meth:`episode_phase`. A subclass that declares its own
     ``start_episode``, ``end_episode`` or ``reset`` command fails when the
     class is defined.
+
+    Two episodes never share an input. When an episode starts, and again
+    when it ends, the synchronizer, the history window and the ``observe``
+    states held are dropped, and the synchronizer keeps the stamps it saw,
+    so a frame or state captured before the boundary that arrives after it
+    is stale and dropped. The first observation of an episode is built only
+    from what arrived after the previous one ended, or after the explicit
+    start, and ``on_late="repeat_last"`` never repeats an item of an
+    earlier episode. An episode that a streamed step starts on its own, in
+    ``"implicit"`` mode, takes that step's observation as its first. A
+    method marked :func:`~reactor_runtime.apps.robot.episode_started` runs
+    when an episode starts, before its first ``generate()``, and one marked
+    :func:`~reactor_runtime.apps.robot.episode_ended` when it ends, after its
+    last step and, when the session ends, before ``@session_ended``; both
+    receive the :class:`~reactor_runtime.apps.robot.Episode`. They run on the
+    event loop under the step lock, and an error they raise is logged.
 
     Class attributes:
         episodes: Who starts an episode. ``"explicit"``, the default: a
@@ -466,6 +485,7 @@ class ReactorRobotApp(ReactorApp):
     trigger: ClassVar[Trigger] = "tick"
     executed_timeout_ms: ClassVar[float | None] = None
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
+    __robot_episode_hooks__: ClassVar[Mapping[str, Callable[..., Any]]]
 
     _observed: ObserveBuffer
     _episodes: EpisodeLifecycle
@@ -521,6 +541,7 @@ class ReactorRobotApp(ReactorApp):
         cls.__robot_views__ = declare_views(
             cls, resolve_views(cls.__qualname__, cameras, cls.views), _input_names(cls)
         )
+        cls.__robot_episode_hooks__ = episode_hooks(cls)
 
     @classmethod
     def view_outputs(cls) -> Mapping[str, type[Output]]:
@@ -867,41 +888,42 @@ class ReactorRobotApp(ReactorApp):
         return self._status()
 
     @event(name="start_episode", description="Start an episode: the policy runs until it ends.")
-    def _start_episode(self) -> None:
+    async def _start_episode(self) -> None:
         """Start an episode from ``idle`` or ``ended``.
 
         Raises:
             CommandError: ``episode_running``, while an episode is running. It
                 goes on.
         """
-        if not self._episodes.start():
+        if self._episodes.running:
             raise CommandError(
                 EPISODE_RUNNING,
                 "an episode is already running; end it with end_episode or reset first",
             )
-        logger.info("episode started", episode=self._episodes.started)
+        await self._begin_episode(by="start_episode", cut=True)
 
     @event(name="end_episode", description="End the running episode: the policy stops.")
-    def _end_episode(self) -> None:
+    async def _end_episode(self) -> None:
         """End the running episode; the session is ``ended`` until the next one starts.
 
         Raises:
             CommandError: ``no_episode``, while no episode is running.
         """
-        if not self._episodes.end():
+        if not self._episodes.running:
             raise CommandError(
                 NO_EPISODE, f"no episode is running; the session is {self._episodes.phase}"
             )
-        logger.info("episode ended", episode=self._episodes.started, by="end_episode")
+        await self._finish_episode("end_episode")
 
     @event(
         name="reset",
         description="End the running episode, if any, and go back to idle.",
     )
-    def _reset(self) -> None:
+    async def _reset(self) -> None:
         """End the running episode, if any, and leave the session ``idle``; never refused."""
-        if self._episodes.reset():
-            logger.info("episode ended", episode=self._episodes.started, by="reset")
+        if self._episodes.running:
+            await self._finish_episode("reset")
+        self._episodes.reset()
 
     def episode_phase(self) -> EpisodePhase:
         """Return where the session stands in its episode life cycle.
@@ -991,7 +1013,9 @@ class ReactorRobotApp(ReactorApp):
                 logger.debug("step request refused: no episode is running")
                 self._refuse_step(request, self._sessions_started, NOT_IN_EPISODE)
                 return
-            self._start_implicit_episode()
+            async with self._step_lock:
+                if not self._episodes.running:
+                    await self._begin_episode(by="implicit", cut=True)
         await super()._dispatch_step(request)
 
     async def _dispatch_push(self, push: PushEnvelope) -> None:
@@ -1009,6 +1033,10 @@ class ReactorRobotApp(ReactorApp):
         role steps, or the last connection of any role. A session starts and
         ends with no episode.
         """
+        if isinstance(event, SessionEnded) and self._episodes.running:
+            async with self._step_lock:
+                if self._episodes.running:
+                    await self._finish_episode("session_ended")
         await super()._dispatch_reactor_event(event)
         if isinstance(event, ClientDisconnected):
             left = self._role_for(event.conn_id)
@@ -1018,10 +1046,8 @@ class ReactorRobotApp(ReactorApp):
             ):
                 # Under the step lock, so a step that is running ends inside its episode.
                 async with self._step_lock:
-                    if self._episodes.end():
-                        logger.info(
-                            "episode ended", episode=self._episodes.started, by="robot_left"
-                        )
+                    if self._episodes.running:
+                        await self._finish_episode("robot_left")
         elif isinstance(event, SessionEnded):
             self._roles.clear()
         if isinstance(event, SessionStarted | SessionEnded):
@@ -1055,10 +1081,49 @@ class ReactorRobotApp(ReactorApp):
             if not client.system
         )
 
-    def _start_implicit_episode(self) -> None:
-        """Start the episode a step starts on its own in ``"implicit"`` mode."""
+    async def _begin_episode(self, *, by: str, cut: bool) -> None:
+        """Start an episode and run the ``episode_started`` hook. The caller holds the step lock.
+
+        With *cut*, the inputs held so far are dropped first. A streamed step
+        that starts an episode on its own passes ``False``: its observation is
+        the episode's first, and what it was built from arrived after the
+        previous episode ended, whose end dropped the rest.
+        """
+        if cut:
+            self._cut_inputs()
         self._episodes.start()
-        logger.info("episode started", episode=self._episodes.started, by="implicit")
+        index = self._episodes.started
+        logger.info("episode started", episode=index, by=by)
+        await self._call_hook(
+            self.__robot_episode_hooks__.get("episode_started"), None, episode=Episode(index)
+        )
+
+    async def _finish_episode(self, by: EpisodeEnd) -> None:
+        """End the running episode, drop the inputs it held and run the ``episode_ended`` hook.
+
+        The caller holds the step lock and has checked that an episode runs.
+        """
+        self._episodes.end()
+        self._cut_inputs()
+        index = self._episodes.started
+        logger.info("episode ended", episode=index, by=by)
+        await self._call_hook(
+            self.__robot_episode_hooks__.get("episode_ended"),
+            None,
+            episode=Episode(index, ended_by=by),
+        )
+
+    def _cut_inputs(self) -> None:
+        """Drop what the synchronizer, the history window and the ``observe`` buffer hold.
+
+        Unlike :meth:`_reset_inputs`, the synchronizer keeps the stamps it
+        saw, so a frame or state captured before the cut and arriving after it
+        is stale and never reaches the next episode.
+        """
+        self._sync.cut()
+        if self._history is not None:
+            self._history.reset()
+        self._observed.clear()
 
     async def _run_streamed(self) -> None:
         """Feed the synchronizer from a reader per camera and run the policy loop.
@@ -1174,7 +1239,7 @@ class ReactorRobotApp(ReactorApp):
                 pacer.started()
                 self._last_refusal = None
                 if not self._episodes.running:
-                    self._start_implicit_episode()
+                    await self._begin_episode(by="implicit", cut=False)
                 if isinstance(observation, Observation) and self._capture is None:
                     self._capture = _StepCapture(
                         observation.step, observation.capture_time_us, time.monotonic()
@@ -1400,6 +1465,7 @@ class ReactorRobotApp(ReactorApp):
 
 
 ReactorRobotApp.__robot_command_roles__ = _command_roles(ReactorRobotApp, ReactorRobotApp.roles)
+ReactorRobotApp.__robot_episode_hooks__ = episode_hooks(ReactorRobotApp)
 
 
 @dataclass(frozen=True, slots=True)
