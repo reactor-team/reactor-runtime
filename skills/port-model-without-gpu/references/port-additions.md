@@ -1,0 +1,156 @@
+# What a port adds when the platform is the only place it runs
+
+The port itself is written as [`port-model-e2e`](../../port-model-e2e/SKILL.md) teaches it, and that skill is
+not restated here. This file holds only what changes when no GPU is at hand: where its guidance assumes a local
+run, what a port must carry so that the platform's logs are enough to debug it, the multi-GPU facts, and the record of what could not be proven.
+
+## 1. Where the porting content lives
+
+| Topic | Read | What differs without a GPU |
+|---|---|---|
+| Workspace layout, the reference example | [`port-on-reactor-app.md`](../../port-model-e2e/references/port-on-reactor-app.md), "Start from the reference example" | the workspace comes from `reactor init` (SKILL.md Phase 2); fix its defaults per [`reactor-yaml.md`](reactor-yaml.md) |
+| The application/model split, hooks, refusal vs failure | [`application-model-isolation`](../../application-model-isolation/SKILL.md) | none |
+| Vendor the source whole | `port-on-reactor-app.md` §1 | none |
+| Kinds of input, the input table, command names, lifecycle, events | `port-on-reactor-app.md` §2 and [`patterns/README.md`](../../port-model-e2e/patterns/README.md) | no person is asked at the start; take the proposed kinds and write them down (§3 below) |
+| Weights: one root, relative paths, checkpoint asserted | `port-on-reactor-app.md` §3; hub loads removed as in [`source-and-weights.md`](../../port-model-e2e/references/source-and-weights.md) §2 (inventory) and §7 (rewrite, offline switches) | §7 proves no load downloads from the hub by serving with the network off, which needs a local run. Instead set `HF_HUB_OFFLINE=1` in `build.runtime_env`: a load still reading from the hub then raises at the first deploy, with the file it wanted |
+| One chunk per step | [`streaming-refactor.md`](../../port-model-e2e/references/streaming-refactor.md) | each step goes on the list of decisions that never ran (§3) |
+| Session setup, live controls, where encoding happens | `port-on-reactor-app.md` §5 | none |
+| Warm-up covers every shape | `port-on-reactor-app.md` §6 | it is also the only run of the per-chunk code before a user (§2 below) |
+| Refusals, descriptions, moderation | `port-on-reactor-app.md` §7 and §8 | none |
+| The manifest | `port-on-reactor-app.md` §9 | the GPU, instance count and weights are environment settings, set with deploy flags ([`reactor-yaml.md`](reactor-yaml.md)) |
+| Runtime facts a port relies on | `port-on-reactor-app.md` §10 | none |
+| Multi-GPU | `port-on-reactor-app.md` §4 | the GPUs come from the environment's `--gpu TYPExN`, at least the port's `world_size` (§4 below) |
+| The served-model checklist | [`checklist.md`](../../port-model-e2e/references/checklist.md) | each check runs against the deployed environment through a session client (SKILL.md Phase 7) and the serve log, or goes on the list of decisions that never ran (§3) |
+
+## 2. Make the platform's answer enough to debug from
+
+A traceback in `reactor logs` is the only debugger, and each fix costs a whole remote build and deploy.
+
+- **Shape asserts at every module boundary, with the shapes in the message**, so one traceback names both sides:
+
+  ```python
+  assert lat.shape[2] == cond.shape[2], f"latent frames {tuple(lat.shape)} vs cond {tuple(cond.shape)}"
+  ```
+
+- **Warm-up runs at the largest input size** (`port-on-reactor-app.md` §6). Without a local GPU it is the only
+  run of the per-chunk code before a user: a shape error in the chunk code fails at deploy because the
+  warm-up runs it, and a GPU memory shortfall at the largest size fails there instead of in a session.
+- **A missing weight file raises from `load()` with the full path it looked for**, so the instance's MESSAGE
+  column names it.
+
+## 3. Write down the decisions that never ran
+
+Without a GPU, many decisions in a port are made by reading the source and never run: they raise no error, and a
+wrong one shows only as wrong output (a camera that turns the wrong way, a cropped picture). Keep a list of them in
+the workspace README or the report, each marked **untested**, so the person who tests the model by hand from a
+frontend knows what to check:
+
+- how random noise is drawn, and every step of a streaming refactor;
+- a value the source never defined (a frame rate, a chunk size picked for streaming);
+- a dependency pin relaxed or swapped to resolve against the runtime ([`before-deploy.md`](before-deploy.md));
+- the kinds proposed for each input, which no person confirmed.
+
+## 4. Multi-GPU
+
+Everything a multi-GPU port needs is in `port-on-reactor-app.md` §4. On the platform, the GPUs an instance gets are
+the environment's `--gpu TYPExN`, not `model.resources.gpu.count`: set N to at least the `world_size` in the model's
+config. Set `TORCH_DISTRIBUTED_DEBUG=DETAIL` with `--var` while bringing the port up, and remove
+it once the port serves; both change with no build.
+
+## 5. Required logging: chunk time, stuck chunks, memory
+
+With `REACTOR_LOG_LEVEL=DEBUG` (`reactor environment update <env> --var REACTOR_LOG_LEVEL=DEBUG`, no build), the
+runtime logs one `step completed` record per session step, with `step` and `elapsed_seconds` (and `error` on a
+failed step). Every port adds three things, so `reactor logs` also shows each warm-up chunk's time, where a chunk that
+keeps running is stuck, and how much memory the process holds. These are log lines in the model, not the runtime's `/metrics`
+([`instrumenting-observability`](../../instrumenting-observability/SKILL.md) covers that). Python `logging` lines
+and `faulthandler`'s plain-text stderr both reach `reactor logs`.
+
+| What | What it tells you |
+|---|---|
+| **(a) A timing line per warm-up chunk**: generate seconds, frames, fps, from `time.perf_counter()` around the call. Session steps need none: the runtime's DEBUG `step completed` record carries `elapsed_seconds` | whether the model keeps up with playout before any user connects, and the warm-up time to set the bounds in (b) from |
+| **(b) A stuck-chunk timer** (a "watchdog"): a timer started before each chunk; if the chunk is still running when it fires, it prints every thread's stack, which names the line the code is stuck on, and fires again each interval until the chunk ends. In code: `faulthandler.dump_traceback_later(bound, repeat=True)` before `generate()` and before each warm-up chunk, cancelled after. The bound for warm-up chunk 0 is longer, because it compiles | the line a chunk or a warm-up is on when it runs past the bound, repeated each interval while it keeps running |
+| **(c) A memory line**: GPU allocated / reserved and the device's used memory (`torch.cuda.mem_get_info`), host RSS of the container's memory limit (read from the cgroup), `/dev/shm` used of total. At a session's first chunk, every 10 chunks, and at session end | memory that rises line after line before it runs out, and host memory against the container limit. Memory held outside the allocator's allocated count (captured CUDA graph pools, library workspaces) shows only in reserved and device used, so read all three |
+
+The model half (it imports nothing from the runtime):
+
+```python
+import faulthandler, logging, os, time
+log = logging.getLogger(__name__)
+STALL_S = float(os.environ.get("PORT_STALL_S", "60"))                 # above the slowest normal chunk
+WARMUP_STALL_S = float(os.environ.get("PORT_WARMUP_STALL_S", "300"))  # chunk 0 compiles
+
+def chunk_line(label, seconds, frames):
+    return f"{label}: generate {seconds:.2f} s, {frames} frames, {frames / max(seconds, 1e-9):.1f} fps"
+
+def host_limit():
+    # The container's host-memory limit, which Reactor sets.
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):  # cgroup v2, v1
+        try:
+            v = open(path).read().strip()
+        except OSError:
+            continue
+        return "none" if v == "max" or int(v) > 2**60 else f"{int(v) / 2**30:.1f} GiB"
+    return "unknown"
+
+def resource_line(tag):
+    gpu = rss = shm = "n/a"
+    try:
+        import torch
+        if torch.cuda.is_available():
+            free, total = torch.cuda.mem_get_info()
+            gpu = (f"{torch.cuda.memory_allocated() / 2**30:.1f} GiB allocated / "
+                   f"{torch.cuda.memory_reserved() / 2**30:.1f} GiB reserved / "
+                   f"{(total - free) / 2**30:.1f} of {total / 2**30:.1f} GiB device used")
+    except Exception:
+        pass                                   # the memory line must never break the model
+    try:
+        with open("/proc/self/status") as f:
+            rss = next(f"{int(l.split()[1]) / 2**20:.1f} GiB" for l in f if l.startswith("VmRSS:"))
+        rss += f", limit {host_limit()}"
+    except Exception:
+        pass
+    try:
+        st = os.statvfs("/dev/shm")
+        total, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+        shm = f"{(total - free) / 2**30:.2f} of {total / 2**30:.1f} GiB used"
+    except OSError:
+        pass
+    log.info("resources %s: gpu %s; host rss %s; /dev/shm %s", tag, gpu, rss, shm)
+
+# in Engine.load(), the warm-up loop:
+for i, inp in enumerate(warmup_inputs):
+    faulthandler.dump_traceback_later(WARMUP_STALL_S if i == 0 else STALL_S, repeat=True)
+    try:
+        t = time.perf_counter()
+        out = self.generate(inp)               # ends with the copy to the CPU, so the GPU is done
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    log.info("%s", chunk_line(f"warm-up chunk {i}", time.perf_counter() - t, out.frames.shape[0]))
+```
+
+The application half places the other two around the one-line `generate()`:
+
+```python
+def generate(self, inp):
+    self._chunk += 1
+    faulthandler.dump_traceback_later(STALL_S, repeat=True)   # stack to stderr if the chunk hangs
+    try:
+        out = self.engine.generate(inp)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    if self._chunk == 1 or self._chunk % 10 == 0:
+        resource_line(f"session chunk {self._chunk}")
+    return out
+```
+
+Reset the chunk counter in `@session_started`, and log a memory line in `@session_ended`. Log through
+`reactor_runtime.get_logger` in the application half.
+
+**On multi-GPU, the stuck-chunk timer and the memory line go inside `Engine.generate()`**, which runs in every rank's
+process. With a `DistributedRunner` the application process only waits on a queue, so a timer there prints a
+stack that names no rank and no line. Log both at WARNING on ranks other than 0 (`port-on-reactor-app.md` §4).
+
+Set the bounds once you have timings: the session bound above the slowest `elapsed_seconds`, the warm-up bound
+above warm-up chunk 0, changed with `--var` and no build. A dump is not an error by itself; it repeats every
+bound while the call is still running, and the stack shows where.

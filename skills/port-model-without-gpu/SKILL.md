@@ -1,0 +1,237 @@
+---
+name: port-model-without-gpu
+description: "Port a research model to Reactor and get it serving on the platform, with the platform as the place the code runs and is tested: for anyone with no GPU, or none like the platform's GPUs. The porting itself (the ReactorApp, the application/model split, commands, weights, chunk streaming, warm-up) is taught by port-model-e2e and read from there; this skill is the loop around it - an account and GPU-allocation check, checks that read the workspace without running it (reactor validate, lint, build size, dependency pins), one `reactor deploy <environment>` that builds remotely and rolls out with the weights (a local folder or a pinned public `hf://` repo), every error read from `reactor environment instances` and `reactor logs`, and a fix. The port writes down every decision it made that never ran (a camera speed, a crop size, the noise order), so the person who tests the model by hand knows what to check. The runtime logs how long each session step took when `REACTOR_LOG_LEVEL=DEBUG`; every port also logs each warm-up chunk's time, prints where the code is stuck when a chunk runs too long, and logs memory use against its limits, so a stuck chunk, a slow chunk or growing memory shows in `reactor logs`. Covers multi-GPU ports. Use when someone says \"port this model but I have no GPU\", \"build and serve it remotely\", \"port without a local GPU\", or when the porting machine has no CUDA device. For porting and testing on a GPU node of your own, use port-model-e2e; not for speeding up an already-served model."
+---
+
+# Port a model without a local GPU
+
+## This skill or port-model-e2e
+
+| | [`port-model-e2e`](../port-model-e2e/SKILL.md) | `port-model-without-gpu` (this skill) |
+|---|---|---|
+| You have | a GPU node you can run containers on | no GPU, or none like the platform's |
+| The loop | run the source's example as a baseline, port, replay the baseline on the port, serve on the node | read-only checks → `reactor deploy` → read `reactor environment instances` / `reactor logs` → fix |
+| Where the code is tested | on your node | on the platform, on the GPU the model will serve on |
+| Where it ends | served on the node, with a local play page | an environment of a project on the platform, `ready`, tested by hand from a frontend |
+
+Use this skill when the model is meant to serve on the platform and you have no GPU like its GPUs at hand: no GPU at
+all, or a local one of another type or size. Every run happens on the hardware the model will serve on. Use
+`port-model-e2e` to port and test on a GPU node of your own. Either way the **porting content comes
+from `port-model-e2e`** and [`application-model-isolation`](../application-model-isolation/SKILL.md); this skill
+adds only what the remote loop needs ([`references/port-additions.md`](references/port-additions.md)).
+
+**In:** a model's source repository, pinned to a commit, and **one weights directory** holding every file
+the model loads: on the machine you work from, or as one public Hugging Face repo. The machine needs a network
+connection and the `reactor` CLI; nothing runs on it, so it needs no GPU, no Docker and no model environment. You also need a Reactor account with
+Serve access and a GPU allocation, signed in with `reactor auth login` (or `$REACTOR_API_KEY`).
+
+**Out:** the model running in an environment of its project, `reactor status <env>` `ready`, the serve log
+showing the model loaded and a timing line per warm-up chunk, a client session that receives frames, and a person
+testing it by hand from a frontend.
+
+Everything that needs a GPU happens on the platform. After the checks before a deploy, the only feedback is what the
+platform sends back: the build output, the instance phases, and the serve logs. Keep each one whole.
+
+## The mental model: concepts and their commands
+
+An account owns projects. A project stores images and weight sets and contains environments. Every change to an
+environment creates a revision, which fixes the image, the weights, the GPU type and count, the instance count, the
+regions and the variables. The platform runs instances from the current revision, and a client opens a session on
+an instance. Images and weight sets are only stored; environment → revision → instance is the chain that runs and
+holds GPUs. The workspace (the local folder with `reactor.yaml`) only builds images.
+
+```
+Account ──owns──▶ Project ──stores──▶ Image ◀──builds── Workspace (local folder + reactor.yaml)
+   │                 ├──stores──▶ Weight set
+   │                 └──contains─▶ Environment ──each change creates──▶ Revision
+   │                                                                     │ uses Image + Weight set
+ is granted                                                              ▼ runs N
+GPU allocation ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ caps ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄▶ Instance ──serves──▶ Session ◀──opens── Client
+```
+
+| Concept | What it is | Commands |
+|---|---|---|
+| Account | your login; its org slug is the `<org>` of every project name | `auth login`, `auth logout`, `whoami` |
+| GPU allocation | GPUs per region and type that the account may use, shared by all its environments | Platform API `GET /accounts/{id}/accelerators`; `gpu list` and `region list` list the types and regions the platform offers |
+| Project | one model, `<org>/<name>`; stores images and weight sets, contains environments | `project create`, `list`, `show`, `delete`; `-p <org>/<name>` on any command |
+| Workspace | the local model folder; `reactor.yaml` describes the image (`model.name`, `runtime:`, `build:`) | `init`, `validate`, `run`, `doctor` |
+| Image | a built container image, named by its digest; a tag names a version | `build`, `image push`, `list`, `show`, `tag` |
+| Weight set | the model's weight files, named by digest; or a pinned `hf://<org>/<repo>@<sha>` | `weights push`, `list`, `show`, `tag` |
+| Environment | what runs: `production` exists from the start; `environment create staging` adds one | `environment create`, `list`, `show`, `delete`, `access` |
+| Revision | one state of an environment: image, weights, GPU × count, instance count, regions, variables | `deploy` (build + new revision), `environment update` (no build), `scale`, `rollback`, `environment history` |
+| Instance | one container on the GPUs, with a phase (`pending` → … → `ready` → `in_session`) | `status`, `environment instances`, `restart`, `logs --instance <id>` |
+| Session | one client connection to an instance | `logs --session <id>`; a client opens it with the SDK and a token for `<org>/<name>` (production) or `<org>/<name>:<env>` |
+
+Every command and its flags: https://docs.reactor.inc/deploy/cli-reference/.
+
+## What is in this folder
+
+| File | Used in | What it is |
+|---|---|---|
+| `references/port-additions.md` | Phase 2 | Where each part of the port is taught in `port-model-e2e`, and what the port adds without a GPU: debuggable failures, the list of decisions that never ran, multi-GPU, the required logging (chunk time, where a stuck chunk is stuck, memory) |
+| `references/reactor-yaml.md` | Phases 2, 5 | What `reactor.yaml` holds, what the environment holds, and the `reactor init` defaults to change |
+| `references/before-deploy.md` | Phase 3 | What can be checked by reading the workspace, before a deploy, and what each check catches |
+| `references/errors.md` | Phases 5-6 | The rules for reading a failure, and common failures with their fixes |
+
+## Phases
+
+| Phase | What | Exit criterion |
+|---|---|---|
+| 0 | Account readiness, GPU count, placement | the account has an org slug and an allocation of the GPU type and count per instance |
+| 1 | Read the source against the weights directory | every file the code loads is found in the given weights directory |
+| 2 | Write the port | a workspace written to `port-model-e2e` Phase 4 plus `port-additions.md` (the required logging and the list of decisions that never ran included), whose model reads only from the weights path; `reactor init` defaults fixed |
+| 3 | Checks before a deploy | `references/before-deploy.md`: validate, lint, build size, dependency pins, dry run |
+| 4 | Choose the weights source | a pinned `hf://…@<sha>` reference, or a pushed weight set with a tag |
+| 5 | Deploy | `reactor status <env>` `ready`, and the serve log shows the model loaded and a timing line per warm-up chunk |
+| 6 | Read errors and fix | (only when 5 fails) the same exit as Phase 5 |
+| 7 | Session check, then a person tests it by hand | the session check receives frames; a person drives it from a frontend |
+
+## Phase 0: account readiness, GPU count, placement
+
+```sh
+reactor auth login                       # or export REACTOR_API_KEY; REACTOR_SERVER picks the endpoint
+reactor whoami                           # "Account Slug": the <org> of every project name
+```
+
+Read the account's GPU allocation from the Platform API. Send the key as a header from a process substitution, never
+in argv:
+
+```sh
+auth() { printf 'Authorization: Bearer %s\n' "$REACTOR_API_KEY"; }
+S="${REACTOR_SERVER:-https://api.reactor.inc}"
+ACCOUNT_ID="$(curl -sS -H @<(auth) "$S/me" | jq -r .account_id)"
+curl -sS -H @<(auth) "$S/accounts/$ACCOUNT_ID/accelerators" | jq -c '.accelerators[] | {region, gpu_type, gpu_count, held, available}'
+```
+
+- **No org slug** (`Account Slug: not set`). Every project is `<org>/<name>`, and a project create needs the slug.
+  Finish the account's Serve setup, or ask Reactor support to set it.
+- **No allocation of that GPU type in a region.** `GET /accounts/{id}/accelerators` lists the account's
+  grants per region; `reactor gpu list` and `reactor region list` list the GPU types and regions the platform offers. `held` counts GPUs your running environments hold, including one you are about to replace.
+
+**Choose the GPU count by whether the model fits.** Add up, in the serving dtype, the main network, the text
+encoder, the VAE, and the caches a rollout grows (KV cache, feature caches). Start with the fewest GPUs that hold that
+with room to spare; a source's own command often uses more GPUs than the model needs. Use more than one only when it
+does not fit on one (multi-GPU: `port-additions.md` §4). This number is the port's `world_size` and the
+environment's GPU count; it changes only by a new decision, never to match the GPUs available. After the first
+deploy, the memory line logged after warm-up shows how close the estimate was.
+
+**Placement.** An instance with N GPUs runs on one machine with N free GPUs of that type. If it stays in `pending`
+with `waiting_for_capacity`, use fewer GPUs per instance or another GPU type, or ask the account owner where the
+account's GPUs are.
+
+## Phase 1: read the source against the weights directory
+
+Inventory the load surface from the code as
+[`source-and-weights.md`](../port-model-e2e/references/source-and-weights.md) §2 does, and check that every file is
+in the given weights directory, noting its path relative to the directory root: that is the layout the port reads.
+The source is not run (no GPU), so that section's example run and §3's staging do not apply. A public Hugging Face
+repo is pinned by its commit sha in Phase 4, so the deploy names exact bytes.
+
+## Phase 2: write the port
+
+```sh
+reactor init <org>/<name>     # writes a starting workspace ./<name>/: reactor.yaml, model.py, config.yaml,
+                              # requirements.txt, .dockerignore, README.md, weights/logo.png
+```
+
+Write the code as `port-model-e2e` Phase 4 teaches it
+([`port-on-reactor-app.md`](../port-model-e2e/references/port-on-reactor-app.md), with the streaming refactor first
+when the source needs one), following [`references/port-additions.md`](references/port-additions.md) §1 for what
+differs without a GPU. Write `reactor.yaml` and change the `reactor init` defaults as `references/reactor-yaml.md`
+says.
+
+Four points decide how short Phases 5 and 6 are:
+
+- The model reads weights only from the root `reactor_runtime.get_weights_path()` returns. No hub download at
+  startup.
+- `load()` warms up at the largest input size, so a per-chunk bug or a GPU memory shortfall fails at deploy, not in
+  a user's session.
+- Shape asserts at module boundaries, with the shapes in the message (`port-additions.md` §2).
+- **Required logging** (`port-additions.md` §5): how long each warm-up chunk took (the runtime logs each session
+  step's time at DEBUG); a timer around each chunk that prints the stack (the line the code is stuck on) when the chunk runs too long
+  (inside every rank on multi-GPU); and memory use (GPU, host memory against the container limit, `/dev/shm`).
+
+Write down every decision the port made that never ran (`port-additions.md` §3), so the person who tests the model
+by hand knows what to check.
+
+## Phase 3: checks before a deploy
+
+Nothing runs on the machine you work from. Follow `references/before-deploy.md`: `reactor validate`
+(reactor.yaml only), `ruff check --select F` (undefined names; it reads the code without running it), the
+build-size limits and the dependency pins. `reactor deploy <env> --dry-run` packs the build context, checks its size limits, prints the plan and sends no write.
+Everything that needs the code to run is found by the first deploy's warm-up.
+
+## Phase 4: choose the weights source
+
+| Weights | Use | Notes |
+|---|---|---|
+| A public Hugging Face repo | `--weights hf://<org>/<repo>@<sha>` on `reactor deploy` or `reactor environment update` | Uploads nothing. The platform downloads the pinned files at start, in phase `syncing_weights`, which for a large set is most of the start time. `reactor weights push` does not take `hf://` |
+| A private or gated repo, or a local folder | `reactor weights push <dir> --tag v1.0.0`, then `--weights v1.0.0` | Content-addressed: files already stored are skipped. Symlinks are refused; resolve them first. `reactor weights list` / `show <tag>` |
+
+An environment keeps its weights across code deploys: pass `--weights` on the first deploy and again only when the
+weights change. Weights are cached per machine, so an instance that lands on a machine which already holds the set
+skips most of the sync. In the container the runtime reads the set from `$REACTOR_WEIGHTS_PATH` either way.
+
+Weight sets belong to the project: another environment selects the same set by tag or digest
+(`reactor environment show <env> -o json` prints the digests). For an `hf://` set, pass the same `hf://…@<sha>`
+reference again.
+
+## Phase 5: deploy
+
+```sh
+reactor deploy production \
+  --gpu NVIDIA_B200x1 --require-regions us-east \
+  --weights hf://<org>/<repo>@<sha> \
+  --timeout 45m                         # above weights sync + load + warm-up
+reactor logs production --follow        # in a second terminal: "model loaded", one timing line per warm-up chunk
+```
+
+The first deploy creates the project and runs one instance. `--gpu TYPExN` and `--require-regions` come from
+Phase 0; pass them on the first deploy. Use `staging` (`reactor environment create staging` first) when
+`production` already serves people. Later deploys keep the GPU, count, regions, variables and weights unless a flag
+names them.
+
+`reactor deploy` waits for the rollout. Watch the instances alongside it (`references/errors.md`, rule 5).
+
+## Phase 6: read errors and fix
+
+Apply the rules in `references/errors.md`, fix, and `reactor deploy <env>` again. Each deploy builds the
+image, so read the whole traceback and fix everything it implies before deploying again. Phase 3's checks catch the ones that reading the code can find.
+
+- A configuration switch, a variable, the GPU type or count, the instance count: `reactor environment update` or
+  `reactor scale`, no build (`references/errors.md`, the end). Read such switches from the environment.
+- While a fix is in flight, `reactor scale <env> --desired 0` or `reactor rollback <env> --to <revision>`, so the
+  GPU is free for other work.
+- To check a fix against the code before it, run each as its own environment of the project (`reactor environment
+  create <name>`), on the same weight set (`--weights <tag>`), GPU and region, and drive both with the same client and
+  inputs: the two then differ only in code, and a client reaches each as `<org>/<name>:<environment>`.
+
+## Phase 7: session check, then a person tests it by hand
+
+A client needs a short-lived session token scoped to the model, minted with the API key (sent as a header, as in
+Phase 0). `<org>/<name>` is production; `<org>/<name>:<environment>` names another environment:
+
+```sh
+curl -sS -X POST "$S/tokens" -H @<(auth) -H 'Content-Type: application/json' -d '{
+  "expires_after": 1800,
+  "authorization_details": [{"type": "session",
+    "resources": {"models": {"match": ["<org>/<name>"]}},
+    "constraints": {"max_sessions": 2, "max_session_duration_seconds": 1800}}]}' | jq -r .jwt
+```
+
+Write the client for the model's own commands with the public Python SDK (`pip install "reactor-sdk[numpy]"`): connect
+with the token, upload the first-frame input if the model takes one, send the source's example inputs, record the
+video track for a fixed time after the first frame, and keep every message the model sends. Record: connect time,
+start to first frame, frames received and their size, frames per second.
+
+In the client:
+
+- `track_received` receives the Track object; pick the video track by `track.name`.
+- Send and log seeds as strings, so a 64-bit seed replays exactly.
+
+Set `--var REACTOR_LOG_LEVEL=DEBUG` and read the serve log's `step completed` records for the session too (`elapsed_seconds` per step): frames per second at
+the client is the playout rate; the generate time per step says whether the model keeps up.
+
+Then a person tests it by hand from a frontend built on the JS SDK, its controls generated from the served schema as
+[`play-page.md`](../port-model-e2e/references/play-page.md) §1 describes.
+Before handing a link out, run `reactor status <env>` again to confirm its instances are ready.
