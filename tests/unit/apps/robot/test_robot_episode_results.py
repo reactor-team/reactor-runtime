@@ -79,6 +79,14 @@ class EndingPolicy(ResultsPolicy):
         return await super().process_output(outcome)
 
 
+class SucceedingPolicy(ResultsPolicy):
+    """A process_output() that ends the episode its step ran in as a success."""
+
+    async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
+        await self._finish_episode("end_episode", outcome="success", reason="in the bin")
+        return await super().process_output(outcome)
+
+
 class FailingPolicy(ResultsPolicy):
     def generate(self, input: Observation, /) -> Actions:
         raise RuntimeError("no chunk")
@@ -102,6 +110,7 @@ def _seed_registries(
         SavingPolicy,
         HistoryPolicy,
         EndingPolicy,
+        SucceedingPolicy,
         FailingPolicy,
         FilingPolicy,
     ):
@@ -266,10 +275,42 @@ async def test_the_step_that_ends_its_episode_keeps_the_outcome() -> None:
     ended = [m for m in sent if isinstance(m, EpisodeEnded)]
     assert episode == {
         "episode_id": 1,
+        "task": None,
+        "seed": None,
+        "metadata": {},
         "steps": 1,
         "duration_ms": ended[0].duration_ms,
-        "outcome": "end_episode",
+        "outcome": "aborted",
+        "ended_by": "end_episode",
+        "reason": None,
     }
+
+
+async def test_each_step_keeps_the_task_seed_and_metadata_start_episode_gave() -> None:
+    app, _, steps = _ready(ResultsPolicy())
+    await _live(app)
+    await _send(app, "start_episode", task="stack", seed=7, metadata={"try": 2})
+
+    assert await _step(app, 1_000)
+
+    episode = _json(steps[0], "episode.json")
+    assert (episode["task"], episode["seed"], episode["metadata"]) == ("stack", 7, {"try": 2})
+    assert _json(steps[0], "step.json")["task"] == "stack"
+
+
+async def test_the_step_that_ends_its_episode_keeps_its_outcome_and_reason() -> None:
+    app, _, steps = _ready(SucceedingPolicy())
+    await _live(app)
+    await _send(app, "start_episode")
+
+    assert await _step(app, 1_000)
+
+    episode = _json(steps[0], "episode.json")
+    assert (episode["outcome"], episode["ended_by"], episode["reason"]) == (
+        "success",
+        "end_episode",
+        "in the bin",
+    )
 
 
 # -- max_episode_steps ------------------------------------------------------------------
@@ -290,11 +331,16 @@ async def test_max_episode_steps_ends_the_episode_after_its_last_actions() -> No
     assert [m.name for m in tail] == ["actions", "actions", "episode_ended"]
     ended = tail[-1]
     assert isinstance(ended, EpisodeEnded)
-    assert (ended.episode_id, ended.outcome, ended.steps) == (1, "max_episode_steps", 2)
-    assert [_json(step, "episode.json")["outcome"] for step in steps] == [
-        None,
+    assert (ended.episode_id, ended.outcome, ended.ended_by, ended.steps) == (
+        1,
+        "aborted",
         "max_episode_steps",
-    ]
+        2,
+    )
+    assert [
+        (_json(step, "episode.json")["outcome"], _json(step, "episode.json")["ended_by"])
+        for step in steps
+    ] == [(None, None), ("aborted", "max_episode_steps")]
     assert _json(steps[1], "episode.json")["duration_ms"] == ended.duration_ms
 
 
@@ -313,12 +359,13 @@ async def test_in_implicit_mode_the_next_observation_starts_the_next_episode() -
         (2, 1),
         (3, 0),
     ]
-    assert [(e.episode_id, e.outcome) for e in sent if isinstance(e, EpisodeEnded)] == [
+    assert [(e.episode_id, e.ended_by) for e in sent if isinstance(e, EpisodeEnded)] == [
         (1, "max_episode_steps"),
         (2, "max_episode_steps"),
     ]
     assert [
-        (_json(s, "episode.json")["episode_id"], _json(s, "episode.json")["outcome"]) for s in steps
+        (_json(s, "episode.json")["episode_id"], _json(s, "episode.json")["ended_by"])
+        for s in steps
     ] == [
         (1, None),
         (1, "max_episode_steps"),
@@ -384,6 +431,12 @@ def test_the_life_cycle_keeps_what_ended_the_last_episode() -> None:
     episodes.start()
     episodes.end("max_episode_steps")
     assert episodes.ended_by == "max_episode_steps"
+    assert episodes.outcome == "aborted"
+
+    episodes.start()
+    assert episodes.outcome is None
+    episodes.end("end_episode", outcome="success", reason="in the bin")
+    assert (episodes.outcome, episodes.reason) == ("success", "in the bin")
 
     episodes.start()
     assert episodes.ended_by is None
