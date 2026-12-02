@@ -34,6 +34,9 @@ class RobotEcho(TrackedEcho, ReactorRobotApp):
     for the client's ``executed`` report on the chunk before it runs, so the
     session holds the chunk it sent and the wait until the client reports or
     leaves.
+
+    Its episodes are explicit, the default: it steps only once the client has
+    sent ``start_episode``, and the client leaving ends the episode.
     """
 
     history = 3

@@ -40,6 +40,8 @@ class TickPolicy(ReactorRobotApp):
     """Returns a two-row chunk and records the observations it saw."""
 
     media: OneCamera
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
     failing: frozenset[int] = frozenset()
 
     def __init__(self) -> None:

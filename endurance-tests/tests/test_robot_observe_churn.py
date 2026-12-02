@@ -21,6 +21,7 @@ from endurance.report import DEFAULT_OUTPUT_DIR
 from google.protobuf import struct_pb2
 from google.protobuf.message import DecodeError
 
+from reactor_runtime.apps.robot.episodes import EPISODE_RUNNING, START_EPISODE
 from reactor_runtime.apps.robot.executed import EXECUTED
 from reactor_runtime.apps.robot.observe import INVALID_OBSERVE
 from reactor_runtime.apps.robot.roles import ROBOT, UNKNOWN_ROLE
@@ -46,13 +47,16 @@ DESCRIPTION = (
     "must be refused with unknown_role. It then reports its clock offset, which must be "
     "acknowledged, a malformed one, which must be refused with invalid_clock_offset, and "
     "asks for get_robot_status, which must be answered with robot_status. The model runs "
-    "with trigger executed and returns a chunk of actions every step: the client answers "
-    "each actions message with an executed report on its step, which must be acknowledged, "
-    "and the next step waits for it. Once the client has left, the model must hold no "
+    "its policy only inside an episode, so the client starts one with start_episode, which "
+    "must be acknowledged, and starts it again, which must be refused with episode_running; "
+    "it leaves without ending it, so its leaving must end it. The model runs with trigger "
+    "executed and returns a chunk of actions every step: the client answers each actions "
+    "message with an executed report on its step, which must be acknowledged, and the next "
+    "step waits for it. Once the client has left, the model must hold no "
     "stamped state, no input waiting to be joined and nothing in its history window "
-    "(live_observed_states), and no role "
-    "(live_connection_roles), and no chunk sent, wait or executed report "
-    "(live_executed_reports)."
+    "(live_observed_states), no role "
+    "(live_connection_roles), no chunk sent, wait or executed report "
+    "(live_executed_reports) and no running episode (live_episodes)."
 )
 
 # One malformed observe per this many frames.
@@ -70,7 +74,9 @@ class ObserveClient(V1Client):
     ``invalid_observe`` or ``unknown_role``; any other answer is listed in
     :attr:`unanswered`. After joining it reports a clock offset, owed an
     acknowledgement, and a malformed one, owed ``invalid_clock_offset``, and
-    asks for ``get_robot_status``, owed a ``robot_status``. It answers every
+    asks for ``get_robot_status``, owed a ``robot_status``. It then starts an
+    episode, owed an acknowledgement, and starts it again, owed
+    ``episode_running``, and leaves without ending it. It answers every
     ``actions`` message with an ``executed`` report on its step, owed an
     acknowledgement, as a robot that played the chunk does.
     """
@@ -110,6 +116,12 @@ class ObserveClient(V1Client):
             self._send_command(CLOCK_OFFSET, "offset", {"offset_us": 0})
             self._send_command(CLOCK_OFFSET, "offset-refused", {"offset_us": "soon"})
             self._send_command(GET_ROBOT_STATUS, "status", {})
+            with self._lock:
+                self._pending["episode"] = (START_EPISODE, frozenset({None}))
+                self._pending["episode-refused"] = (START_EPISODE, frozenset())
+                self._refusals["episode-refused"] = EPISODE_RUNNING
+            self._send_command(START_EPISODE, "episode", {})
+            self._send_command(START_EPISODE, "episode-refused", {})
         self._send_command(
             "observe",
             f"observe-{n}",

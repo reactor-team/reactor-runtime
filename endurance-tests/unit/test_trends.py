@@ -139,6 +139,7 @@ def test_exact_metrics_cover_every_count() -> None:
         "live_observed_states",
         "live_connection_roles",
         "live_executed_reports",
+        "live_episodes",
         "tasks",
         "child_processes",
     ]
@@ -187,6 +188,15 @@ def test_an_executed_report_left_behind_fails_its_cycle() -> None:
     [reports] = [m for m in exact_metrics(samples) if m.name == "live_executed_reports"]
 
     assert reports.status == "fail"
+
+
+def test_an_episode_left_running_fails_its_cycle() -> None:
+    samples = _samples(4)
+    samples[2] = dataclasses.replace(samples[2], live_episodes=1)
+
+    [episodes] = [m for m in exact_metrics(samples) if m.name == "live_episodes"]
+
+    assert episodes.status == "fail"
 
 
 def test_a_step_decoder_left_alive_fails_its_cycle() -> None:

@@ -116,6 +116,9 @@ def test_join_is_open_to_every_role_and_observe_to_the_roles_that_step() -> None
         "get_robot_status": EVERY,
         "executed": {ROBOT},
         "set_policy_enabled": {OPERATOR},
+        "start_episode": EVERY,
+        "end_episode": EVERY,
+        "reset": EVERY,
     }
     assert Arm.command_roles()["observe"] == {ROBOT}
     assert Arm.command_roles()["join"] == EVERY
