@@ -443,6 +443,9 @@ class ReactorRobotApp(ReactorApp):
     ) -> Joined:
         """Give the sending connection *role* and answer it with ``joined``.
 
+        The answer lists the commands the role may send, from
+        :meth:`command_roles`.
+
         Raises:
             CommandError: ``unknown_role``, when the role is missing or not one
                 of the class's ``roles``. The connection may join again.
@@ -454,7 +457,8 @@ class ReactorRobotApp(ReactorApp):
         name: str = role
         if client is not None:
             self._roles[client.id] = name
-        return Joined(role=name, step=self.roles[name].step)
+        commands = [command for command, roles in self.command_roles().items() if name in roles]
+        return Joined(role=name, step=self.roles[name].step, commands=commands)
 
     def role_of(self, client: ClientInfo) -> str | None:
         """Return the role *client* plays.
