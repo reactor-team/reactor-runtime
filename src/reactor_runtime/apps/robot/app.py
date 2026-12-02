@@ -55,6 +55,16 @@ from reactor_runtime.apps.robot.observe import (
     StampedState,
     parse_observe,
 )
+from reactor_runtime.apps.robot.results import (
+    EPISODE_FILE,
+    INPUTS_FILE,
+    STATE_FILE,
+    STEP_FILE,
+    encode_inputs,
+    encode_json,
+    episode_record,
+    step_record,
+)
 from reactor_runtime.apps.robot.roles import (
     COMMAND_NOT_ALLOWED,
     DEFAULT_ROLES,
@@ -269,6 +279,15 @@ class ReactorRobotApp(ReactorApp):
     episode in :attr:`Observation.episode`, and each ``actions`` names it
     in ``episode_id``, with the step's number in it as ``episode_step``.
 
+    When the runtime saves step results, every step of the streamed policy
+    loop that ran on a capture keeps ``step.json``, what the step did, and
+    ``episode.json``, how its episode stood once the step was over, with the
+    files ``process_output()`` returned; with ``save_observations`` on, it
+    also keeps ``inputs.mp4`` and ``state.json``, what the policy observed.
+    :mod:`~reactor_runtime.apps.robot.results` describes each file. These
+    names are the class's: a file ``process_output()`` returns under one of
+    them is replaced. A step reported with an error keeps no file.
+
     Class attributes:
         episodes: Who starts an episode. ``"explicit"``, the default: a
             client, with ``start_episode``; until then the policy does not
@@ -277,6 +296,21 @@ class ReactorRobotApp(ReactorApp):
             stepped session, starts one, so a robot that never sends
             ``start_episode`` still gets its actions. Anything else fails
             when the class is defined.
+        max_episode_steps: How many steps of the streamed policy loop an
+            episode runs at most. Once the episode's step of that number has
+            run and its actions have gone out, the episode ends with the
+            outcome ``max_episode_steps``: in ``"explicit"`` mode the policy
+            waits for the next ``start_episode``, in ``"implicit"`` mode the
+            next observation starts the next episode. Defaults to ``None``,
+            no limit. A value that is neither ``None`` nor an ``int`` of at
+            least 1 fails when the class is defined.
+        save_observations: Whether each saved step result also keeps what the
+            policy observed: the camera frames as ``inputs.mp4`` and the
+            state as ``state.json``. Defaults to ``False``. The frames are
+            encoded after the step lock is released and before the policy
+            loop's next step, on a worker thread, so turning it on slows a
+            policy loop that runs back to back by the encode. A value that is
+            not a ``bool`` fails when the class is defined.
         roles: The roles a connection may play, by name. Defaults to
             :data:`~reactor_runtime.apps.robot.roles.DEFAULT_ROLES`: ``robot``,
             which steps, and ``operator``, which does not. A class that is not
@@ -489,6 +523,8 @@ class ReactorRobotApp(ReactorApp):
     """
 
     episodes: ClassVar[EpisodeMode] = "explicit"
+    max_episode_steps: ClassVar[int | None] = None
+    save_observations: ClassVar[bool] = False
     roles: ClassVar[Mapping[str, Role]] = DEFAULT_ROLES
     default_role: ClassVar[str] = OPERATOR
     sync_reference: ClassVar[str | None] = None
@@ -554,6 +590,7 @@ class ReactorRobotApp(ReactorApp):
                 f"{cls.__qualname__}.episodes must be one of {', '.join(EPISODE_MODES)}, "
                 f"got {cls.episodes!r}"
             )
+        _check_results(cls.__qualname__, cls.max_episode_steps, cls.save_observations)
         check_roles(cls.__qualname__, cls.roles, cls.default_role)
         cls.__robot_command_roles__ = _command_roles(cls, cls.roles)
         cls.__robot_views__ = declare_views(
@@ -1136,7 +1173,7 @@ class ReactorRobotApp(ReactorApp):
 
         The caller holds the step lock and has checked that an episode runs.
         """
-        self._episodes.end()
+        self._episodes.end(by)
         self._cut_inputs()
         index = self._episodes.started
         logger.info("episode ended", episode=index, by=by)
@@ -1299,13 +1336,26 @@ class ReactorRobotApp(ReactorApp):
                 stages = self._step_stages(
                     input_ms, outcome.elapsed, (time.perf_counter() - output_started) * 1000.0
                 )
-                undelivered = await self._deliver_actions(outcome)
+                undelivered, message = await self._deliver_actions(outcome)
+                if (
+                    self.max_episode_steps is not None
+                    and self._episodes.running
+                    and self._episodes.steps >= self.max_episode_steps
+                ):
+                    await self._finish_episode("max_episode_steps")
+                saved = (
+                    None
+                    if undelivered is not None
+                    else self._saved_step(outcome, observation, message)
+                )
             finally:
                 self._capture = None
 
         report = _step_report(returned, outcome)
         if undelivered is not None:
             report = replace(report, error=undelivered)
+        if saved is not None and report.error is None:
+            report = replace(report, files={**report.files, **await self._step_files(saved)})
         rate = None
         if report.output is not None:
             pace = None if self._fps_pinned else outcome.elapsed
@@ -1319,26 +1369,32 @@ class ReactorRobotApp(ReactorApp):
         self._report_step(report, session, rate, stages, files=files)
         return True
 
-    async def _deliver_actions(self, outcome: StepOutcome) -> str | None:
-        """Send the step's actions to every connection; return why they were not sent, if not.
+    async def _deliver_actions(
+        self, outcome: StepOutcome
+    ) -> tuple[str | None, ActionsMessage | None]:
+        """Send the step's actions to every connection.
 
         Sends nothing for a step whose ``generate()`` did not return
         :class:`Actions`, whose capture is unknown, or whose episode is no
         longer running, as when ``process_output()`` ended it.
+
+        Returns:
+            Why the actions could not be sent, when the step failed for it,
+            and the message sent, if one was.
         """
         actions = outcome.result
         capture = self._capture
         if outcome.error is not None or not isinstance(actions, Actions) or capture is None:
             if isinstance(actions, Actions) and capture is None:
                 logger.warning("actions not sent: the step's input is not an Observation")
-            return None
+            return None, None
         if not self._episodes.running or self._episodes.started != capture.episode:
             logger.info(
                 "actions not sent: their episode ended",
                 step=capture.step,
                 episode=capture.episode,
             )
-            return None
+            return None, None
         extra = dict(actions.extra)
         try:
             json.dumps(extra)
@@ -1351,30 +1407,83 @@ class ReactorRobotApp(ReactorApp):
                     step=capture.step, capture_time_us=capture.capture_time_us, reason=reason
                 )
             )
-            return reason
+            return reason, None
         sent_us = runtime_now_us()
         self._latency.add(capture.capture_time_us, sent_us)
-        await self.send(
-            ActionsMessage(
-                step=capture.step,
-                capture_time_us=capture.capture_time_us,
-                episode_id=capture.episode,
-                episode_step=capture.episode_step,
-                chunk=actions.chunk.tolist(),
-                dt_ms=actions.dt_ms,
-                names=None if actions.names is None else list(actions.names),
-                extra=extra,
-                generate_ms=outcome.elapsed * 1000.0,
-                observation_age_ms=(time.monotonic() - capture.received_at) * 1000.0,
-                capture_to_action_ms=self._latency.latency_ms(
-                    capture.capture_time_us, sent_us, self._clock_offset_us
-                ),
-                view_emitted=self._view_stamps.emitted(),
-                view_stamps=self._view_stamps.stamps(),
-            )
+        message = ActionsMessage(
+            step=capture.step,
+            capture_time_us=capture.capture_time_us,
+            episode_id=capture.episode,
+            episode_step=capture.episode_step,
+            chunk=actions.chunk.tolist(),
+            dt_ms=actions.dt_ms,
+            names=None if actions.names is None else list(actions.names),
+            extra=extra,
+            generate_ms=outcome.elapsed * 1000.0,
+            observation_age_ms=(time.monotonic() - capture.received_at) * 1000.0,
+            capture_to_action_ms=self._latency.latency_ms(
+                capture.capture_time_us, sent_us, self._clock_offset_us
+            ),
+            view_emitted=self._view_stamps.emitted(),
+            view_stamps=self._view_stamps.stamps(),
         )
+        await self.send(message)
         self._reports.sent(capture.step, wait=self.trigger == "executed")
-        return None
+        return None, message
+
+    def _saved_step(
+        self, outcome: StepOutcome, observation: Any, message: ActionsMessage | None
+    ) -> _SavedStep | None:
+        """Return what the running step keeps in its step result, or ``None`` without a capture.
+
+        Called under the step lock once the step's actions went out and its
+        episode ended, if the step ended it.
+        """
+        capture = self._capture
+        if capture is None:
+            return None
+        observed = observation if isinstance(observation, Observation) else None
+        actions = outcome.result if isinstance(outcome.result, Actions) else None
+        record = step_record(
+            step=capture.step,
+            capture_time_us=capture.capture_time_us,
+            episode_id=capture.episode,
+            episode_step=capture.episode_step,
+            actions=actions,
+            sent=message is not None,
+            generate_ms=outcome.elapsed * 1000.0,
+            observation_age_ms=(
+                message.observation_age_ms
+                if message is not None
+                else (time.monotonic() - capture.received_at) * 1000.0
+            ),
+            capture_to_action_ms=None if message is None else message.capture_to_action_ms,
+            observation=observed,
+        )
+        files = {STEP_FILE: encode_json(record)}
+        if self._episodes.started == capture.episode:
+            files[EPISODE_FILE] = encode_json(
+                episode_record(
+                    episode_id=capture.episode,
+                    steps=self._episodes.steps,
+                    duration_ms=self._episodes.duration_ms,
+                    outcome=None if self._episodes.running else self._episodes.ended_by,
+                )
+            )
+        if not self.save_observations or observed is None:
+            return _SavedStep(files)
+        files[STATE_FILE] = encode_json(dict(observed.state))
+        frames = {name: observed.frames[name] for name in self._cameras if name in observed.frames}
+        return _SavedStep(files, frames)
+
+    async def _step_files(self, saved: _SavedStep) -> dict[str, bytes]:
+        """Return the files of *saved*, with its camera frames encoded on a worker thread."""
+        files = dict(saved.files)
+        if saved.frames:
+            inputs = await asyncio.to_thread(encode_inputs, saved.frames, float(self.fps))
+            if inputs is not None:
+                files[INPUTS_FILE] = inputs
+        return files
 
     async def _send_status_every(self, interval_s: float) -> None:
         """Send ``robot_status`` to every connection each *interval_s* seconds, until cancelled."""
@@ -1547,6 +1656,14 @@ class _StepCapture:
     episode_step: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class _SavedStep:
+    """What one step keeps in its step result: its JSON files, and the frames to encode."""
+
+    files: dict[str, bytes]
+    frames: Mapping[str, np.ndarray] | None = None
+
+
 def _status_key(status: RobotStatus) -> tuple[Any, ...]:
     """Return the part of *status* whose change is sent at once: the session's state, no count."""
     return (
@@ -1622,6 +1739,28 @@ def _check_late(owner: str, deadline_ms: Any, on_late: Any) -> None:
         )
     if not isinstance(on_late, str) or on_late not in ON_LATE:
         raise TypeError(f"{owner}.on_late must be one of {', '.join(ON_LATE)}, got {on_late!r}")
+
+
+def _check_results(owner: str, max_episode_steps: Any, save_observations: Any) -> None:
+    """Check a class's ``max_episode_steps`` and ``save_observations`` settings.
+
+    Raises:
+        TypeError: ``max_episode_steps`` is neither ``None`` nor an ``int`` of
+            at least 1, or ``save_observations`` is not a ``bool``.
+    """
+    if max_episode_steps is not None and (
+        isinstance(max_episode_steps, bool)
+        or not isinstance(max_episode_steps, int)
+        or max_episode_steps < 1
+    ):
+        raise TypeError(
+            f"{owner}.max_episode_steps must be None or an int of at least 1, "
+            f"got {max_episode_steps!r}"
+        )
+    if not isinstance(save_observations, bool):
+        raise TypeError(
+            f"{owner}.save_observations must be True or False, got {save_observations!r}"
+        )
 
 
 def _tolerance_us(tolerance_ms: float) -> int:
