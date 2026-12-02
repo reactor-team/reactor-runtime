@@ -70,7 +70,7 @@ and `faulthandler`'s plain-text stderr both reach `reactor logs`.
 |---|---|
 | **(a) A timing line per warm-up chunk**: generate seconds, frames, fps, from `time.perf_counter()` around the call. Session steps need none: the runtime's DEBUG `step completed` record carries `elapsed_seconds` | whether the model keeps up with playout before any user connects, and the warm-up time to set the bounds in (b) from |
 | **(b) A stuck-chunk timer** (a "watchdog"): a timer started before each chunk; if the chunk is still running when it fires, it prints every thread's stack, which names the line the code is stuck on, and fires again each interval until the chunk ends. In code: `faulthandler.dump_traceback_later(bound, repeat=True)` before `generate()` and before each warm-up chunk, cancelled after. The bound for warm-up chunk 0 is longer, because it compiles | the line a chunk or a warm-up is on when it runs past the bound, repeated each interval while it keeps running |
-| **(c) A memory line**: GPU allocated / reserved, host RSS of the container's memory limit (read from the cgroup), `/dev/shm` used of total. At a session's first chunk, every 10 chunks, and at session end | memory that rises line after line before it runs out, and host memory against the container limit |
+| **(c) A memory line**: GPU allocated / reserved and the device's used memory (`torch.cuda.mem_get_info`), host RSS of the container's memory limit (read from the cgroup), `/dev/shm` used of total. At a session's first chunk, every 10 chunks, and at session end | memory that rises line after line before it runs out, and host memory against the container limit. Memory held outside the allocator's allocated count (captured CUDA graph pools, library workspaces) shows only in reserved and device used, so read all three |
 
 The model half (it imports nothing from the runtime):
 
@@ -98,8 +98,10 @@ def resource_line(tag):
     try:
         import torch
         if torch.cuda.is_available():
+            free, total = torch.cuda.mem_get_info()
             gpu = (f"{torch.cuda.memory_allocated() / 2**30:.1f} GiB allocated / "
-                   f"{torch.cuda.memory_reserved() / 2**30:.1f} GiB reserved")
+                   f"{torch.cuda.memory_reserved() / 2**30:.1f} GiB reserved / "
+                   f"{(total - free) / 2**30:.1f} of {total / 2**30:.1f} GiB device used")
     except Exception:
         pass                                   # the memory line must never break the model
     try:

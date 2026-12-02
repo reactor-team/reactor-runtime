@@ -202,6 +202,9 @@ image, so read the whole traceback and fix everything it implies before deployin
   `reactor scale`, no build (`references/errors.md`, the end). Read such switches from the environment.
 - While a fix is in flight, `reactor scale <env> --desired 0` or `reactor rollback <env> --to <revision>`, so the
   GPU is free for other work.
+- To check a fix against the code before it, run each as its own environment of the project (`reactor environment
+  create <name>`), on the same weight set (`--weights <tag>`), GPU and region, and drive both with the same client and
+  inputs: the two then differ only in code, and a client reaches each as `<org>/<name>:<environment>`.
 
 ## Phase 7: session check, then a person tests it by hand
 

@@ -78,6 +78,7 @@ done
 | `loading` well past the expected warm-up | warm-up is stuck | read the stuck-chunk stack in the serve log; scale to 0 meanwhile |
 | `pending`, `waiting_for_capacity`, "No node has N free <GPU> in <region>" | no machine has N free GPUs of that type in the region | fewer GPUs per instance, or another type (`reactor environment update <env> --gpu …`) |
 | `[Errno 28] No space left on device` | `/dev/shm` is full | keep large tensors out of shared memory and remove what you write there; the memory line shows `/dev/shm` use |
+| The memory line at each session's first chunk rises with every session and never falls | state kept past the session's end: caches, captured graphs or per-session tensors still referenced | release it in `@session_ended`; confirm with several back-to-back sessions on one instance, comparing each session's first memory line |
 | Multi-GPU: `WorkerTimeout: generate: no answer from every rank within …` | a rank skipped or reordered a collective, or a rank failed inside the chunk | set `TORCH_DISTRIBUTED_DEBUG=DETAIL` (`--var`): a mismatched collective then fails with each rank's shape. Set `call_timeout` above the slowest normal step |
 | Multi-GPU: load waits with no error | one rank failed before a collective and the others wait in it | make every rank fail together at load ([`port-on-reactor-app.md`](../../port-model-e2e/references/port-on-reactor-app.md) §4); ranks other than 0 log at WARNING and above |
 
