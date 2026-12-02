@@ -1355,6 +1355,7 @@ class ResourceSampler:
                 live_recorder_threads=reading.get("recorder_threads", 0),
                 live_observed_states=reading.get("observed_states", 0),
                 live_connection_roles=reading.get("connection_roles", 0),
+                live_executed_reports=reading.get("executed_reports", 0),
             )
         self._baseline.freed_by_gc = freed
         self._baseline.holding_after_stop = holding
