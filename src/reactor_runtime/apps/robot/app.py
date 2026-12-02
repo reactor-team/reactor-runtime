@@ -52,6 +52,7 @@ from reactor_runtime.apps.robot.messages import (
     EpisodeEnded,
     EpisodeStarted,
     FramesRefused,
+    actions_data,
 )
 from reactor_runtime.apps.robot.observe import (
     INVALID_OBSERVE,
@@ -99,6 +100,7 @@ from reactor_runtime.apps.robot.stepped import (
     RequestedCapture,
     StepViews,
     requested_capture,
+    send_to_others,
 )
 from reactor_runtime.apps.robot.sync import (
     ON_LATE,
@@ -134,6 +136,7 @@ from reactor_runtime.interface.app.step_completed import StepCompleted
 from reactor_runtime.interface.client import ClientInfo
 from reactor_runtime.interface.events.decorators import event
 from reactor_runtime.interface.events.errors import ApplicationError, CommandError
+from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.internal.reactor_core import (
     STEP_SESSION,
     CommandEnvelope,
@@ -551,8 +554,20 @@ class ReactorRobotApp(ReactorApp):
     ``sync_deadline_ms`` and ``on_late`` do not apply: a request that lacks
     a camera's frame or a state is refused. Every accepted step counts in
     :attr:`Observation.step` and in its episode, as a streamed step does.
-    As its steps have no capture to answer yet, nothing is delivered and an
-    error from ``generate()`` is re-raised, as on a ``ReactorApp``.
+
+    A stepped step's actions go out with the same fields as a streamed
+    step's ``actions`` message, and under the same rules: none for an episode
+    that ended, ``actions_failed`` for an ``extra`` that is not JSON, and the
+    delivery is the class's own. The connection that requested the step
+    reads them in the step's result, whose ``data`` is the ``actions``
+    message's ``data`` object
+    (:func:`~reactor_runtime.apps.robot.messages.actions_data`); a ``data``
+    that ``process_output()`` returned is replaced by it. Every other
+    connection, such as an operator's, gets the ``actions`` message itself.
+    When ``generate()`` raises, the requester's result fails with the reason,
+    every other connection gets ``actions_failed``, and the session takes the
+    next request. A stepped step's actions are not awaited for an
+    ``executed`` report.
     """
 
     episodes: ClassVar[EpisodeMode] = "explicit"
@@ -586,6 +601,7 @@ class ReactorRobotApp(ReactorApp):
     _capture: _StepCapture | None
     _requested: RequestedCapture | None
     _requested_last_us: int | None
+    _requester: ConnId | None
     _actions_failed: int
     _executed_timeouts: int
     _latency: LatencyWindow
@@ -681,6 +697,7 @@ class ReactorRobotApp(ReactorApp):
         self._capture = None
         self._requested = None
         self._requested_last_us = None
+        self._requester = None
         self._actions_failed = 0
         self._executed_timeouts = 0
         self._latency = LatencyWindow()
@@ -857,6 +874,12 @@ class ReactorRobotApp(ReactorApp):
         episode's. The capture the default ``process_input()``
         took becomes the one the next request's stamp must follow; a refused
         step leaves the previous one in place.
+
+        Once ``process_output()`` returned, a step whose ``generate()``
+        returned :class:`Actions` is reported with the ``actions`` message's
+        fields as its ``data``, which the requester reads in the step's
+        result, and every other connection gets the ``actions`` message
+        itself.
         """
         async with self._step_lock:
             session = self._sessions_started
@@ -877,10 +900,13 @@ class ReactorRobotApp(ReactorApp):
                 self._requested = None
                 self._refuse_step(request, session, str(refused) or type(refused).__name__)
                 return
-            self._take_requested()
+            requested = self._take_requested()
+            step = self._policy_steps
             self._policy_steps += 1
+            episode = episode_step = 0
             if self._episodes.running:
-                self._episodes.count_step()
+                episode_step = self._episodes.count_step()
+                episode = self._episodes.started
             self._steps_accepted += 1
             accepted = RequestedStep(
                 request.conn_id,
@@ -889,33 +915,71 @@ class ReactorRobotApp(ReactorApp):
                 max_message_size=request.max_message_size,
                 stream_generation=request.stream_generation,
             )
-            outcome = self._generate(input)
-            returned = await self.process_output(outcome)
-        report, files = await self._take_returned_files(_step_report(returned, outcome))
+            if requested is not None:
+                self._capture = _StepCapture(
+                    step,
+                    requested.capture_time_us,
+                    min(arrived_at, requested.state.received_at),
+                    episode,
+                    episode_step,
+                )
+            elif isinstance(input, Observation):
+                self._capture = _StepCapture(
+                    input.step, input.capture_time_us, arrived_at, episode, episode_step
+                )
+            self._requester = request.conn_id
+            try:
+                outcome = self._generate(input)
+                returned = await self.process_output(outcome)
+                undelivered, message = await self._deliver_actions(outcome)
+            finally:
+                self._capture = None
+                self._requester = None
+        report = _step_report(returned, outcome)
+        if undelivered is not None:
+            report = replace(report, error=undelivered)
+        elif message is not None:
+            if report.data is not None:
+                logger.warning(
+                    "step data from process_output() replaced by the step's actions",
+                    step=message.step,
+                )
+            report = replace(report, data=actions_data(message))
+        report, files = await self._take_returned_files(report)
         self._report_step(report, session, request=accepted, files=files)
 
-    def _take_requested(self) -> None:
-        """Keep the stamp of the capture an accepted stepped step took, and act on a clock jump."""
+    def _take_requested(self) -> RequestedCapture | None:
+        """Keep the stamp of the capture an accepted stepped step took, and act on a clock jump.
+
+        Returns:
+            The capture, or ``None`` when ``process_input()`` took none, as an
+            override that does not call ``super()``.
+        """
         capture, self._requested = self._requested, None
         if capture is None:
-            return
+            return None
         self._requested_last_us = capture.capture_time_us
         if capture.jumped:
             logger.warning("robot clock jumped between step requests")
             self._latency.clear()
             self._clock_offset_us = None
             self._status_if_changed()
+        return capture
 
     async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
         """Turn what ``generate()`` did into what the client receives.
 
         :class:`Actions` emit no media; the class sends them as the
-        ``actions`` message once this method returns, whatever it returns.
+        ``actions`` message once this method returns, whatever it returns,
+        and in a stepped session also as the ``data`` of the step's result.
         When ``generate()`` raised, the error is logged, ``actions_failed``
         is sent to every connection with the step, the capture stamp and the
         error as ``"<type>: <message>"``, and the step is reported with that
-        error; the policy loop goes on with the next observation. Any other
-        result is read as on a ``ReactorApp``.
+        error; the policy loop goes on with the next observation. In a
+        stepped session ``actions_failed`` goes to every connection but the
+        requester, whose step result fails with the same reason, and the
+        session takes the next request. Any other result is read as on a
+        ``ReactorApp``.
 
         Override to add effects or recover differently; an override that
         handles ``outcome.error`` itself sends its own messages, and one that
@@ -928,7 +992,7 @@ class ReactorRobotApp(ReactorApp):
 
         Raises:
             Exception: The error ``generate()`` raised, when the step has no
-                capture to answer, as in a stepped session.
+                capture to answer: its input was not an :class:`Observation`.
         """
         if outcome.error is None and isinstance(outcome.result, Actions):
             return None
@@ -942,7 +1006,7 @@ class ReactorRobotApp(ReactorApp):
                 exc_info=outcome.error,
             )
             self._actions_failed += 1
-            await self.send(
+            await self._send_step_message(
                 ActionsFailed(
                     step=capture.step,
                     capture_time_us=capture.capture_time_us,
@@ -951,6 +1015,16 @@ class ReactorRobotApp(ReactorApp):
             )
             return StepCompleted(error=reason)
         return await super().process_output(outcome)
+
+    async def _send_step_message(self, message: ModelMessage) -> None:
+        """Send what the running step did to every connection, the requester of a stepped one aside.
+
+        A stepped step's requester reads the same outcome in the step's result.
+        """
+        if self._requester is None:
+            await self.send(message)
+        else:
+            send_to_others(self._out_addressed, self._clients, self._requester, message)
 
     @event(
         name="observe",
@@ -1638,11 +1712,13 @@ class ReactorRobotApp(ReactorApp):
     async def _deliver_actions(
         self, outcome: StepOutcome
     ) -> tuple[str | None, ActionsMessage | None]:
-        """Send the step's actions to every connection.
+        """Send the step's actions to every connection, the requester of a stepped step aside.
 
         Sends nothing for a step whose ``generate()`` did not return
         :class:`Actions`, whose capture is unknown, or whose episode is no
-        longer running, as when ``process_output()`` ended it.
+        longer running, as when ``process_output()`` ended it. Only a
+        streamed step's actions are awaited as the newest chunk sent, for
+        the ``executed`` report.
 
         Returns:
             Why the actions could not be sent, when the step failed for it,
@@ -1668,7 +1744,7 @@ class ReactorRobotApp(ReactorApp):
             reason = f"Actions.extra is not JSON: {error}"
             logger.warning("actions not sent", step=capture.step, reason=reason)
             self._actions_failed += 1
-            await self.send(
+            await self._send_step_message(
                 ActionsFailed(
                     step=capture.step, capture_time_us=capture.capture_time_us, reason=reason
                 )
@@ -1693,8 +1769,9 @@ class ReactorRobotApp(ReactorApp):
             view_emitted=self._view_stamps.emitted(),
             view_stamps=self._view_stamps.stamps(),
         )
-        await self.send(message)
-        self._reports.sent(capture.step, wait=self.trigger == "executed")
+        await self._send_step_message(message)
+        if self._requester is None:
+            self._reports.sent(capture.step, wait=self.trigger == "executed")
         return None, message
 
     def _saved_step(
