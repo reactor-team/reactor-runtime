@@ -36,6 +36,16 @@ measured on the runtime's clock, and then ``on_late`` decides::
 With ``on_late="partial"`` that set holds no ``wrist`` item and lists it in
 :attr:`InputSet.missing`; with ``on_late="drop"`` the capture is discarded and
 nothing is handed out for it.
+
+With ``check_stamps=True`` the stamps of each track must increase: an item
+stamped at or before the newest one its track holds is stale and dropped, and
+an item more than :data:`CLOCK_JUMP_US` away from the newest stamp on any track
+means the robot's clock jumped, so everything held is dropped first::
+
+    sync = InputSynchronizer(tracks=("scene",), check_stamps=True)
+    sync.push("scene", 2_000, "s2")  # "kept"
+    sync.push("scene", 1_000, "s1")  # "stale": dropped
+    sync.push("scene", 60_000_000, "s60")  # "jump": s2 dropped, s60 kept
 """
 
 from __future__ import annotations
@@ -60,6 +70,22 @@ capture.
 
 ON_LATE: tuple[str, ...] = get_args(OnLate)
 """Every value ``on_late`` accepts."""
+
+CLOCK_JUMP_US = 10_000_000
+"""How far, in microseconds and either way, a stamp may be from the newest one held.
+
+Further than that, with ``check_stamps``, the robot's clock is taken to have
+jumped, as when the robot restarts, and the synchronizer starts over.
+"""
+
+Pushed = Literal["kept", "stale", "jump"]
+"""What :meth:`InputSynchronizer.push` did with an item.
+
+``kept`` means it is held, or was dropped by a full ring as any item can be;
+``stale`` means it was dropped for a stamp not newer than its track's newest;
+``jump`` means the clock jumped, everything held was dropped and the item is
+held as the first of the new clock.
+"""
 
 
 @dataclass(frozen=True)
@@ -125,6 +151,13 @@ class SyncStats:
         late_dropped: Captures discarded because a track was late past the
             deadline: every one with ``on_late="drop"``, and with
             ``"repeat_last"`` one whose late track had nothing to repeat.
+        stale: Items dropped on arrival because ``check_stamps`` is on and
+            their stamp was not newer than the newest one pushed on their
+            track. They count in ``pushed`` too.
+        jumps: Clock jumps: pushes that, with ``check_stamps`` on, dropped
+            everything held because the item's stamp was more than
+            :data:`CLOCK_JUMP_US` from the newest one. They do not count in
+            ``resets``.
         buffered: Items each track holds now, keyed by track name. Read-only.
     """
 
@@ -136,6 +169,8 @@ class SyncStats:
     resets: int = 0
     late: int = 0
     late_dropped: int = 0
+    stale: int = 0
+    jumps: int = 0
     buffered: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -258,6 +293,17 @@ class InputSynchronizer:
     its deadline, and the newest capture that can be handed out wins, as with
     complete sets.
 
+    With ``check_stamps`` on, the stamps of each track must increase. An item
+    stamped at or before the newest item pushed on its track since the
+    synchronizer was created or reset is stale: it is dropped on arrival and
+    counted. An item stamped more than :data:`CLOCK_JUMP_US` before or after
+    the newest stamp pushed on any track is a clock jump, as when the robot
+    restarts and its clock starts over: everything held is dropped and the
+    last set taken forgotten, as :meth:`reset` does, and the item is held as
+    the first of the new clock. A smaller step back is stale, not a jump.
+    With it off, the default, stamps may arrive in any order, and an item
+    whose stamp its ring holds replaces the one held.
+
     Items are kept as pushed, without copying or checking them.
 
     Not thread-safe: it lives on the model's event loop and is touched only
@@ -285,6 +331,8 @@ class InputSynchronizer:
         clock: The runtime's clock, in seconds, read when an item is pushed
             without an arrival time and on every :meth:`take`. Defaults to
             :func:`time.monotonic`.
+        check_stamps: Whether to drop stale stamps and start over on a clock
+            jump. Defaults to ``False``.
 
     Raises:
         ValueError: There is no track at all, a track name appears twice,
@@ -303,6 +351,7 @@ class InputSynchronizer:
         deadline_us: int | None = None,
         on_late: OnLate = "drop",
         clock: Callable[[], float] = time.monotonic,
+        check_stamps: bool = False,
     ) -> None:
         """Create a synchronizer with an empty ring per track."""
         if isinstance(tracks, str) or isinstance(data_tracks, str):
@@ -335,10 +384,12 @@ class InputSynchronizer:
         self._deadline_us = deadline_us
         self._on_late: OnLate = on_late
         self._clock = clock
+        self._check_stamps = check_stamps
         self._rings = {name: _Ring(buffer) for name in names}
         self._last_taken: int | None = None
         self._last_used: dict[str, int] = {}
         self._last_items: dict[str, tuple[int, Any]] = {}
+        self._newest: dict[str, int] = {}
         self._pushed = 0
         self._dropped = 0
         self._taken = 0
@@ -347,6 +398,8 @@ class InputSynchronizer:
         self._resets = 0
         self._late = 0
         self._late_dropped = 0
+        self._stale = 0
+        self._jumps = 0
 
     @property
     def tracks(self) -> tuple[str, ...]:
@@ -383,10 +436,18 @@ class InputSynchronizer:
         """What a capture does with its late tracks once the deadline has passed."""
         return self._on_late
 
+    @property
+    def check_stamps(self) -> bool:
+        """Whether stale stamps are dropped and a clock jump starts over."""
+        return self._check_stamps
+
     def push(
         self, track: str, capture_time_us: int, item: Any, arrived_at: float | None = None
-    ) -> None:
+    ) -> Pushed:
         """Hold *item* on *track* under its capture stamp.
+
+        With ``check_stamps`` on, a stale item is dropped instead, and an item
+        that jumps the clock drops everything held first.
 
         Args:
             track: One of the synchronizer's tracks.
@@ -395,6 +456,10 @@ class InputSynchronizer:
             item: The frame or data, kept as is.
             arrived_at: When the item reached the runtime, in seconds on the
                 synchronizer's clock. Defaults to the clock's reading now.
+
+        Returns:
+            What became of the item: ``"kept"``, ``"stale"`` or ``"jump"``
+            (see :data:`Pushed`). Always ``"kept"`` with ``check_stamps`` off.
 
         Raises:
             KeyError: *track* is not one of the synchronizer's tracks.
@@ -405,7 +470,20 @@ class InputSynchronizer:
         if arrived_at is None:
             arrived_at = self._clock()
         self._pushed += 1
+        pushed: Pushed = "kept"
+        if self._check_stamps:
+            newest = max(self._newest.values(), default=None)
+            last = self._newest.get(track)
+            if newest is not None and abs(capture_time_us - newest) > CLOCK_JUMP_US:
+                self._clear()
+                self._jumps += 1
+                pushed = "jump"
+            elif last is not None and capture_time_us <= last:
+                self._stale += 1
+                return "stale"
+            self._newest[track] = capture_time_us
         self._dropped += ring.push(capture_time_us, item, arrived_at)
+        return pushed
 
     def take(self) -> InputSet | None:
         """Return the newest set newer than the last one taken, or ``None``.
@@ -446,13 +524,10 @@ class InputSynchronizer:
     def reset(self) -> None:
         """Drop every held item and forget the last set taken, keeping the counts.
 
-        After a reset, any stamp can be handed out again, older ones included.
+        After a reset, any stamp can be handed out again, older ones included,
+        and with ``check_stamps`` on, any stamp is fresh on every track.
         """
-        for ring in self._rings.values():
-            ring.clear()
-        self._last_taken = None
-        self._last_used = {}
-        self._last_items = {}
+        self._clear()
         self._resets += 1
 
     def stats(self) -> SyncStats:
@@ -466,8 +541,19 @@ class InputSynchronizer:
             resets=self._resets,
             late=self._late,
             late_dropped=self._late_dropped,
+            stale=self._stale,
+            jumps=self._jumps,
             buffered={name: len(ring) for name, ring in self._rings.items()},
         )
+
+    def _clear(self) -> None:
+        """Drop every held item and forget the last set taken and the newest stamps."""
+        for ring in self._rings.values():
+            ring.clear()
+        self._last_taken = None
+        self._last_used = {}
+        self._last_items = {}
+        self._newest = {}
 
     def _resolve(
         self, stamp: int, arrived_at: float, now: float

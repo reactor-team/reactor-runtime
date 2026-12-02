@@ -1,4 +1,4 @@
-"""What a robot policy tells every client after a step: ``actions`` and ``actions_failed``.
+"""What a robot policy tells every client: ``actions``, ``actions_failed`` and ``frames_refused``.
 
 Both are broadcast to every connection of the session and carry the step and
 the capture stamp of the observation the step ran on, so a robot can tell
@@ -9,6 +9,11 @@ which of its captures the result belongs to::
      "extra": {}, "generate_ms": 41.3, "observation_age_ms": 44.0}}
     {"type": "actions_failed", "data": {"step": 8, "capture_time_us": 1712345678934,
      "reason": "RuntimeError: CUDA out of memory"}}
+
+``frames_refused`` says a camera's frames are being dropped and why::
+
+    {"type": "frames_refused", "data": {"track": "wrist",
+     "reason": "frames on camera 'wrist' carry no capture_time_us; ..."}}
 """
 
 from __future__ import annotations
@@ -75,3 +80,15 @@ class ActionsFailed(ModelMessage):
         )
     )
     reason: str = MessageField(description="The error generate() raised, as its type and message.")
+
+
+class FramesRefused(ModelMessage):
+    """A camera whose frames the policy drops, and why.
+
+    Sent to every connection when a camera's frames start arriving without a
+    ``capture_time_us`` while the class requires stamps, and not again for
+    that camera until one of its frames carries a stamp.
+    """
+
+    track: str = MessageField(description="The camera whose frames are dropped.")
+    reason: str = MessageField(description="Why they are dropped, for a person to read.")
