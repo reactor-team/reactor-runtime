@@ -61,6 +61,13 @@ class Desk(Policy):
         pass
 
 
+class Window(Policy):
+    """A policy that reads four instants, 1 / 30 s apart."""
+
+    fps = 30
+    history = 4
+
+
 @pytest.fixture(autouse=True)
 def _seed_registries(
     isolate_interface_registries: None, register_model: Callable[[type], None]
@@ -68,6 +75,7 @@ def _seed_registries(
     register_model(Policy)
     register_model(Arena)
     register_model(Desk)
+    register_model(Window)
 
 
 Reply = tuple[ConnId, Any, Any]
@@ -132,6 +140,8 @@ async def test_join_in_an_existing_role_answers_joined_to_that_connection() -> N
         "role": ROBOT,
         "step": True,
         "commands": _commands(Policy, ROBOT),
+        "history": 1,
+        "period_us": None,
     }
     assert app.role_of(_client(ARM)) == ROBOT
     assert app.role_of(_client(VIEWER)) == OPERATOR
@@ -149,7 +159,20 @@ async def test_join_as_operator_answers_a_role_that_does_not_step() -> None:
         "role": OPERATOR,
         "step": False,
         "commands": _commands(Policy, OPERATOR),
+        "history": 1,
+        "period_us": None,
     }
+
+
+async def test_joined_gives_the_history_and_the_period_of_the_model() -> None:
+    app = Window()
+    replies = _ready(app)
+    await _live(app, ARM)
+
+    await _join(app, ARM, role=ROBOT)
+
+    data = replies[0][1].to_wire_format()["data"]
+    assert (data["history"], data["period_us"]) == (4, 33_333)
 
 
 async def test_joined_lists_the_commands_the_role_may_send() -> None:
@@ -265,6 +288,8 @@ async def test_a_class_declares_its_own_roles_and_default() -> None:
         "role": "pilot",
         "step": True,
         "commands": _commands(Arena, "pilot"),
+        "history": 1,
+        "period_us": None,
     }
     failure = replies[1][1]
     assert isinstance(failure, CommandFailure)
