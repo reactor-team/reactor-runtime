@@ -202,9 +202,9 @@ async def test_start_and_end_episode_run_the_hooks_with_the_episode() -> None:
 
     assert app.heard == [
         ("started", Episode(1)),
-        ("ended", Episode(1, ended_by="end_episode")),
+        ("ended", Episode(1, ended_by="end_episode", outcome="aborted")),
         ("started", Episode(2)),
-        ("ended", Episode(2, ended_by="reset")),
+        ("ended", Episode(2, ended_by="reset", outcome="aborted")),
     ]
     assert app.episode_phase() == "idle"
 
@@ -228,7 +228,7 @@ async def test_the_robot_leaving_runs_episode_ended() -> None:
 
     await app._dispatch_reactor_event(ClientDisconnected(ARM, 1))
 
-    assert app.heard[-1] == ("ended", Episode(1, ended_by="robot_left"))
+    assert app.heard[-1] == ("ended", Episode(1, ended_by="robot_left", outcome="aborted"))
 
 
 async def test_the_session_ending_runs_episode_ended_before_session_ended() -> None:
@@ -239,7 +239,7 @@ async def test_the_session_ending_runs_episode_ended_before_session_ended() -> N
     await app._dispatch_reactor_event(SessionEnded("s", EndReason.STOPPED))
 
     assert [kind for kind, _ in app.heard] == ["started", "ended", "session_ended"]
-    assert app.heard[1] == ("ended", Episode(1, ended_by="session_ended"))
+    assert app.heard[1] == ("ended", Episode(1, ended_by="session_ended", outcome="aborted"))
 
 
 async def test_a_session_ending_with_no_episode_running_runs_no_episode_hook() -> None:

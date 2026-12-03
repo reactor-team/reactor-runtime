@@ -16,14 +16,19 @@ import numpy as np
 from reactor_runtime.apps.robot.episodes import (
     EPISODE_MODES,
     EPISODE_RUNNING,
+    INVALID_EPISODE,
     NO_EPISODE,
     NOT_IN_EPISODE,
+    OUTCOMES,
     Episode,
     EpisodeEnd,
     EpisodeLifecycle,
     EpisodeMode,
+    EpisodeOutcome,
     EpisodePhase,
     episode_hooks,
+    episode_seed,
+    parse_episode_start,
 )
 from reactor_runtime.apps.robot.executed import (
     INVALID_EXECUTED,
@@ -88,6 +93,12 @@ from reactor_runtime.apps.robot.status import (
     runtime_now_us,
     sync_counts,
 )
+from reactor_runtime.apps.robot.stepped import (
+    STATE_TRACK,
+    CaptureRefused,
+    RequestedCapture,
+    requested_capture,
+)
 from reactor_runtime.apps.robot.sync import (
     ON_LATE,
     InputSynchronizer,
@@ -104,7 +115,13 @@ from reactor_runtime.core.model import (
     SessionEnded,
     SessionStarted,
 )
-from reactor_runtime.core.values import CommandFailure, ConnId, InputFrame, TrackKind
+from reactor_runtime.core.values import (
+    CommandFailure,
+    ConnId,
+    InputFrame,
+    RequestedStep,
+    TrackKind,
+)
 from reactor_runtime.interface.app import ReactorApp
 from reactor_runtime.interface.app.outcome import StepOutcome
 from reactor_runtime.interface.app.reactor_app import (
@@ -126,9 +143,6 @@ from reactor_runtime.interface.tracks import MediaInput, Output
 from reactor_runtime.log import get_logger
 
 logger = get_logger(__name__)
-
-STATE_TRACK = "state"
-"""The synchronizer track the robot state of each ``observe`` message lands on."""
 
 NO_OBSERVATION = "no observation"
 """The reason the default ``process_input()`` refuses a step when no capture is complete."""
@@ -274,8 +288,10 @@ class ReactorRobotApp(ReactorApp):
     ``episode_started`` hook returned and before the episode's first
     ``actions``, and ``episode_ended``
     (:class:`~reactor_runtime.apps.robot.messages.EpisodeEnded`) once the
-    ``episode_ended`` hook returned, with what ended it as its ``outcome``,
-    the steps it ran and how long it lasted. Each observation names its
+    ``episode_ended`` hook returned, with how it turned out as its
+    ``outcome`` (``success``, ``failure`` or ``aborted``), what ended it as
+    ``ended_by``, the reason ``end_episode`` gave, the steps it ran and how
+    long it lasted. Each observation names its
     episode in :attr:`Observation.episode`, and each ``actions`` names it
     in ``episode_id``, with the step's number in it as ``episode_step``.
 
@@ -298,8 +314,8 @@ class ReactorRobotApp(ReactorApp):
             when the class is defined.
         max_episode_steps: How many steps of the streamed policy loop an
             episode runs at most. Once the episode's step of that number has
-            run and its actions have gone out, the episode ends with the
-            outcome ``max_episode_steps``: in ``"explicit"`` mode the policy
+            run and its actions have gone out, the episode ends as
+            ``aborted``, ended by ``max_episode_steps``: in ``"explicit"`` mode the policy
             waits for the next ``start_episode``, in ``"implicit"`` mode the
             next observation starts the next episode. Defaults to ``None``,
             no limit. A value that is neither ``None`` nor an ``int`` of at
@@ -516,10 +532,22 @@ class ReactorRobotApp(ReactorApp):
     own ``set_policy_enabled`` command fails when the class is defined.
 
     A stepped session runs the three hooks once per request, as on a
-    ``ReactorApp``. Its frames do not go through the synchronizer, so the
-    default ``process_input()`` refuses its steps with :data:`NO_OBSERVATION`;
-    and as its steps have no capture, nothing is delivered and an error from
-    ``generate()`` is re-raised, as on a ``ReactorApp``.
+    ``ReactorApp``. Each request carries one capture: a frame per camera,
+    stamped as the streamed frames are, and its state as an ``observe`` call
+    among the request's calls. The default ``process_input()`` builds the
+    :class:`Observation` from it with no synchronizer and nothing to wait
+    for, and checks its stamps as the streamed loop does: an unstamped frame
+    while ``require_stamps`` is on, a camera or a state stamped further than
+    ``sync_tolerance_ms`` from the ``sync_reference`` stamp, and a capture
+    stamped at or before the previous step's refuse the request with a
+    reason that says which, and a stamp more than
+    :data:`~reactor_runtime.apps.robot.sync.CLOCK_JUMP_US` away from the
+    previous step's is a clock jump, taken as the first of the new clock.
+    ``sync_deadline_ms`` and ``on_late`` do not apply: a request that lacks
+    a camera's frame or a state is refused. Every accepted step counts in
+    :attr:`Observation.step` and in its episode, as a streamed step does.
+    As its steps have no capture to answer yet, nothing is delivered and an
+    error from ``generate()`` is re-raised, as on a ``ReactorApp``.
     """
 
     episodes: ClassVar[EpisodeMode] = "explicit"
@@ -551,6 +579,8 @@ class ReactorRobotApp(ReactorApp):
     _refusing: set[str]
     _policy_steps: int
     _capture: _StepCapture | None
+    _requested: RequestedCapture | None
+    _requested_last_us: int | None
     _actions_failed: int
     _executed_timeouts: int
     _latency: LatencyWindow
@@ -643,6 +673,8 @@ class ReactorRobotApp(ReactorApp):
         self._refusing = set()
         self._policy_steps = 0
         self._capture = None
+        self._requested = None
+        self._requested_last_us = None
         self._actions_failed = 0
         self._executed_timeouts = 0
         self._latency = LatencyWindow()
@@ -681,6 +713,12 @@ class ReactorRobotApp(ReactorApp):
         running, the one this observation's step starts. Override to shape the
         observation; call ``super()`` to take the capture.
 
+        In a stepped session the capture is the request's: each camera's
+        newest frame, from the request or pushed since the last step, and the
+        ``observe`` state stamped nearest the reference stamp. The
+        observation has the same fields as a streamed one; ``repeated`` and
+        ``missing`` are always empty.
+
         Returns:
             The :class:`Observation`. An override returns whatever its
             ``generate()`` takes.
@@ -691,8 +729,13 @@ class ReactorRobotApp(ReactorApp):
                 The step is refused and nothing is taken. Also when
                 ``history_fill`` is ``"wait"`` and the newest capture's window
                 reaches back before what the session holds; that capture is
-                then used up.
+                then used up. In a stepped session, :data:`NO_OBSERVATION`
+                followed by the cameras that have no frame, leaving the frames
+                held; or the reason a stamp rule refused the capture, whose
+                frames are then used up.
         """
+        if self._stepped:
+            return self._requested_observation()
         taken = self._sync.take()
         if taken is None:
             raise ApplicationError(NO_OBSERVATION)
@@ -715,17 +758,138 @@ class ReactorRobotApp(ReactorApp):
             capture_time_us=taken.capture_time_us,
             received_at=min(part.at for name, part in parts.items() if name not in taken.repeated),
         )
+        episode = self._step_episode()
         return Observation(
             step=self._policy_steps,
             capture_time_us=taken.capture_time_us,
             frames=observed_frames,
             state=observed_state,
+            task=None if episode is None else episode.task,
             skew_us={name: taken.skew_us[name] for name in frames},
             repeated=taken.repeated,
             missing=taken.missing,
             executed_rows=self._reports.take_rows(),
-            episode=self._step_episode(),
+            episode=episode,
         )
+
+    def _requested_observation(self) -> Observation:
+        """Build the observation of a stepped step from the frames and states its request left.
+
+        The capture is kept in :attr:`_requested` until the step is accepted.
+
+        Raises:
+            ApplicationError: :data:`NO_OBSERVATION` with the cameras that hold
+                no frame, or the reason the capture breaks a stamp rule.
+        """
+        buffers = {name: self._input_buffers[name] for name in self._cameras}
+        empty = [name for name, buffer in buffers.items() if buffer.available == 0]
+        if empty:
+            raise ApplicationError(
+                f"{NO_OBSERVATION}: no frame on camera {', '.join(map(repr, empty))}"
+            )
+        frames: dict[str, InputFrame] = {}
+        for name, buffer in buffers.items():
+            read = buffer.try_read(1)
+            if read is None:
+                raise ApplicationError(f"{NO_OBSERVATION}: no frame on camera {name!r}")
+            frames[name] = read[0]
+        now = time.monotonic()
+        try:
+            capture = requested_capture(
+                frames,
+                self._observed.entries(),
+                reference=self._sync.reference,
+                tolerance_us=_tolerance_us(self.sync_tolerance_ms),
+                require_stamps=self.require_stamps,
+                last_us=self._requested_last_us,
+                now_us=round(now * 1_000_000),
+            )
+        except CaptureRefused as refused:
+            if refused.unstamped is not None:
+                self._unstamped += 1
+            logger.debug("requested capture refused", reason=str(refused))
+            raise ApplicationError(str(refused)) from None
+        observed_frames: dict[str, np.ndarray] = {
+            name: frame.data for name, frame in capture.frames.items()
+        }
+        observed_state: Mapping[str, Any] = capture.state.state
+        if self._history is not None:
+            if capture.jumped:
+                self._history.reset()
+            parts: dict[str, _Received] = {
+                name: _Received(frame, now) for name, frame in capture.frames.items()
+            }
+            parts[STATE_TRACK] = _Received(capture.state.state, capture.state.received_at)
+            for name, part in parts.items():
+                item = part.item if name == STATE_TRACK else part.item.data
+                self._history.push(name, capture.capture_time_us + capture.skew_us[name], item)
+            windows = _windows(self._history, capture.capture_time_us, capture.skew_us, parts)
+            if windows is None:
+                raise ApplicationError(NO_OBSERVATION)
+            observed_frames = {name: np.stack(windows[name]) for name in observed_frames}
+            observed_state = _stack_states(windows[STATE_TRACK])
+        self._requested = capture
+        episode = self._step_episode()
+        return Observation(
+            step=self._policy_steps,
+            capture_time_us=capture.capture_time_us,
+            frames=observed_frames,
+            state=observed_state,
+            task=None if episode is None else episode.task,
+            skew_us={name: capture.skew_us[name] for name in capture.frames},
+            episode=episode,
+        )
+
+    async def _run_requested_step(self, request: StepEnvelope) -> None:
+        """Write a step request's frames and run its step, as a ``ReactorApp`` does.
+
+        An accepted step also counts as one of the session's policy steps and
+        one of its episode's. The capture the default ``process_input()``
+        took becomes the one the next request's stamp must follow; a refused
+        step leaves the previous one in place.
+        """
+        async with self._step_lock:
+            session = self._sessions_started
+            for track, frames in request.media_input.items():
+                buffer = self._input_buffers.get(track)
+                if buffer is not None:
+                    for decode in frames:
+                        buffer.push(decode(), request.conn_id, session)
+            self._requested = None
+            try:
+                input = await self.process_input()
+            except ApplicationError as refused:
+                self._requested = None
+                self._refuse_step(request, session, str(refused) or type(refused).__name__)
+                return
+            self._take_requested()
+            self._policy_steps += 1
+            if self._episodes.running:
+                self._episodes.count_step()
+            self._steps_accepted += 1
+            accepted = RequestedStep(
+                request.conn_id,
+                request.request_id,
+                self._steps_accepted,
+                max_message_size=request.max_message_size,
+                stream_generation=request.stream_generation,
+            )
+            outcome = self._generate(input)
+            returned = await self.process_output(outcome)
+        report, files = await self._take_returned_files(_step_report(returned, outcome))
+        self._report_step(report, session, request=accepted, files=files)
+
+    def _take_requested(self) -> None:
+        """Keep the stamp of the capture an accepted stepped step took, and act on a clock jump."""
+        capture, self._requested = self._requested, None
+        if capture is None:
+            return
+        self._requested_last_us = capture.capture_time_us
+        if capture.jumped:
+            logger.warning("robot clock jumped between step requests")
+            self._latency.clear()
+            self._clock_offset_us = None
+            self._status_if_changed()
 
     async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
         """Turn what ``generate()`` did into what the client receives.
@@ -808,7 +972,9 @@ class ReactorRobotApp(ReactorApp):
             logger.debug("observe refused", reason=str(refused))
             raise CommandError(INVALID_OBSERVE, str(refused)) from None
         entry = StampedState(stamp, robot_state, time.monotonic())
-        self._push_state(entry)
+        if not self._stepped:
+            # A stepped step joins its state from the buffer, not the synchronizer.
+            self._push_state(entry)
         self._observed.push(entry)
 
     @event(
@@ -945,32 +1111,83 @@ class ReactorRobotApp(ReactorApp):
         return self._status()
 
     @event(name="start_episode", description="Start an episode: the policy runs until it ends.")
-    async def _start_episode(self) -> None:
-        """Start an episode from ``idle`` or ``ended``.
+    async def _start_episode(
+        self,
+        task: Any = InputField(
+            default=None,
+            description="The task the policy is asked to perform in the episode, if any.",
+        ),
+        seed: Any = InputField(
+            default=None,
+            description="An integer seed for the episode, if any.",
+        ),
+        metadata: Any = InputField(
+            default=None,
+            description="A JSON object kept with the episode, if any.",
+        ),
+    ) -> None:
+        """Start an episode from ``idle`` or ``ended``, with its task, seed and metadata.
+
+        The episode keeps them on its :class:`Episode`, and its task is the
+        ``task`` of every observation in it.
 
         Raises:
-            CommandError: ``episode_running``, while an episode is running. It
-                goes on.
+            CommandError: ``invalid_episode``, when a field is malformed, and
+                ``episode_running``, while an episode is running. Either
+                changes nothing.
         """
+        reason = parse_episode_start(task, seed, metadata)
+        if reason is not None:
+            raise CommandError(INVALID_EPISODE, f"start_episode: {reason}")
         if self._episodes.running:
             raise CommandError(
                 EPISODE_RUNNING,
                 "an episode is already running; end it with end_episode or reset first",
             )
-        await self._begin_episode(by="start_episode", cut=True)
+        await self._begin_episode(
+            by="start_episode",
+            cut=True,
+            task=task,
+            seed=None if seed is None else episode_seed(seed),
+            metadata=metadata,
+        )
 
     @event(name="end_episode", description="End the running episode: the policy stops.")
-    async def _end_episode(self) -> None:
-        """End the running episode; the session is ``ended`` until the next one starts.
+    async def _end_episode(
+        self,
+        outcome: Any = InputField(
+            default=None,
+            description="How the episode turned out: success, failure or aborted (the default).",
+        ),
+        reason: Any = InputField(
+            default=None,
+            description="Why, for a person to read, if any.",
+        ),
+    ) -> None:
+        """End the running episode with its outcome; the session is ``ended`` until the next one.
+
+        An ``outcome`` left out is ``aborted``.
 
         Raises:
-            CommandError: ``no_episode``, while no episode is running.
+            CommandError: ``invalid_episode``, when ``outcome`` is not one of
+                :data:`~reactor_runtime.apps.robot.episodes.OUTCOMES` or
+                ``reason`` is not a string, and ``no_episode``, while no
+                episode is running. Either changes nothing.
         """
+        if outcome is not None and outcome not in OUTCOMES:
+            raise CommandError(
+                INVALID_EPISODE,
+                f"end_episode: outcome must be one of {', '.join(OUTCOMES)}; got {outcome!r}",
+            )
+        if reason is not None and not isinstance(reason, str):
+            raise CommandError(
+                INVALID_EPISODE, f"end_episode: reason must be a string; got {reason!r}"
+            )
         if not self._episodes.running:
             raise CommandError(
                 NO_EPISODE, f"no episode is running; the session is {self._episodes.phase}"
             )
-        await self._finish_episode("end_episode")
+        await self._finish_episode("end_episode", outcome=outcome or "aborted", reason=reason)
 
     @event(
         name="reset",
@@ -999,7 +1216,7 @@ class ReactorRobotApp(ReactorApp):
         running, the one the step starts.
         """
         if self._episodes.running:
-            return Episode(self._episodes.started)
+            return self._episodes.current
         if self.episodes == "implicit":
             return Episode(self._episodes.started + 1)
         return None
@@ -1084,7 +1301,9 @@ class ReactorRobotApp(ReactorApp):
                 return
             async with self._step_lock:
                 if not self._episodes.running:
-                    await self._begin_episode(by="implicit", cut=True)
+                    # The request's own state is already held; the previous
+                    # episode's end dropped what came before it.
+                    await self._begin_episode(by="implicit", cut=False)
         await super()._dispatch_step(request)
 
     async def _dispatch_push(self, push: PushEnvelope) -> None:
@@ -1128,6 +1347,7 @@ class ReactorRobotApp(ReactorApp):
             self._executed_timeouts = 0
             self._latency.clear()
             self._clock_offset_us = None
+            self._requested_last_us = None
             self._status_base = self._sync.stats()
             self._status_key = None
             self._view_stamps.reset()
@@ -1150,7 +1370,15 @@ class ReactorRobotApp(ReactorApp):
             if not client.system
         )
 
-    async def _begin_episode(self, *, by: str, cut: bool) -> None:
+    async def _begin_episode(
+        self,
+        *,
+        by: str,
+        cut: bool,
+        task: str | None = None,
+        seed: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
         """Start an episode and run the ``episode_started`` hook. The caller holds the step lock.
 
         With *cut*, the inputs held so far are dropped first. A streamed step
@@ -1160,32 +1388,50 @@ class ReactorRobotApp(ReactorApp):
         """
         if cut:
             self._cut_inputs()
-        self._episodes.start()
-        index = self._episodes.started
-        logger.info("episode started", episode=index, by=by)
+        self._episodes.start(task=task, seed=seed, metadata=metadata)
+        episode = self._episodes.current
+        assert episode is not None
+        logger.info("episode started", episode=episode.index, by=by, task=task, seed=seed)
         await self._call_hook(
-            self.__robot_episode_hooks__.get("episode_started"), None, episode=Episode(index)
+            self.__robot_episode_hooks__.get("episode_started"), None, episode=episode
         )
-        await self.send(EpisodeStarted(episode_id=index))
+        await self.send(
+            EpisodeStarted(
+                episode_id=episode.index,
+                task=episode.task,
+                seed=episode.seed,
+                metadata=dict(episode.metadata),
+            )
+        )
 
-    async def _finish_episode(self, by: EpisodeEnd) -> None:
+    async def _finish_episode(
+        self,
+        by: EpisodeEnd,
+        *,
+        outcome: EpisodeOutcome = "aborted",
+        reason: str | None = None,
+    ) -> None:
         """End the running episode, drop its inputs, run ``episode_ended`` and tell every client.
 
-        The caller holds the step lock and has checked that an episode runs.
+        The episode ends *by* what, with *outcome*, ``aborted`` unless
+        ``end_episode`` declared another, and *reason*. The caller holds the
+        step lock and has checked that an episode runs.
         """
-        self._episodes.end(by)
+        self._episodes.end(by, outcome=outcome, reason=reason)
         self._cut_inputs()
         index = self._episodes.started
-        logger.info("episode ended", episode=index, by=by)
+        logger.info("episode ended", episode=index, by=by, outcome=outcome)
         await self._call_hook(
             self.__robot_episode_hooks__.get("episode_ended"),
             None,
-            episode=Episode(index, ended_by=by),
+            episode=self._episodes.current,
         )
         await self.send(
             EpisodeEnded(
                 episode_id=index,
-                outcome=by,
+                outcome=outcome,
+                ended_by=by,
+                reason=reason,
                 steps=self._episodes.steps,
                 duration_ms=self._episodes.duration_ms,
             )
@@ -1196,12 +1442,16 @@ class ReactorRobotApp(ReactorApp):
 
         Unlike :meth:`_reset_inputs`, the synchronizer keeps the stamps it
         saw, so a frame or state captured before the cut and arriving after it
-        is stale and never reaches the next episode.
+        is stale and never reaches the next episode. In a stepped session the
+        camera frames pushed and not yet used are dropped too.
         """
         self._sync.cut()
         if self._history is not None:
             self._history.reset()
         self._observed.clear()
+        if self._stepped:
+            for name in self._cameras:
+                self._input_buffers[name].clear()
 
     async def _run_streamed(self) -> None:
         """Feed the synchronizer from a reader per camera and run the policy loop.
@@ -1461,13 +1711,19 @@ class ReactorRobotApp(ReactorApp):
             observation=observed,
         )
         files = {STEP_FILE: encode_json(record)}
-        if self._episodes.started == capture.episode:
+        episode = self._episodes.current
+        if episode is not None and episode.index == capture.episode:
             files[EPISODE_FILE] = encode_json(
                 episode_record(
                     episode_id=capture.episode,
+                    task=episode.task,
+                    seed=episode.seed,
+                    metadata=dict(episode.metadata),
                     steps=self._episodes.steps,
                     duration_ms=self._episodes.duration_ms,
-                    outcome=None if self._episodes.running else self._episodes.ended_by,
+                    outcome=episode.outcome,
+                    ended_by=episode.ended_by,
+                    reason=episode.reason,
                 )
             )
         if not self.save_observations or observed is None:

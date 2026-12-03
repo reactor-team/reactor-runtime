@@ -16,9 +16,21 @@ steps on while none runs starts one. In both modes the robot leaving the
 session ends the episode it was in, and a class's ``max_episode_steps`` ends
 one once the policy ran that many steps in it::
 
-    {"type": "start_episode", "data": {}}
-    {"type": "end_episode", "data": {}}
+    {"type": "start_episode", "data": {"task": "pick the cube", "seed": 7,
+                                       "metadata": {"operator": "ana"}}}
+    {"type": "end_episode", "data": {"outcome": "success", "reason": "cube in the bin"}}
     {"type": "reset", "data": {}}
+
+Every field of ``start_episode`` may be left out. The episode keeps them on
+its :class:`Episode`, and its task is the :attr:`Observation.task` of every
+step in it.
+
+An episode ends with an outcome, one of :data:`OUTCOMES`: ``success``,
+``failure`` or ``aborted``. ``end_episode`` declares it, with an optional
+reason, and is ``aborted`` when it declares none. Every other end, ``reset``,
+the robot leaving, the session ending and ``max_episode_steps``, is
+``aborted``. What ended the episode is kept apart, as
+:attr:`Episode.ended_by`.
 
 A policy hears each boundary with the :func:`episode_started` and
 :func:`episode_ended` hooks, each handed the :class:`Episode`::
@@ -30,7 +42,7 @@ A policy hears each boundary with the :func:`episode_started` and
 
         @episode_ended
         def finish(self, episode: Episode) -> None:
-            logger.info("episode over", index=episode.index, by=episode.ended_by)
+            logger.info("episode over", index=episode.index, outcome=episode.outcome)
 
 Every connection hears them too, as ``episode_started`` and ``episode_ended``
 (:mod:`~reactor_runtime.apps.robot.messages`), and each ``actions`` names the
@@ -42,8 +54,9 @@ from __future__ import annotations
 
 import inspect
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, Literal
 
 EpisodeMode = Literal["explicit", "implicit"]
@@ -70,6 +83,9 @@ EPISODE_RUNNING = "episode_running"
 NO_EPISODE = "no_episode"
 """The error code ``end_episode`` is refused with while no episode is running."""
 
+INVALID_EPISODE = "invalid_episode"
+"""The error code ``start_episode`` or ``end_episode`` is refused with for a malformed field."""
+
 NOT_IN_EPISODE = "no episode is running"
 """The reason a step is refused while no episode is running and none starts on its own."""
 
@@ -79,6 +95,12 @@ EpisodeEnd = Literal["end_episode", "reset", "robot_left", "session_ended", "max
 ``end_episode``, ``reset``, the robot leaving, the session ending, or the
 policy reaching the class's ``max_episode_steps`` in it.
 """
+
+EpisodeOutcome = Literal["success", "failure", "aborted"]
+"""How an episode turned out: what ``end_episode`` declared, else ``aborted``."""
+
+OUTCOMES: tuple[EpisodeOutcome, ...] = ("success", "failure", "aborted")
+"""Every outcome an episode ends with."""
 
 EPISODE_STARTED_ATTR = "__reactor_robot_episode_started__"
 EPISODE_ENDED_ATTR = "__reactor_robot_episode_ended__"
@@ -94,10 +116,59 @@ class Episode:
         index: The episode's number in the session, from 1 for its first.
         ended_by: What ended it, one of :data:`EpisodeEnd`; ``None`` while it
             runs, as :func:`episode_started` hooks receive it.
+        outcome: How it turned out, one of :data:`OUTCOMES`; ``None`` while it
+            runs.
+        reason: Why, as ``end_episode`` gave it; ``None`` when it gave none
+            or something else ended the episode.
+        task: The task ``start_episode`` gave, or ``None`` when it gave none
+            or the episode started on its own.
+        seed: The seed ``start_episode`` gave, or ``None``.
+        metadata: The metadata ``start_episode`` gave, read-only; empty when
+            it gave none.
     """
 
     index: int
     ended_by: EpisodeEnd | None = None
+    outcome: EpisodeOutcome | None = None
+    reason: str | None = None
+    task: str | None = None
+    seed: int | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict, hash=False)
+
+    def __post_init__(self) -> None:
+        """Keep a read-only copy of the metadata the caller passed."""
+        object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
+
+
+def parse_episode_start(task: Any, seed: Any, metadata: Any) -> str | None:
+    """Return why ``start_episode``'s fields are malformed, or ``None`` when they are not.
+
+    Each may be ``None``, for left out. ``task`` is otherwise a string,
+    ``seed`` an integer (a JSON number with no fractional part counts, a
+    ``bool`` does not) and ``metadata`` a JSON object.
+    """
+    if task is not None and not isinstance(task, str):
+        return f"task must be a string; got {task!r}"
+    if seed is not None and episode_seed(seed) is None:
+        return f"seed must be an integer; got {seed!r}"
+    if metadata is not None and not isinstance(metadata, dict):
+        return f"metadata must be a JSON object; got {metadata!r}"
+    return None
+
+
+def episode_seed(seed: Any) -> int | None:
+    """Return *seed* as an integer, or ``None`` when it is not one.
+
+    A JSON number with no fractional part, such as ``7.0``, counts as an
+    integer; a ``bool`` does not.
+    """
+    if isinstance(seed, bool):
+        return None
+    if isinstance(seed, int):
+        return seed
+    if isinstance(seed, float) and seed.is_integer():
+        return int(seed)
+    return None
 
 
 def episode_started(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -207,6 +278,9 @@ class EpisodeLifecycle:
         self._started_at = 0.0
         self._ended_at = 0.0
         self._ended_by: EpisodeEnd | None = None
+        self._outcome: EpisodeOutcome | None = None
+        self._reason: str | None = None
+        self._episode: Episode | None = None
 
     @property
     def phase(self) -> EpisodePhase:
@@ -244,15 +318,41 @@ class EpisodeLifecycle:
         """What ended the last episode; ``None`` while one runs, before any, or if not given."""
         return self._ended_by
 
+    @property
+    def outcome(self) -> EpisodeOutcome | None:
+        """How the last episode turned out; ``None`` while one runs or before any."""
+        return self._outcome
+
+    @property
+    def reason(self) -> str | None:
+        """Why the last episode ended, as ``end_episode`` gave it; ``None`` otherwise."""
+        return self._reason
+
+    @property
+    def current(self) -> Episode | None:
+        """The running episode, or the last one with how it ended; ``None`` before any."""
+        if self._episode is None:
+            return None
+        return replace(
+            self._episode, ended_by=self._ended_by, outcome=self._outcome, reason=self._reason
+        )
+
     def count_step(self) -> int:
         """Count one step of the running episode; return its number in it, from 0."""
         self._steps += 1
         return self._steps - 1
 
-    def start(self) -> bool:
+    def start(
+        self,
+        *,
+        task: str | None = None,
+        seed: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> bool:
         """Start an episode from ``idle`` or ``ended``; return ``False`` if one already runs.
 
-        A refused start changes nothing.
+        The episode keeps *task*, *seed* and *metadata*. A refused start
+        changes nothing.
         """
         if self._phase == "running":
             return False
@@ -261,18 +361,30 @@ class EpisodeLifecycle:
         self._steps = 0
         self._started_at = time.monotonic()
         self._ended_by = None
+        self._outcome = None
+        self._reason = None
+        self._episode = Episode(self._started, task=task, seed=seed, metadata=metadata or {})
         return True
 
-    def end(self, by: EpisodeEnd | None = None) -> bool:
-        """End the running episode, ended *by* what, if given; return ``False`` if none runs.
+    def end(
+        self,
+        by: EpisodeEnd | None = None,
+        *,
+        outcome: EpisodeOutcome = "aborted",
+        reason: str | None = None,
+    ) -> bool:
+        """End the running episode; return ``False`` if none runs.
 
-        A refused end changes nothing.
+        It ends *by* what, if given, with *outcome* and *reason*. A refused
+        end changes nothing.
         """
         if self._phase != "running":
             return False
         self._phase = "ended"
         self._ended_at = time.monotonic()
         self._ended_by = by
+        self._outcome = outcome
+        self._reason = reason
         return True
 
     def reset(self) -> bool:
@@ -287,3 +399,6 @@ class EpisodeLifecycle:
         self._started = 0
         self._steps = 0
         self._ended_by = None
+        self._outcome = None
+        self._reason = None
+        self._episode = None
