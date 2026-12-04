@@ -1,6 +1,6 @@
 ---
 name: maintaining-examples
-description: "Keep the runtime's example models few and current. Use when adding or changing a feature a model author uses, when about to add a workspace under examples/, when bumping the package version for a release, or when reviewing a PR that touches examples/. Covers which example shows which shape, where a new feature goes, and how every example follows every release."
+description: "Keep the runtime's example models few and current. Use when adding or changing a feature a model author uses, when about to add a workspace under examples/, when bumping the package version for a release, or when reviewing a PR that touches examples/. Covers which example shows which shape, where a new feature goes, how every example follows every release, and which Reactor CLI change a release needs with it."
 ---
 
 # Maintaining the examples
@@ -74,6 +74,35 @@ release, and corrects any the release changed.
 full as `reactor_runtime.<name>`; a changed default or limit, or a bare name,
 only a reading catches.
 
+## A release and the Reactor CLI change together
+
+The Reactor CLI reads and writes the files a model author keeps with a model,
+and it is kept outside this repository. `reactor init` scaffolds a workspace
+(`reactor.yaml`, the starter model, `requirements.txt`) on the runtime version
+the CLI carries as `build.runtime_version`. The CLI does not look up the newest
+release. `reactor build`, `reactor run` and `reactor deploy` read
+`reactor.yaml` and check it against its runtime pin.
+
+A release can therefore need a CLI change. Each release PR decides which of
+these apply, and its description names the CLI change with the reason:
+
+- **New projects should start on the release.** The release fixes a failure
+  that a fresh build of an older release hits, such as a dependency bound that
+  keeps an incompatible pair out of the image, or it ships a feature that the
+  starter model or the public docs teach. The CLI's scaffold pin moves to the
+  release.
+- **The release changes `reactor.yaml` or the authoring surface.** A new block
+  or field, a renamed or removed one, a changed default, or a deprecated form.
+  The CLI must read and check the new form, and its scaffold must write the
+  new form. A breaking change also moves the minimum runtime version the CLI
+  checks a block against. For example, 3.12.0 names the per-session block
+  `model.resources.sessions` and deprecates `model.resources.workers`; the CLI
+  accepts `sessions` only on a pin of 3.12.0 or newer.
+
+Order the two changes so no model author is left between them. The CLI must
+accept a new `reactor.yaml` form by the time PyPI carries the release that
+reads it. The scaffold pin moves only after PyPI carries the release.
+
 ## Review checklist
 
 - A new feature is shown in one example, or the PR says why none fits.
@@ -81,3 +110,4 @@ only a reading catches.
 - No existing command, track, or default of an example changed.
 - A version bump moves every example's pins.
 - A version bump re-reads `port-model-e2e`'s runtime facts.
+- A version bump names the Reactor CLI change it needs, or says it needs none.
