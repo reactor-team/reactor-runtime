@@ -286,6 +286,11 @@ class _Writer:
             record = _BY_CLASS.get(kind)
             if record is None:
                 raise TypeError(_cannot_carry(kind))
+            if record.is_enum and obj.name not in cast("type[enum.Enum]", kind).__members__:
+                raise TypeError(
+                    f"a typed frame cannot carry {kind.__qualname__} value {obj.value!r}: it "
+                    "carries a named member, so send a combined flag as its int value"
+                )
             out.append(_ENUM if record.is_enum else _RECORD)
             out += _U16.pack(len(record.wire_name))
             out += record.wire_name
@@ -469,7 +474,7 @@ class _Reader:
             member, at = self.get(at, depth + 1)
             members = cast("type[enum.Enum]", record.cls).__members__
             if type(member) is not str or member not in members:
-                raise TypedFrameError(f"{member!r} is not a member of {name}")
+                raise TypedFrameError(f"a frame holds a {name} that names none of its members")
             return members[member], at
         (count,) = _U16.unpack_from(self.view, at)
         at += _U16.size
@@ -485,12 +490,12 @@ class _Reader:
         return obj, at
 
 
-def _plain_key(key: Any) -> bool:
+def _plain_key(key: Any, depth: int = 0) -> bool:
     """Whether *key* hashes without running code a frame could choose."""
     kind = type(key)
     if kind is tuple:
-        return all(_plain_key(item) for item in key)
-    return key is None or kind in (bool, int, float, str, bytes)
+        return depth < MAX_DEPTH and all(_plain_key(item, depth + 1) for item in key)
+    return any(kind is plain for plain in (type(None), bool, int, float, str, bytes))
 
 
 def _utf8(view: memoryview, at: int, n: int) -> str:

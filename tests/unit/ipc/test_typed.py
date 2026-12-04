@@ -359,7 +359,7 @@ def test_an_enum_value_that_is_not_a_member_is_refused() -> None:
     frame = _frame(
         bytes([14]) + struct.pack("<H", len(name)) + name + bytes([6]) + struct.pack("<I", 1) + b"x"
     )
-    with pytest.raises(TypedFrameError, match="not a member"):
+    with pytest.raises(TypedFrameError, match="names none of its members"):
         typed.decode(frame, None)
 
 
@@ -407,7 +407,7 @@ def test_an_enum_member_is_read_by_name_and_its_hooks_never_run() -> None:
     frame = _frame(
         bytes([14]) + struct.pack("<H", 12) + b"tests.Hooked" + bytes([3]) + struct.pack("<q", 1)
     )
-    with pytest.raises(TypedFrameError, match="not a member"):
+    with pytest.raises(TypedFrameError, match="names none of its members"):
         typed.decode(frame, None)
 
 
@@ -441,3 +441,56 @@ def test_a_class_registered_under_a_new_name_keeps_only_that_name() -> None:
 def test_a_dict_key_that_is_not_a_plain_value_is_refused(key: object) -> None:
     with pytest.raises(TypeError, match="dict key"):
         typed.encode({key: 1}, None)
+
+
+def test_a_combined_flag_is_refused_at_encode_naming_the_fix() -> None:
+    @payload_type(name="tests.Bits")
+    class Bits(enum.Flag):
+        A = 1
+        B = 2
+
+    assert typed.decode(typed.encode(Bits.B, None), None) is Bits.B
+    with pytest.raises(TypeError, match="send a combined flag as its int value"):
+        typed.encode(Bits.A | Bits.B, None)
+
+
+def test_a_deeply_nested_tuple_key_is_refused_without_recursing_away() -> None:
+    key: tuple = ()
+    for _ in range(600):
+        key = (key,)
+    with pytest.raises(TypeError, match="dict key"):
+        typed.encode({key: 1}, None)
+
+
+def test_a_bad_enum_member_is_refused_without_rendering_the_value() -> None:
+    rendered: list[int] = []
+
+    @payload_type(name="tests.Loud")
+    @dataclass(frozen=True)
+    class Loud:
+        value: int
+
+        def __repr__(self) -> str:
+            rendered.append(self.value)
+            return "Loud"
+
+    name = f"{Mode.__module__}.{Mode.__qualname__}".encode()
+    member = typed.encode(Loud(1), None)[len(typed.MAGIC) + 2 :]
+    frame = _frame(bytes([14]) + struct.pack("<H", len(name)) + name + member)
+    with pytest.raises(TypedFrameError, match="names none of its members"):
+        typed.decode(frame, None)
+    assert rendered == []
+
+
+def test_a_key_whose_type_claims_to_equal_int_is_refused() -> None:
+    class LooksLikeInt(type):
+        def __eq__(cls, other: object) -> bool:
+            return other is int or super().__eq__(other)
+
+        __hash__ = type.__hash__
+
+    class Key(metaclass=LooksLikeInt):
+        pass
+
+    with pytest.raises(TypeError, match="dict key"):
+        typed.encode({Key(): 1}, None)
