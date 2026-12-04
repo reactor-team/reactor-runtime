@@ -6,13 +6,13 @@ server under a directory of its own for that slot. A session's
 :class:`~reactor_runtime.model_server.protocol.Step` and the model server's
 :class:`~reactor_runtime.model_server.protocol.Result` write their arrays into
 a block their sender creates in that directory
-(:class:`~reactor_runtime.ipc.SharedSlot`), and only the small pickled header
-crosses the socket; the other end copies the arrays out
+(:class:`~reactor_runtime.ipc.SharedSlot`), and only the small header crosses
+the socket; the other end copies the arrays out
 (:func:`~reactor_runtime.ipc.unpack`) as soon as it reads the header. The
 arrays a model's ``step()`` receives are its own.
 
 Every other message, a :class:`~reactor_runtime.model_server.protocol.Signal`
-included, is pickled whole into its frame, under the frame limit: a signal
+included, is encoded whole into its frame, under the frame limit: a signal
 carries small values, and large data belongs in a step. That keeps one message
 in a block at a time in each direction, with no acknowledgement. A session
 sends its next step only once the previous one is answered or cancelled, and
@@ -109,15 +109,16 @@ from reactor_runtime.ipc import (
     SharedSlotAllocationFailed,
     SharedSlotLimitExceeded,
     SlotReader,
+    TypedFrameError,
     attach_block,
     create_block,
     default_directory,
     new_prefix,
-    pack,
+    payload_type,
     unlink_blocks,
-    unpack,
 )
 from reactor_runtime.log import get_logger
+from reactor_runtime.model_server import codec as codecs
 from reactor_runtime.model_server.errors import ModelServerUnreachable, PayloadTooLarge
 from reactor_runtime.model_server.link import DEFAULT_FRAME_LIMIT, NoListener, StreamLink
 from reactor_runtime.model_server.protocol import (
@@ -156,6 +157,7 @@ class _LinkReader(SlotReader):
             raise _BlockGoneError(name) from None
 
 
+@payload_type(name="rr.ShmHello")
 @dataclass(frozen=True)
 class ShmHello:
     """The session's first frame: its slot, and the prefix of the blocks it writes."""
@@ -164,6 +166,7 @@ class ShmHello:
     request_prefix: str
 
 
+@payload_type(name="rr.ShmSetup")
 @dataclass(frozen=True)
 class ShmSetup:
     """The model server's answer: the probe it wrote, and the size of a request block.
@@ -179,6 +182,7 @@ class ShmSetup:
     input_bytes: int
 
 
+@payload_type(name="rr.ShmRefused")
 @dataclass(frozen=True)
 class ShmRefused:
     """The model server cannot set the link up for this slot, and why."""
@@ -191,7 +195,8 @@ class ShmLink:
 
     Build one with :meth:`UnixShmTransport.connect` (a session's end) or
     :meth:`UnixShmListener.accept` (the model server's end). The model server's
-    end sets itself up on its first :meth:`receive`.
+    end sets itself up on its first :meth:`receive`. Both ends encode with the
+    transport's codec (:mod:`reactor_runtime.model_server.codec`).
     """
 
     def __init__(
@@ -202,9 +207,11 @@ class ShmLink:
         directory: Path | None,
         server: UnixShmTransport | None = None,
         slot: int | None = None,
+        codec: str = "pickle",
     ) -> None:
         """Hold the stream and the blocks; use the transport to build one."""
         self._stream = stream
+        self._codec = codecs.check_codec(codec)
         self._writer = writer
         self._base_prefix = writer.prefix if writer is not None else None
         self._retired: SharedSlot | None = None
@@ -256,7 +263,7 @@ class ShmLink:
             writer = self._writer
             uses_block = isinstance(message, Step | Result)
             try:
-                header = pack(message, writer if uses_block else None)
+                header = codecs.pack_message(self._codec, message, writer if uses_block else None)
             except SharedSlotLimitExceeded as exc:
                 raise PayloadTooLarge(self._arrays_too_large(exc)) from None
             limit = self._stream.frame_limit
@@ -324,7 +331,7 @@ class ShmLink:
                 with self._read_lock:
                     if self._reader is None:
                         raise Closed("the link is closed")
-                    message = unpack(header, self._reader)
+                    message = codecs.unpack_message(self._codec, header, self._reader)
             except _BlockGoneError as gone:
                 if self._server is not None:
                     logger.debug("skipped a step whose request block is gone", block=gone.name)
@@ -332,6 +339,8 @@ class ShmLink:
                 raise ProtocolError(
                     f"a message names the block {gone.name}, which is gone"
                 ) from None
+            except TypedFrameError as exc:
+                raise ProtocolError(f"a frame does not hold a message: {exc}") from None
             except (OSError, ValueError) as exc:
                 raise ProtocolError(f"a message's arrays cannot be read: {exc}") from None
             except pickle.UnpicklingError as exc:
@@ -441,6 +450,13 @@ class ShmLink:
         )
 
     def _header_too_large(self, message: Any, size: int, limit: int) -> str:
+        if isinstance(message, Step | Result) and self._codec == "typed":
+            what = "request" if isinstance(message, Step) else "result"
+            return (
+                f"a {what}'s values other than its arrays take {size} bytes, above the "
+                f"{limit}-byte frame limit: put large data in numpy arrays, which travel "
+                "through shared memory"
+            )
         if isinstance(message, Step | Result):
             what = "request" if isinstance(message, Step) else "result"
             return (
@@ -455,11 +471,14 @@ class ShmLink:
 
     def _set_up(self) -> None:
         assert self._server is not None
+        data = self._stream.receive_bytes()
         try:
-            hello = pickle.loads(self._stream.receive_bytes())
-        except (Closed, OSError, ProtocolError):
-            raise
+            hello = codecs.loads(self._codec, data)
         except Exception as exc:
+            fix = codecs.mismatch(self._codec, data)
+            if fix is not None:
+                self._stream.send_bytes(codecs.dumps(self._codec, ShmRefused(fix)))
+                raise ProtocolError(fix) from None
             raise ProtocolError(
                 f"a session opened the link with an unreadable frame: {exc!r}"
             ) from None
@@ -475,23 +494,25 @@ class ShmLink:
             or len(prefix) <= len(expected)
         ):
             self._stream.send_bytes(
-                pickle.dumps(
+                codecs.dumps(
+                    self._codec,
                     ShmRefused(
                         f"the session announced an invalid request prefix {prefix!r}: it must "
                         f"be a plain name that starts with {expected!r} and is longer than it"
-                    )
+                    ),
                 )
             )
             raise ProtocolError(f"slot {hello.slot} announced an invalid request prefix")
         directory = self._server.slot_directory(hello.slot)
         if not directory.is_dir():
             self._stream.send_bytes(
-                pickle.dumps(
+                codecs.dumps(
+                    self._codec,
                     ShmRefused(
                         f"slot {hello.slot} has no shared-memory directory at {directory}: mount "
                         "the session's memory-backed volume there in the model server, and at "
                         "the session's shared-memory directory in the session"
-                    )
+                    ),
                 )
             )
             raise ProtocolError(f"slot {hello.slot} has no shared-memory directory")
@@ -525,13 +546,17 @@ class ShmLink:
                 failure = None
         if failure is not None:
             self._stream.send_bytes(
-                pickle.dumps(ShmRefused(f"no shared memory for slot {hello.slot}: {failure}"))
+                codecs.dumps(
+                    self._codec, ShmRefused(f"no shared memory for slot {hello.slot}: {failure}")
+                )
             )
             raise ProtocolError(f"slot {hello.slot} has no room for its blocks") from None
         probe.buf[: len(nonce)] = nonce
         probe.close()
         self._probe = probe.name
-        self._stream.send_bytes(pickle.dumps(ShmSetup(probe.name, nonce, self._server.input_bytes)))
+        self._stream.send_bytes(
+            codecs.dumps(self._codec, ShmSetup(probe.name, nonce, self._server.input_bytes))
+        )
 
     def _drop_probe(self) -> None:
         name, self._probe = self._probe, None
@@ -558,7 +583,9 @@ class UnixShmListener:
         """
         sock, _ = self._sock.accept()
         stream = StreamLink(sock, frame_limit=self._transport.frame_limit)
-        return ShmLink(stream, writer=None, directory=None, server=self._transport)
+        return ShmLink(
+            stream, writer=None, directory=None, server=self._transport, codec=self._transport.codec
+        )
 
     def close(self) -> None:
         """Stop accepting, and remove the socket file if it is still this listener's.
@@ -596,9 +623,15 @@ class UnixShmTransport:
             the same on both ends of a deployment.
         block_prefix: The prefix of every block both ends create; the same
             on both ends of a deployment.
+        codec: How the links encode messages, ``"pickle"`` or ``"typed"``
+            (:mod:`reactor_runtime.model_server.codec`); the same on both ends
+            of a deployment. Ends that differ fail when the link opens:
+            :meth:`connect` raises ``ModelServerUnreachable`` naming the
+            setting.
 
     Raises:
-        ValueError: *slot_directory* has no ``{slot}`` in it.
+        ValueError: *slot_directory* has no ``{slot}`` in it, or *codec* is
+            not a codec.
     """
 
     def __init__(
@@ -610,6 +643,7 @@ class UnixShmTransport:
         output_bytes: int = DEFAULT_SHM_OUTPUT_BYTES,
         frame_limit: int = DEFAULT_FRAME_LIMIT,
         block_prefix: str = DEFAULT_BLOCK_PREFIX,
+        codec: str = "pickle",
     ) -> None:
         if slot_directory is not None and SLOT_PLACEHOLDER not in slot_directory:
             raise ValueError(
@@ -621,6 +655,7 @@ class UnixShmTransport:
         self.output_bytes = output_bytes
         self.frame_limit = frame_limit
         self.block_prefix = block_prefix
+        self.codec = codecs.check_codec(codec)
         self._held: dict[int, ShmLink] = {}
         self._held_lock = threading.Lock()
         self._slot_locks: dict[int, threading.Lock] = {}
@@ -760,7 +795,7 @@ class UnixShmTransport:
             stream.close()
             raise
         sock.settimeout(None)
-        return ShmLink(stream, writer=writer, directory=directory, slot=slot)
+        return ShmLink(stream, writer=writer, directory=directory, slot=slot, codec=self.codec)
 
     def _handshake(
         self,
@@ -771,13 +806,18 @@ class UnixShmTransport:
         deadline: float | None,
     ) -> ShmSetup:
         try:
-            stream.send_bytes(pickle.dumps(ShmHello(slot, prefix)))
-            answer = pickle.loads(stream.receive_bytes(deadline=deadline))
+            stream.send_bytes(codecs.dumps(self.codec, ShmHello(slot, prefix)))
+            data = stream.receive_bytes(deadline=deadline)
         except TimeoutError:
             raise NoListener(_SETUP_LATE) from None
         except (Closed, OSError) as exc:
             raise NoListener(f"the model server closed the link while it opened: {exc}") from None
+        try:
+            answer = codecs.loads(self.codec, data)
         except Exception as exc:
+            fix = codecs.mismatch(self.codec, data)
+            if fix is not None:
+                raise ModelServerUnreachable(fix) from None
             raise ProtocolError(
                 f"the model server answered the link's hello unreadably: {exc!r}"
             ) from None

@@ -12,11 +12,17 @@ they exchange is pickled::
     self.model = ModelClient.connect(on_lost=self.crash)
     frame = self.model.step(Tick(tick=n))
 
+To have the model server build only plain values, numpy arrays and
+registered types from what a session sends, set
+``REACTOR_MODEL_SERVER_CODEC=typed`` on both halves and register each
+dataclass and enum the messages hold with :func:`payload_type`.
+
 The rules of the split are in ``skills/application-model-isolation``. A model
 that does not split is served exactly as before: the runtime does not import
 this package.
 """
 
+from reactor_runtime.ipc.typed import payload_type
 from reactor_runtime.model_server.client import LinkState, ModelClient
 from reactor_runtime.model_server.config import LinkConfig, link_config
 from reactor_runtime.model_server.errors import (
@@ -85,4 +91,5 @@ __all__ = [
     "UnixShmListener",
     "UnixShmTransport",
     "link_config",
+    "payload_type",
 ]

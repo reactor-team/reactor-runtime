@@ -383,6 +383,20 @@ def test_the_process_configuration_needs_the_session_count_and_the_slot_director
     assert server_process_config().socket == "/run/elsewhere/sock"
 
 
+def test_the_process_configuration_reads_the_link_codec(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REACTOR_MAX_SESSIONS", "1")
+    monkeypatch.setenv("REACTOR_SHM_SLOT_DIR", "/run/reactor-shm/s{slot}")
+    monkeypatch.delenv("REACTOR_MODEL_SERVER_CODEC", raising=False)
+    assert server_process_config().codec == "pickle"
+    monkeypatch.setenv("REACTOR_MODEL_SERVER_CODEC", "typed")
+    assert server_process_config().codec == "typed"
+    monkeypatch.setenv("REACTOR_MODEL_SERVER_CODEC", "json")
+    with pytest.raises(
+        SystemExit, match="REACTOR_MODEL_SERVER_CODEC 'json' must be one of pickle, typed"
+    ):
+        server_process_config()
+
+
 # -- end to end -----------------------------------------------------------------------------
 
 

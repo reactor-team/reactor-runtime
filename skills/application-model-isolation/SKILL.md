@@ -499,7 +499,12 @@ six:
   themselves. A CUDA tensor cannot be rebuilt in a session process, which
   holds no GPU, and a callable runs in whichever process calls it.
   `ModelServer[Tick, Frame]` and `ModelClient[Tick, Frame]` name the types
-  for type checkers alone.
+  for type checkers alone. To have the model server build only plain values
+  and registered types from what a session sends, set
+  `REACTOR_MODEL_SERVER_CODEC=typed` on both halves and decorate each
+  dataclass and enum the messages hold with
+  `@reactor_runtime.model_server.payload_type`; the docstring of
+  `reactor_runtime.ipc.typed` lists what crosses.
 - **The application resets its slot.** `@session_started` calls
   `self.model.reset()`, so a session never runs on state the model kept for
   the one before; until it does, `step()` raises `ResetRequired`.
