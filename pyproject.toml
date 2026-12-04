@@ -39,6 +39,11 @@ dependencies = [
     "av>=18.0.0",
     "fastapi>=0.139.0",
     "numpy>=2.1",
+    # FastAPI 0.142.0 and later call opentelemetry._logs.get_logger() with
+    # positional arguments. opentelemetry-api 1.46.0 makes those arguments
+    # keyword-only, so every HTTP request then fails with a TypeError. Remove
+    # this bound when a FastAPI release passes them by keyword.
+    "opentelemetry-api<1.46",
     "prometheus-client>=0.26.0",
     "protobuf>=7.35.1",
     "pyyaml>=6.0.3",
@@ -68,6 +73,7 @@ dev = [
     "reactor-livekit-transport-client==1.2.0.post1",
     "livekit-api>=1.2.2",
     "opencv-python-headless>=4.10",
+    "packaging>=24",
     "pillow>=10.1",
     "psutil>=7.0",
     "pytest",
