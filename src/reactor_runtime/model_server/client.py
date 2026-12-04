@@ -69,8 +69,10 @@ class ModelClient[RequestT, ResultT]:
     every wait it makes is bounded or ended by :meth:`close`.
 
     What :meth:`step` sends and returns, and what :meth:`signal` sends, is
-    pickled as it is. The type parameters are for type checkers alone, and
-    nothing checks them at run time.
+    pickled as it is, or encoded as typed values when the link's codec is
+    ``typed`` (:data:`~reactor_runtime.model_server.config.CODEC_ENV`). The
+    type parameters are for type checkers alone, and nothing checks them at
+    run time.
 
     Every failure is a raise from the call that sees it:
 
@@ -91,8 +93,9 @@ class ModelClient[RequestT, ResultT]:
       the application has reset its slot;
     * :class:`~reactor_runtime.model_server.PayloadTooLarge` for a request, or
       its result, larger than the shared memory ``reactor.yaml`` gives it, and
-      the pickling error for a request that does not pickle (the client stays
-      usable in both cases);
+      the encoding error for a request the link cannot encode, such as one
+      that does not pickle or, with the typed codec, an unregistered
+      dataclass (the client stays usable in both cases);
     * :class:`~reactor_runtime.model_server.ModelServerLost` once the link is lost,
       from every call from then on.
 
@@ -198,7 +201,9 @@ class ModelClient[RequestT, ResultT]:
                 configured connect timeout.
         """
         config = config or link_config()
-        transport = transport or UnixShmTransport(session_directory=config.shm_dir)
+        transport = transport or UnixShmTransport(
+            session_directory=config.shm_dir, codec=config.codec
+        )
         deadline = (
             None if config.connect_timeout is None else time.monotonic() + config.connect_timeout
         )

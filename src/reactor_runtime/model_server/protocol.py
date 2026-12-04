@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from reactor_runtime.distributed.rank import portable_pickle
+from reactor_runtime.ipc.typed import payload_type
 from reactor_runtime.model_server.errors import BatchFailed, ModelServerError
 
 PROTOCOL = 1
@@ -190,6 +191,9 @@ ToSession = Welcome | Refused | Result | Failed | ResetDone
 """A message the model server sends."""
 
 _MESSAGES = (Hello, Step, Cancel, Signal, Reset, Welcome, Refused, Result, Failed, ResetDone)
+
+for _message in _MESSAGES:
+    payload_type(name=f"rr.{_message.__name__}")(_message)
 
 
 def failure(request_id: int, exc: BaseException) -> Failed:

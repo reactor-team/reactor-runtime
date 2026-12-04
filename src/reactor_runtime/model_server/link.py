@@ -13,25 +13,26 @@ All three are protocols a class conforms to by shape, as the runtime's other
 seams are. :class:`StreamLink` is the link over one connected stream socket
 with every array inline, which the link over shared memory builds on.
 
-Both links in this package unpickle what the peer sends, and unpickling can
-run code, so they are for a trusted peer only: the other half of the same
-model, from the same image, over a channel only it can open (a Unix socket
-open to its user alone). They are not for use over a network as they are. A
-link that crosses a network must authenticate its peer as that same model
-(for example with mutual TLS) before any byte is unpickled, or replace the
-encoding of the protocol itself, not only of the link: a failure carries a
-pickled exception, and a request, a result and a signal are whatever objects
-the application and the model exchange.
+Both links in this package take a codec (:mod:`reactor_runtime.model_server.codec`).
+With ``pickle``, the default, each end unpickles what the peer sends, and
+unpickling can run code, so the links are for a trusted peer only: the other
+half of the same model, from the same image, over a channel only it can open
+(a Unix socket open to its user alone). With ``typed``, the model server's end
+builds only plain values, numpy arrays and registered dataclasses from what a
+session sends, and runs no code a session chose. The session's end still
+unpickles a failure's exception, which comes from the model server. Neither
+codec makes a link fit for a network as it is: a link that crosses one must
+also authenticate its peer, for example with mutual TLS.
 """
 
 from __future__ import annotations
 
 import contextlib
-import pickle
 import socket
 import threading
 from typing import Any, Protocol, runtime_checkable
 
+from reactor_runtime.model_server import codec as codecs
 from reactor_runtime.model_server.errors import PayloadTooLarge
 from reactor_runtime.model_server.protocol import (
     Closed,
@@ -138,10 +139,10 @@ class LinkTransport(Protocol):
 
 
 class StreamLink:
-    """A link over one connected stream socket, each message pickled whole, arrays inline.
+    """A link over one connected stream socket, each message encoded whole, arrays inline.
 
-    For a trusted peer only: :meth:`receive` unpickles what the peer sends
-    (see the module docstring).
+    With the ``pickle`` codec, for a trusted peer only: :meth:`receive`
+    unpickles what the peer sends (see the module docstring).
 
     Args:
         sock: The connected socket; the link owns it.
@@ -150,9 +151,21 @@ class StreamLink:
             deployment builds both from the same setting: a frame this end
             refuses to send is never half-written, and a frame the peer would
             refuse is never sent.
+        codec: How :meth:`send` and :meth:`receive` encode a message,
+            ``"pickle"`` or ``"typed"``; the same on both ends.
+
+    Raises:
+        ValueError: *codec* is not a codec.
     """
 
-    def __init__(self, sock: socket.socket, *, frame_limit: int = DEFAULT_FRAME_LIMIT) -> None:
+    def __init__(
+        self,
+        sock: socket.socket,
+        *,
+        frame_limit: int = DEFAULT_FRAME_LIMIT,
+        codec: str = "pickle",
+    ) -> None:
+        self._codec = codecs.check_codec(codec)
         self._sock = sock
         self._frame_limit = frame_limit
         self._send_lock = threading.Lock()
@@ -167,29 +180,30 @@ class StreamLink:
         """Send *message* as one frame. Safe from any thread.
 
         Raises:
-            PayloadTooLarge: The pickled message is longer than the frame
+            PayloadTooLarge: The encoded message is longer than the frame
                 limit; nothing was sent.
             Closed: The link is closed.
             OSError: The connection failed.
-            Exception: Whatever pickling raises for a message that does not
-                pickle; nothing was sent.
+            Exception: Whatever encoding raises for a message the codec does
+                not carry; nothing was sent.
         """
-        self.send_bytes(pickle.dumps(check_message(message), protocol=5))
+        self.send_bytes(codecs.dumps(self._codec, check_message(message)))
 
     def receive(self) -> Any:
         """Block for the next message and return it.
 
         Raises:
             Closed: The peer or this side closed the link.
-            ProtocolError: The frame passes the limit, cannot be unpickled, or
+            ProtocolError: The frame passes the limit, cannot be decoded, or
                 holds no message.
             OSError: The connection failed.
         """
         data = self.receive_bytes()
         try:
-            message = pickle.loads(data)
+            message = codecs.loads(self._codec, data)
         except Exception as exc:
-            raise ProtocolError(f"a frame does not hold a message: {exc!r}") from None
+            fix = codecs.mismatch(self._codec, data)
+            raise ProtocolError(fix or f"a frame does not hold a message: {exc!r}") from None
         return check_message(message)
 
     def send_bytes(self, data: bytes) -> None:

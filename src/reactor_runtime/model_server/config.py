@@ -37,6 +37,20 @@ STEP_TIMEOUT_ENV = "REACTOR_MODEL_SERVER_STEP_TIMEOUT"
 CONNECT_TIMEOUT_ENV = "REACTOR_MODEL_SERVER_CONNECT_TIMEOUT"
 """Seconds ``connect()`` waits for the model server in all; 1800 when unset, ``0`` for no bound."""
 
+CODEC_ENV = "REACTOR_MODEL_SERVER_CODEC"
+"""How the link encodes messages: ``pickle`` when unset, or ``typed``; the same on both halves.
+
+``typed`` carries a message as typed values (:mod:`reactor_runtime.ipc.typed`),
+so the model server runs no code from a session to read its request or
+signal. Every dataclass a request, a result or a signal holds is then
+registered with :func:`~reactor_runtime.model_server.payload_type`. A session
+and a model server that set it differently fail at the link's first exchange,
+naming this variable.
+"""
+
+CODECS = ("pickle", "typed")
+"""The values :data:`CODEC_ENV` takes."""
+
 DEFAULT_STEP_TIMEOUT = 30.0
 DEFAULT_CONNECT_TIMEOUT = 1800.0
 """Long enough for a model server that loads large weights after a restart."""
@@ -55,6 +69,7 @@ class LinkConfig:
             default, or ``None`` for no bound.
         connect_timeout: Seconds ``connect()`` waits for the model server in
             all, or ``None`` for no bound.
+        codec: How the link encodes messages, one of :data:`CODECS`.
     """
 
     socket: str
@@ -62,6 +77,7 @@ class LinkConfig:
     shm_dir: Path | None = None
     step_timeout: float | None = DEFAULT_STEP_TIMEOUT
     connect_timeout: float | None = DEFAULT_CONNECT_TIMEOUT
+    codec: str = "pickle"
 
 
 def link_config() -> LinkConfig:
@@ -69,8 +85,8 @@ def link_config() -> LinkConfig:
 
     Reads :data:`SOCKET_ENV` and :data:`SLOT_ENV`, which a deployment sets on
     every session runtime of a split model, and :data:`SHM_DIR_ENV`,
-    :data:`STEP_TIMEOUT_ENV` and :data:`CONNECT_TIMEOUT_ENV`, which have
-    defaults.
+    :data:`STEP_TIMEOUT_ENV`, :data:`CONNECT_TIMEOUT_ENV` and
+    :data:`CODEC_ENV`, which have defaults.
 
     Raises:
         ValueError: A required variable is unset, or a value is malformed,
@@ -89,7 +105,20 @@ def link_config() -> LinkConfig:
         shm_dir=Path(raw_dir) if raw_dir else None,
         step_timeout=_seconds(STEP_TIMEOUT_ENV, DEFAULT_STEP_TIMEOUT),
         connect_timeout=_seconds(CONNECT_TIMEOUT_ENV, DEFAULT_CONNECT_TIMEOUT),
+        codec=link_codec(),
     )
+
+
+def link_codec() -> str:
+    """Read :data:`CODEC_ENV`: ``"pickle"`` when it is unset.
+
+    Raises:
+        ValueError: It is set to a value not in :data:`CODECS`.
+    """
+    raw = os.getenv(CODEC_ENV, "").strip() or "pickle"
+    if raw not in CODECS:
+        raise ValueError(f"{CODEC_ENV} {raw!r} must be one of {', '.join(CODECS)}")
+    return raw
 
 
 def session_slot(*, required: bool = False) -> int | None:
@@ -162,6 +191,7 @@ class ServerProcessConfig:
         exit_timeout: Seconds the orderly shutdown may take.
         grace_period: Seconds a draining model server gives its running
             requests, futures included, before it fails the ones left.
+        codec: How the links encode messages, one of :data:`CODECS`.
     """
 
     socket: str
@@ -172,6 +202,7 @@ class ServerProcessConfig:
     stuck_after: float = DEFAULT_STUCK_SECONDS
     exit_timeout: float = 10.0
     grace_period: float = DEFAULT_GRACE_SECONDS
+    codec: str = "pickle"
 
 
 def server_process_config() -> ServerProcessConfig:
@@ -179,8 +210,8 @@ def server_process_config() -> ServerProcessConfig:
 
     Reads :data:`MAX_SESSIONS_ENV` and :data:`SLOT_DIR_ENV`, which a deployment
     must set, and :data:`SOCKET_ENV`, ``HOST``, :data:`HEALTH_PORT_ENV`,
-    :data:`STUCK_ENV`, ``EXIT_TIMEOUT_SECONDS`` and ``SIGTERM_GRACE_PERIOD``,
-    which have defaults.
+    :data:`STUCK_ENV`, ``EXIT_TIMEOUT_SECONDS``, ``SIGTERM_GRACE_PERIOD`` and
+    :data:`CODEC_ENV`, which have defaults.
 
     Raises:
         SystemExit: A required variable is unset, or a value is malformed,
@@ -198,6 +229,10 @@ def server_process_config() -> ServerProcessConfig:
             "{slot} in it, such as /run/reactor-shm/s{slot}"
         )
     stuck_after = duration_env(STUCK_ENV, DEFAULT_STUCK_SECONDS)
+    try:
+        codec = link_codec()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     if stuck_after <= 0:
         raise SystemExit(f"{STUCK_ENV} must be above 0")
     return ServerProcessConfig(
@@ -209,4 +244,5 @@ def server_process_config() -> ServerProcessConfig:
         stuck_after=stuck_after,
         exit_timeout=duration_env("EXIT_TIMEOUT_SECONDS", 10.0),
         grace_period=duration_env("SIGTERM_GRACE_PERIOD", DEFAULT_GRACE_SECONDS),
+        codec=codec,
     )

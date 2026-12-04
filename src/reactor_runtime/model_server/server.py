@@ -153,12 +153,16 @@ class ModelServer[RequestT, ResultT]:
     step, so a model that runs one request per step keeps ``max_batch`` at 1
     and serves its sessions in turn.
 
-    What crosses between the halves is pickled, so a request, a result and a
-    signal can be any value pickle takes. Plain data, such as frozen
-    dataclasses of numbers, strings and numpy arrays, is the convention: the
-    session processes hold no GPU, so a CUDA tensor cannot be rebuilt there,
-    and a callable runs in whichever process calls it. The type parameters
-    are for type checkers alone; nothing checks them at run time.
+    What crosses between the halves is pickled by default, so a request, a
+    result and a signal can be any value pickle takes. Plain data, such as
+    frozen dataclasses of numbers, strings and numpy arrays, is the
+    convention: the session processes hold no GPU, so a CUDA tensor cannot be
+    rebuilt there, and a callable runs in whichever process calls it. With
+    ``REACTOR_MODEL_SERVER_CODEC=typed`` on both halves, the link carries only
+    plain values, numpy arrays and the dataclasses and enums registered with
+    :func:`~reactor_runtime.model_server.payload_type`, and the model server
+    runs no code a session sends (:mod:`reactor_runtime.ipc.typed`). The type
+    parameters are for type checkers alone; nothing checks them at run time.
 
     Class attributes:
         batch_window: Seconds to wait for a batch to fill;
