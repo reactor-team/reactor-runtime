@@ -20,7 +20,7 @@ version = "1.20261118.21"
 
 [project]
 name = "reactor-runtime"
-version = "3.12.0"
+version = "3.12.1"
 description = "A Python framework for building real-time, interactive video models"
 readme = "README.md"
 license = "Apache-2.0"
@@ -39,6 +39,34 @@ dependencies = [
     "av>=18.0.0",
     "fastapi>=0.139.0",
     "numpy>=2.1",
+    # The runtime does not use OpenTelemetry directly. FastAPI 0.142.0 and
+    # later require opentelemetry-api for their built-in telemetry, and the
+    # pair below is incompatible.
+    #
+    # With FastAPI 0.142.0 to 0.165.1 and opentelemetry-api 1.46.0, every HTTP
+    # request fails in FastAPI's telemetry middleware, health checks included:
+    #
+    #   TypeError: get_logger() takes 1 positional argument but 3 positional
+    #   arguments (and 1 keyword-only argument) were given
+    #
+    # Two facts cause the failure. Both must change before the bound can go:
+    # - In opentelemetry-api 1.46.0, get_logger() accepts only `name` by
+    #   position. FastAPI passes the version and the logger provider by
+    #   position as well.
+    # - In opentelemetry-api 1.46.0, the default logger provider lives in
+    #   opentelemetry.logs._internal. FastAPI recognizes only the class in
+    #   opentelemetry._logs._internal as unconfigured. It therefore treats the
+    #   default as configured and calls get_logger() even when no OpenTelemetry
+    #   SDK is set up.
+    #
+    # Upstream reports: https://github.com/fastapi/fastapi/discussions/16870
+    # and https://github.com/open-telemetry/opentelemetry-python/issues/6017.
+    #
+    # When a FastAPI release fixes both, remove this bound and raise the fastapi
+    # lower bound to that release. A test in tests/unit/test_package.py fails
+    # while these requirements admit fastapi 0.165.1 with opentelemetry-api
+    # 1.46.0.
+    "opentelemetry-api<1.46",
     "prometheus-client>=0.26.0",
     "protobuf>=7.35.1",
     "pyyaml>=6.0.3",
@@ -68,6 +96,7 @@ dev = [
     "reactor-livekit-transport-client==1.2.0.post1",
     "livekit-api>=1.2.2",
     "opencv-python-headless>=4.10",
+    "packaging>=24",
     "pillow>=10.1",
     "psutil>=7.0",
     "pytest",
