@@ -91,3 +91,17 @@ def mismatch(codec: str, data: bytes) -> str | None:
         f"this end encodes the link with {codec} and its peer with {other}: set {CODEC_ENV} "
         "to the same value on the model server and on every session runtime"
     )
+
+
+def unreadable_hello(codec: str, data: bytes, error: str) -> str:
+    """Say how to fix a first frame that *codec* cannot read as a hello.
+
+    The peer may use the other codec (:func:`mismatch`), another value of the
+    same setting, or another runtime version, whose hello this end does not
+    know.
+    """
+    return mismatch(codec, data) or (
+        f"the model server cannot read the session's hello ({error}): set {CODEC_ENV} "
+        "to the same value, and run the same runtime version, on the model server and on "
+        "every session runtime"
+    )

@@ -475,15 +475,15 @@ class ShmLink:
         try:
             hello = codecs.loads(self._codec, data)
         except Exception as exc:
-            fix = codecs.mismatch(self._codec, data)
-            if fix is not None:
-                self._stream.send_bytes(codecs.dumps(self._codec, ShmRefused(fix)))
-                raise ProtocolError(fix) from None
-            raise ProtocolError(
-                f"a session opened the link with an unreadable frame: {exc!r}"
-            ) from None
+            fix = codecs.unreadable_hello(self._codec, data, f"{type(exc).__name__}: {exc}")
+            self._stream.send_bytes(codecs.dumps(self._codec, ShmRefused(fix)))
+            raise ProtocolError(fix) from None
         if not isinstance(hello, ShmHello) or type(hello.slot) is not int or hello.slot < 0:
-            raise ProtocolError("a session opened the link without a valid ShmHello")
+            fix = codecs.unreadable_hello(
+                self._codec, data, f"a {type(hello).__name__} that is not a valid ShmHello"
+            )
+            self._stream.send_bytes(codecs.dumps(self._codec, ShmRefused(fix)))
+            raise ProtocolError(fix)
         expected = self._server.request_prefix(hello.slot)
         prefix = hello.request_prefix
         if (

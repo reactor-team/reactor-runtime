@@ -5,6 +5,8 @@ from __future__ import annotations
 import pickle
 import socket
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -248,6 +250,39 @@ def test_a_typed_server_reads_a_typed_hello_with_a_bad_prefix_as_a_refusal(root:
         answer = typed.decode(stream.receive_bytes(), None)
         assert isinstance(answer, ShmRefused)
         assert "invalid request prefix" in answer.reason
+    finally:
+        stream.close()
+        server.close()
+
+
+def _unknown_record() -> bytes:
+    """A typed frame of a record no process registered, as a newer runtime's hello is."""
+    frame = typed.encode(Stop("r"), None)
+    assert frame.count(b"Stop") == 1
+    return frame.replace(b"Stop", b"Stup")
+
+
+@pytest.mark.parametrize(
+    ("frame", "named"),
+    [(_unknown_record, "did not register"), (lambda: typed.encode(Stop("r"), None), "Stop")],
+    ids=["unknown type", "not a hello"],
+)
+def test_a_typed_hello_the_server_cannot_read_is_refused_naming_the_setting(
+    root: Path, frame: Callable[[], bytes], named: str
+) -> None:
+    server = _Server(root, "typed")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(server.address)
+    stream = StreamLink(sock)
+    try:
+        stream.send_bytes(frame())
+        answer = typed.decode(stream.receive_bytes(deadline=time.monotonic() + 5), None)
+        _wait_for(lambda: server.raised)
+        assert isinstance(answer, ShmRefused)
+        assert "REACTOR_MODEL_SERVER_CODEC" in answer.reason
+        assert "same runtime version" in answer.reason
+        assert named in answer.reason
+        assert [type(exc) for exc in server.raised] == [ProtocolError]
     finally:
         stream.close()
         server.close()
