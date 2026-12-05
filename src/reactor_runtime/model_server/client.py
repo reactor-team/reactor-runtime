@@ -276,11 +276,17 @@ class ModelClient[RequestT, ResultT]:
                 the environment.
 
         Returns:
-            What the model's ``step()`` returned for this request, whose arrays
-            are its own.
+            What the model's ``step()`` returned for this request. With
+            ``pickle`` or ``typed``, its arrays are its own. With
+            ``typed-lease``, its non-empty arrays are read-only and over the model
+            server's memory: keep one past the next step only as
+            ``np.array(x)``, or size the output block for it.
 
         Raises:
             ValueError: *timeout* is negative; nothing is sent.
+            BlockFull: With ``typed-lease``, the model server's output block
+                had no free space for this result within 2 seconds, because
+                arrays of earlier results are not released yet. The link goes on.
         """
         wait = self._wait(timeout)
         with self._call_lock:
@@ -422,6 +428,9 @@ class ModelClient[RequestT, ResultT]:
                         if message.request_id == self._waiting:
                             self._replies[message.request_id] = message
                             self._cond.notify_all()
+                # Holding the last message while the next receive blocks would
+                # keep a leased result's spans after its caller dropped it.
+                message = None
         except Exception as exc:
             if self._state is not LinkState.CLOSED:
                 reason = f"{reason}: {exc}" if str(exc) else reason

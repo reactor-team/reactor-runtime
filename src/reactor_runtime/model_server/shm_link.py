@@ -7,14 +7,16 @@ server under a directory of its own for that slot. A session's
 :class:`~reactor_runtime.model_server.protocol.Result` write their arrays into
 a block their sender creates in that directory
 (:class:`~reactor_runtime.ipc.SharedSlot`), and only the small header crosses
-the socket; the other end copies the arrays out
-(:func:`~reactor_runtime.ipc.unpack`) as soon as it reads the header. The
-arrays a model's ``step()`` receives are its own.
+the socket; the model server copies a step's arrays out
+(:func:`~reactor_runtime.ipc.unpack`) as soon as it reads the header, so the
+arrays a model's ``step()`` receives are its own. The session copies a
+result's arrays out the same way, except with ``typed-lease`` (below).
 
 Every other message, a :class:`~reactor_runtime.model_server.protocol.Signal`
 included, is encoded whole into its frame, under the frame limit: a signal
 carries small values, and large data belongs in a step. That keeps one message
-in a block at a time in each direction, with no acknowledgement. A session
+in a block at a time in each direction, with no acknowledgement, except for
+results with ``typed-lease``. A session
 sends its next step only once the previous one is answered or cancelled, and
 a session has one request at a time on the model server, so a result is
 written only after the previous one was sent; the one overlap, a late result
@@ -58,7 +60,37 @@ long step finds its slot's directory empty. The setup probe below is gone
 before the session allocates its first request block. A slot's directory
 therefore holds at most two request blocks and one output block, in whole
 64 KiB pages: :func:`~reactor_runtime.core.shm_slot_bytes`, the size a
-deployment gives each slot's volume.
+deployment gives each slot's volume, while the session holds no leased array
+from an earlier link (below).
+
+Leased results. With ``typed-lease``, the session does not copy a result's
+arrays. It gets read-only arrays over the model server's output block. The
+model server splits that block into spans, one per array, and writes a span
+again only after the session released it. The session holds a span while the
+array or any view of it is alive. When the last one is gone, the session
+sends a release at once.
+
+A result whose arrays do not fit the whole block is refused with
+:class:`~reactor_runtime.model_server.PayloadTooLarge`, as in every mode. A
+result that fits, but finds too little free space within 2 seconds, fails with
+:class:`~reactor_runtime.model_server.BlockFull`. The request fails alone, and
+the link goes on. An application that keeps results holds that space: size
+``model.resources.sessions.shared_memory.output`` for the results it keeps
+plus one, and allow for gaps: kept arrays can split the free space, and a
+result needs one free range per array. Keeping a copy, ``np.array(x)``, avoids
+both. A leased array is read-only: an in-place operation on a tensor made from
+one with ``torch.from_numpy`` writes into memory the process cannot write, and
+ends the process. Copy it first.
+
+When the session's link closes, an array it still holds stays readable, and
+its memory stays in use in the slot's volume until the array is gone; that
+link's output block then counts on top of the size above. The session's
+releases reach the model server on the same reader as its signals: a model's
+``signal()`` that does not return at once delays them, and a result waiting
+for space can then fail with ``BlockFull``.
+
+Requests do not change: the model server copies them, and a cancel moves the
+session to a new request block as above.
 
 Each end reports how much of its block a model uses, so an author can size the
 blocks from a real run. A link serves one session after another, each opened
@@ -95,6 +127,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import pickle
+import queue
 import secrets
 import socket
 import threading
@@ -115,11 +148,13 @@ from reactor_runtime.ipc import (
     default_directory,
     new_prefix,
     payload_type,
+    typed,
     unlink_blocks,
 )
+from reactor_runtime.ipc.lease import LeaseReader, Spans, SpansClosed, SpansFull, aligned
 from reactor_runtime.log import get_logger
 from reactor_runtime.model_server import codec as codecs
-from reactor_runtime.model_server.errors import ModelServerUnreachable, PayloadTooLarge
+from reactor_runtime.model_server.errors import BlockFull, ModelServerUnreachable, PayloadTooLarge
 from reactor_runtime.model_server.link import DEFAULT_FRAME_LIMIT, NoListener, StreamLink
 from reactor_runtime.model_server.protocol import (
     Cancel,
@@ -157,6 +192,16 @@ class _LinkReader(SlotReader):
             raise _BlockGoneError(name) from None
 
 
+class _LeaseLinkReader(LeaseReader):
+    """The session's reader in ``typed-lease`` mode: it also builds leased arrays."""
+
+    def attach(self, name: str) -> None:
+        try:
+            super().attach(name)
+        except FileNotFoundError:
+            raise _BlockGoneError(name) from None
+
+
 @payload_type(name="rr.ShmHello")
 @dataclass(frozen=True)
 class ShmHello:
@@ -164,6 +209,40 @@ class ShmHello:
 
     slot: int
     request_prefix: str
+
+
+@payload_type(name="rr.ShmLeaseHello")
+@dataclass(frozen=True)
+class ShmLeaseHello:
+    """The first frame of a session in ``typed-lease`` mode, with the fields of :class:`ShmHello`.
+
+    A type of its own, so that a model server in another mode refuses it,
+    naming the setting, and neither hello changes shape.
+    """
+
+    slot: int
+    request_prefix: str
+
+
+@payload_type(name="rr.Release")
+@dataclass(frozen=True)
+class Release:
+    """Hold ids whose leased arrays the session dropped, with every view of them."""
+
+    holds: tuple[int, ...]
+
+
+LEASE_WAIT = 2.0
+"""Seconds a result waits for free spans in its output block before it fails with ``BlockFull``."""
+
+RELEASE_BATCH = 512
+"""The most hold ids one release frame names; more wait for the next frame."""
+
+_RELEASE_ID_BYTES = 14
+"""The most bytes one hold id takes in a typed release frame, for any 64-bit id."""
+
+_RELEASE_HEAD_BYTES = 128
+"""More than the bytes a typed release frame takes besides its hold ids."""
 
 
 @payload_type(name="rr.ShmSetup")
@@ -217,7 +296,18 @@ class ShmLink:
         self._retired: SharedSlot | None = None
         self._rotations = 0
         self._directory = directory
-        self._reader = _LinkReader(directory) if directory is not None else None
+        self._lease = self._codec == "typed-lease"
+        self._spans: Spans | None = None
+        self._releases: queue.SimpleQueue[int | None] = queue.SimpleQueue()
+        self._reader: SlotReader | None = None
+        if directory is not None:
+            if self._lease and server is None:
+                self._reader = _LeaseLinkReader(directory, self._queue_release)
+                threading.Thread(
+                    target=self._send_releases, name="model-link-releases", daemon=True
+                ).start()
+            else:
+                self._reader = _LinkReader(directory)
         self._server = server
         self._peer_prefix: str | None = None
         self._probe: str | None = None
@@ -248,6 +338,9 @@ class ShmLink:
             PayloadTooLarge: The message's arrays do not fit this end's block,
                 or its header passes the frame limit. Nothing was sent, and the
                 link goes on.
+            BlockFull: With ``typed-lease``, a result found too little free
+                space in the output block: the session has not released
+                enough earlier spans. Nothing was sent, and the link goes on.
             SharedSlotAllocationFailed: A cancel's replacement block cannot be
                 allocated; the cancel was not sent, and the link keeps its
                 block.
@@ -255,6 +348,9 @@ class ShmLink:
             OSError: The connection failed.
         """
         check_message(message)
+        if self._spans is not None and isinstance(message, Result):
+            self._send_leased(message)
+            return
         with self._lock:
             if self._writer is None:
                 raise Closed(
@@ -278,6 +374,107 @@ class ShmLink:
             elif isinstance(message, Reset):
                 self._next_session(message, writer.capacity)
 
+    def _send_leased(self, message: Result) -> None:
+        """Send a result with its arrays in leased spans; see "Leased results" above.
+
+        The spans are reserved outside ``_lock``, so a Reset this end reads
+        meanwhile, and the release behind it, are never kept waiting.
+        """
+        spans = self._spans
+        assert spans is not None
+        leasing = typed.prepare(message)
+        lengths = leasing.lengths
+        if not spans.fits(lengths):
+            needed = sum(aligned(n) for n in lengths)
+            exceeded = SharedSlotLimitExceeded(needed, spans.size)
+            raise PayloadTooLarge(self._arrays_too_large(exceeded))
+        writer = self._writer
+        if writer is None:
+            raise Closed("the link is closed")
+        size, limit = leasing.size(writer.name), self._stream.frame_limit
+        if size > limit:
+            raise PayloadTooLarge(self._header_too_large(message, size, limit))
+        started = time.monotonic()
+        try:
+            holds = spans.reserve(lengths, started + LEASE_WAIT)
+        except SpansClosed:
+            raise Closed("the link is closed") from None
+        except SpansFull:
+            held, held_bytes = spans.held, spans.held_bytes
+            logger.warning(
+                "a result found no free space in its output block",
+                slot=self._slot,
+                needed_bytes=sum(lengths),
+                held_spans=held,
+                held_bytes=held_bytes,
+                waited_s=round(time.monotonic() - started, 3),
+            )
+            raise BlockFull(
+                f"the model server's output block had no free space for a result of "
+                f"{sum(lengths)} bytes within {LEASE_WAIT:g} s: the session holds {held} arrays "
+                f"of earlier results ({held_bytes} bytes). Keep a copy, np.array(x), of what it "
+                "keeps, or raise model.resources.sessions.shared_memory.output in reactor.yaml"
+            ) from None
+        sent = False
+        try:
+            with self._lock:
+                writer = self._writer
+                if writer is None:
+                    raise Closed("the link is closed")
+                self._stream.send_bytes(leasing.finish(writer.name, writer.buffer, holds))
+                sent = True
+                self._record_use(sum(aligned(n) for n in lengths), writer.capacity)
+        finally:
+            if not sent:
+                for hold, _ in holds:
+                    spans.release(hold)
+
+    def _apply_release(self, message: Release) -> None:
+        """Free the spans the session released; any hold it does not have breaks the protocol."""
+        spans = self._spans
+        holds = message.holds
+        if spans is None or type(holds) is not tuple:
+            raise ProtocolError("a release on a link that leases nothing, or with no hold ids")
+        for hold in holds:
+            if type(hold) is not int:
+                raise ProtocolError(f"the session released a {type(hold).__name__}, not a hold id")
+        if not spans.release_all(holds):
+            raise ProtocolError(
+                f"the session released {len(holds)} hold ids, one of them not held or repeated"
+            )
+
+    def _queue_release(self, hold: int) -> None:
+        """Hand a released hold id to the sender. Runs in a finalizer: never blocks."""
+        if not self._released:
+            self._releases.put(hold)
+
+    def _send_releases(self) -> None:
+        """Send each released hold id at once, until the link closes; never waits for a span."""
+        room = (self._stream.frame_limit - _RELEASE_HEAD_BYTES) // _RELEASE_ID_BYTES
+        batch = max(1, min(RELEASE_BATCH, room))
+        while True:
+            hold = self._releases.get()
+            holds: list[int] = []
+            while hold is not None:
+                holds.append(hold)
+                if len(holds) >= batch:
+                    break
+                try:
+                    hold = self._releases.get_nowait()
+                except queue.Empty:
+                    break
+            if holds:
+                try:
+                    self._stream.send_bytes(codecs.dumps(self._codec, Release(tuple(holds))))
+                except Closed:
+                    return
+                except Exception:
+                    logger.exception("could not send a release; closing the link", slot=self._slot)
+                    self._stream.close()
+                    return
+            if hold is None:
+                return
+
     def _send_cancel(self, header: bytes) -> None:
         writer = self._writer
         assert writer is not None
@@ -300,6 +497,10 @@ class ShmLink:
 
     def receive(self) -> Any:
         """Block for the next message, its arrays copied out of the peer's block.
+
+        With ``typed-lease``, a result's arrays on the session's end are
+        read-only and over the model server's block instead (see "Leased
+        results" above).
 
         On the model server's end, a step whose block the session already
         released is skipped: the session releases a request block only after
@@ -345,6 +546,11 @@ class ShmLink:
                 raise ProtocolError(f"a message's arrays cannot be read: {exc}") from None
             except pickle.UnpicklingError as exc:
                 raise ProtocolError(f"a frame does not hold a message: {exc}") from None
+            if isinstance(message, Release):
+                if self._server is None:
+                    raise ProtocolError("the model server sent a release")
+                self._apply_release(message)
+                continue
             message = check_message(message)
             if self._server is not None and isinstance(message, Reset):
                 with self._lock:
@@ -373,12 +579,24 @@ class ShmLink:
             writer, self._writer = self._writer, None
             retired, self._retired = self._retired, None
             self._released = True
+        if self._spans is not None:
+            self._spans.close()
+        self._releases.put(None)
         capacity = writer.capacity if writer is not None else 0
         for block in (writer, retired):
             if block is not None:
                 block.close()
         with self._read_lock:
             reader, self._reader = self._reader, None
+        count, held_bytes = reader.live if isinstance(reader, LeaseReader) else (0, 0)
+        if count:
+            logger.warning(
+                "the link closed while the session holds leased arrays; their memory stays in "
+                "use until they are gone",
+                slot=self._slot,
+                arrays=count,
+                held_bytes=held_bytes,
+            )
         if reader is not None:
             reader.close()
         if self._probe is not None:
@@ -450,7 +668,7 @@ class ShmLink:
         )
 
     def _header_too_large(self, message: Any, size: int, limit: int) -> str:
-        if isinstance(message, Step | Result) and self._codec == "typed":
+        if isinstance(message, Step | Result) and codecs.is_typed(self._codec):
             what = "request" if isinstance(message, Step) else "result"
             return (
                 f"a {what}'s values other than its arrays take {size} bytes, above the "
@@ -478,7 +696,13 @@ class ShmLink:
             fix = codecs.unreadable_hello(self._codec, data, f"{type(exc).__name__}: {exc}")
             self._stream.send_bytes(codecs.dumps(self._codec, ShmRefused(fix)))
             raise ProtocolError(fix) from None
-        if not isinstance(hello, ShmHello) or type(hello.slot) is not int or hello.slot < 0:
+        expected_hello = ShmLeaseHello if self._lease else ShmHello
+        if isinstance(hello, ShmHello | ShmLeaseHello) and type(hello) is not expected_hello:
+            peer = "typed-lease" if isinstance(hello, ShmLeaseHello) else "typed"
+            fix = codecs.differ(self._codec, peer)
+            self._stream.send_bytes(codecs.dumps(self._codec, ShmRefused(fix)))
+            raise ProtocolError(fix)
+        if not isinstance(hello, expected_hello) or type(hello.slot) is not int or hello.slot < 0:
             fix = codecs.unreadable_hello(
                 self._codec, data, f"a {type(hello).__name__} that is not a valid ShmHello"
             )
@@ -554,6 +778,9 @@ class ShmLink:
         probe.buf[: len(nonce)] = nonce
         probe.close()
         self._probe = probe.name
+        if self._lease:
+            assert self._writer is not None
+            self._spans = Spans(self._writer.capacity)
         self._stream.send_bytes(
             codecs.dumps(self._codec, ShmSetup(probe.name, nonce, self._server.input_bytes))
         )
@@ -623,7 +850,7 @@ class UnixShmTransport:
             the same on both ends of a deployment.
         block_prefix: The prefix of every block both ends create; the same
             on both ends of a deployment.
-        codec: How the links encode messages, ``"pickle"`` or ``"typed"``
+        codec: How the links encode messages, ``"pickle"``, ``"typed"`` or ``"typed-lease"``
             (:mod:`reactor_runtime.model_server.codec`); the same on both ends
             of a deployment. Ends that differ fail when the link opens:
             :meth:`connect` raises ``ModelServerUnreachable`` naming the
@@ -806,7 +1033,8 @@ class UnixShmTransport:
         deadline: float | None,
     ) -> ShmSetup:
         try:
-            stream.send_bytes(codecs.dumps(self.codec, ShmHello(slot, prefix)))
+            hello = ShmLeaseHello if self.codec == "typed-lease" else ShmHello
+            stream.send_bytes(codecs.dumps(self.codec, hello(slot, prefix)))
             data = stream.receive_bytes(deadline=deadline)
         except TimeoutError:
             raise NoListener(_SETUP_LATE) from None

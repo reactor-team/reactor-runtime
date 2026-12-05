@@ -8,7 +8,11 @@ from echo_model import EchoInput, EchoResult
 from tracked_echo import TrackedEcho
 
 from reactor_runtime import session_started
-from reactor_runtime.model_server import ModelClient
+from reactor_runtime.model_server import ModelClient, payload_type
+
+# A typed codec carries only registered types; echo_model imports no runtime.
+payload_type(EchoInput)
+payload_type(EchoResult)
 
 
 class _RemoteEngine:
