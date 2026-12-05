@@ -39,10 +39,18 @@ DESCRIPTION = (
     "model server lasts the whole run, so what the churn checks must not grow with it. "
     "It runs twice: the model returns each result from step(), then returns a future "
     "that a completion thread resolves. After each cycle the model server's probe must "
-    "report zero retained requests."
+    "report zero retained requests, and, with typed-lease, fewer held result spans than "
+    "one burst."
 )
 
 ANSWER_MODES = ("immediate", "future")
+
+HELD_SPANS_LIMIT = int(os.environ.get("ENDURANCE_BURST", "30"))
+"""With ``typed-lease``, the most result spans a settled model server may hold.
+
+Echo keeps each result's frame until it has a burst of them, so up to one
+burst less one stays held between cycles; more is a leak.
+"""
 
 
 def _returns_futures() -> bool:
@@ -62,10 +70,13 @@ class _SharedRuntime(RuntimeProcess):
             with urllib.request.urlopen(
                 f"http://127.0.0.1:{self.model_server_port}/_endurance/model_server", timeout=5
             ) as response:
-                pending = json.load(response)["pending_requests"]
-            if pending == 0:
+                body = json.load(response)
+            pending, held = body["pending_requests"], body["held_spans"]
+            if pending == 0 and held < HELD_SPANS_LIMIT:
                 return reading, released
-            assert time.monotonic() < deadline, f"model server retained {pending} requests"
+            assert time.monotonic() < deadline, (
+                f"model server retained {pending} requests and {held} result spans"
+            )
             time.sleep(0.1)
 
 

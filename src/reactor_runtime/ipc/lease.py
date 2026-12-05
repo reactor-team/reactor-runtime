@@ -98,11 +98,18 @@ class Spans:
 
     def release(self, hold: int) -> bool:
         """Free the span of *hold*; return ``False`` for an id that is not held."""
+        return self.release_all((hold,))
+
+    def release_all(self, holds: Sequence[int]) -> bool:
+        """Free the spans of *holds*, all or none; return ``False`` if one is not held or repeats.
+
+        A reservation that waits sees either every span free or none of them.
+        """
         with self._cond:
-            span = self._held.pop(hold, None)
-            if span is None:
+            if len(set(holds)) != len(holds) or not all(h in self._held for h in holds):
                 return False
-            self._free.append(span)
+            for hold in holds:
+                self._free.append(self._held.pop(hold))
             self._merge()
             self._cond.notify_all()
             return True
@@ -165,7 +172,8 @@ def leased_array(
     make it or any view of it writable. Every view keeps the first array
     alive, and *on_release* runs when that one dies: on whichever thread drops
     the last reference, or in the garbage collector. It must not block, and
-    must hold no reference to the array.
+    must hold no reference to the array. It does not run at interpreter exit
+    for an array that is still alive: an exit handler can still read it.
 
     Raises:
         ValueError: *view* is writable or empty, or *shape* and *dtype* do not
@@ -176,7 +184,7 @@ def leased_array(
     if not len(view) or int(np.prod(shape)) * dtype.itemsize != len(view):
         raise ValueError("a leased array's shape does not match its span")
     root = np.frombuffer(view, dtype=dtype)
-    weakref.finalize(root, on_release)
+    weakref.finalize(root, on_release).atexit = False
     return root.reshape(shape)
 
 
@@ -194,7 +202,9 @@ class LeaseReader(SlotReader):
         self._on_release = on_release
         self._last_hold = 0
         self._live: dict[int, int] = {}
-        self._lock = threading.Lock()
+        # Reentrant: a collection that runs while this thread holds the lock can
+        # run a leased array's release on this thread.
+        self._lock = threading.RLock()
 
     def lease(
         self, offset: int, nbytes: int, dtype: np.dtype, shape: tuple[int, ...], hold: int
@@ -217,9 +227,11 @@ class LeaseReader(SlotReader):
             if hold <= self._last_hold:
                 raise ValueError(f"hold id {hold} does not rise above {self._last_hold}")
             self._last_hold = hold
-            self._live[hold] = nbytes
         view = self._block.buf[offset : offset + nbytes]
-        return leased_array(view, dtype, shape, functools.partial(self._released, hold))
+        array = leased_array(view, dtype, shape, functools.partial(self._released, hold))
+        with self._lock:
+            self._live[hold] = nbytes
+        return array
 
     @property
     def live(self) -> tuple[int, int]:

@@ -93,8 +93,9 @@ class PayloadTooLarge(ValueError):  # noqa: N818 (named for the event a caller c
 class BlockFull(RuntimeError):  # noqa: N818 (named for the state a caller catches)
     """The model server's output block had no free space for a result within 2 seconds.
 
-    Only with ``typed-lease``. The session still holds arrays of earlier
-    results. The request fails alone, and the link goes on. Keep a copy of a
+    Only with ``typed-lease``. The session has not released enough arrays of
+    earlier results: it still holds them, or their releases had not arrived.
+    The request fails alone, and the link goes on. Keep a copy of a
     result, ``np.array(x)``, instead of the result, or raise
     ``model.resources.sessions.shared_memory.output`` in ``reactor.yaml``.
     """

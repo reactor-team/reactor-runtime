@@ -18,5 +18,5 @@ async def test_probe_route_uses_the_worker_request_count() -> None:
     ) as client:
         response = await client.get("/_endurance/model_server")
         assert response.status_code == 200
-        assert response.json() == {"pending_requests": 0}
+        assert response.json() == {"pending_requests": 0, "held_spans": 0}
         assert (await client.get("/health")).json()["state"] == "available"

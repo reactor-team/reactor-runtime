@@ -278,7 +278,7 @@ class ModelClient[RequestT, ResultT]:
         Returns:
             What the model's ``step()`` returned for this request. With
             ``pickle`` or ``typed``, its arrays are its own. With
-            ``typed-lease``, its arrays are read-only and over the model
+            ``typed-lease``, its non-empty arrays are read-only and over the model
             server's memory: keep one past the next step only as
             ``np.array(x)``, or size the output block for it.
 
@@ -286,7 +286,7 @@ class ModelClient[RequestT, ResultT]:
             ValueError: *timeout* is negative; nothing is sent.
             BlockFull: With ``typed-lease``, the model server's output block
                 had no free space for this result within 2 seconds, because
-                earlier results are still held. The link goes on.
+                arrays of earlier results are not released yet. The link goes on.
         """
         wait = self._wait(timeout)
         with self._call_lock:

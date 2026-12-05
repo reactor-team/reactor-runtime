@@ -39,22 +39,23 @@ class Out:
     extra: np.ndarray | None = None
 
 
-def _transport(root: Path, codec: str, size: int) -> UnixShmTransport:
+def _transport(root: Path, codec: str, size: int, frame_limit: int = 1 << 20) -> UnixShmTransport:
     return UnixShmTransport(
         slot_directory=str(root / "s{slot}"),
         session_directory=root / "s0",
         input_bytes=size,
         output_bytes=size,
         codec=codec,
+        frame_limit=frame_limit,
     )
 
 
 class _Server:
     """A model server end that accepts one link and receives on a thread, applying releases."""
 
-    def __init__(self, root: Path, codec: str, size: int) -> None:
+    def __init__(self, root: Path, codec: str, size: int, frame_limit: int = 1 << 20) -> None:
         self.address = str(root / "sock")
-        self.listener = _transport(root, codec, size).listen(self.address)
+        self.listener = _transport(root, codec, size, frame_limit).listen(self.address)
         self.received: list[object] = []
         self.raised: list[BaseException] = []
         self._link: ShmLink | None = None
@@ -125,9 +126,11 @@ def root(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _pair(root: Path, size: int) -> Iterator[Pair]:
-    server = _Server(root, "typed-lease", size)
-    session = _transport(root, "typed-lease", size).connect(server.address, 0, timeout=5)
+def _pair(root: Path, size: int, frame_limit: int = 1 << 20) -> Iterator[Pair]:
+    server = _Server(root, "typed-lease", size, frame_limit)
+    session = _transport(root, "typed-lease", size, frame_limit).connect(
+        server.address, 0, timeout=5
+    )
     pair = Pair(server, session)
     try:
         yield pair
@@ -366,3 +369,72 @@ def test_close_wakes_a_writer_that_waits_for_space(
     assert time.monotonic() - started < 2
     assert [type(exc) for exc in raised] == [Closed]
     del kept
+
+
+@pytest.fixture
+def limited(root: Path) -> Iterator[Pair]:
+    """A link whose frames hold at most 1 KiB."""
+    yield from _pair(root, 1 << 20, frame_limit=1024)
+
+
+def test_releases_fit_a_small_frame_limit(limited: Pair) -> None:
+    kept = [limited.result(i, np.ones(1, np.uint8)) for i in range(1, 301)]
+    assert limited.server.held == 300
+    del kept
+    _wait_for(lambda: limited.server.held == 0)
+    assert limited.server.raised == []
+
+
+def test_a_release_the_session_cannot_send_closes_its_link(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    got = pair.result(1, np.ones(10))
+
+    def broken(data: bytes) -> None:
+        raise OSError("no buffer space")
+
+    monkeypatch.setattr(pair.session._stream, "send_bytes", broken)
+    del got
+    _wait_for(lambda: pair.session._stream._closed)
+
+
+def test_a_release_after_close_is_not_queued(pair: Pair) -> None:
+    got = pair.result(1, np.ones(10))
+    pair.session.close()
+    _wait_for(lambda: pair.session._releases.empty())
+    del got
+    gc.collect()
+    assert pair.session._releases.empty()
+
+
+@dataclass(frozen=True)
+class NotRegistered:
+    value: int
+
+
+def test_a_result_with_a_value_the_codec_cannot_carry_holds_no_span(pair: Pair) -> None:
+    result = Result(request_id=1, output=(np.ones(1 << 16), NotRegistered(1)))
+    with pytest.raises(TypeError, match="payload_type"):
+        pair.server.link.send(result)
+    assert pair.server.held == 0
+
+
+def test_a_result_whose_header_passes_the_frame_limit_holds_no_span(limited: Pair) -> None:
+    with pytest.raises(PayloadTooLarge, match="frame limit"):
+        limited.server.link.send(Result(request_id=1, output=(np.ones(64), "x" * 4096)))
+    assert limited.server.held == 0
+
+
+def test_an_older_model_server_refuses_a_lease_hello_naming_the_setting(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A runtime from before typed-lease has no rr.ShmLeaseHello registered.
+    monkeypatch.delitem(typed._BY_NAME, "rr.ShmLeaseHello")
+    server = _Server(root, "typed", 1 << 16)
+    try:
+        with pytest.raises(ModelServerUnreachable, match="REACTOR_MODEL_SERVER_CODEC"):
+            _transport(root, "typed-lease", 1 << 16).connect(server.address, 0, timeout=5)
+        _wait_for(lambda: server.raised)
+        assert [type(exc) for exc in server.raised] == [ProtocolError]
+    finally:
+        server.close()

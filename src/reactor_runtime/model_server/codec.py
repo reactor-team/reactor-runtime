@@ -73,6 +73,9 @@ def pack_message(codec: str, message: Any, slot: SharedSlot | None) -> bytes:
 def unpack_message(codec: str, header: bytes, reader: SlotReader) -> Any:
     """Decode what :func:`pack_message` encoded, its arrays copied out of the block.
 
+    A leased array is not copied: a ``typed-lease`` reader builds it read-only
+    over the block (:class:`reactor_runtime.ipc.lease.LeaseReader`).
+
     Raises:
         TypedFrameError: The typed codec cannot read the frame.
         pickle.UnpicklingError: The pickle codec cannot read the frame.

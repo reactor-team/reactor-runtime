@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import gc
 import random
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -201,3 +203,60 @@ def test_an_array_kept_past_the_readers_close_stays_readable(
     reader.close()
     block.close()
     np.testing.assert_array_equal(array, np.arange(ALIGN, dtype=np.uint8))
+
+
+def test_a_batch_release_frees_every_span_or_none() -> None:
+    spans = Spans(4 * ALIGN)
+    [(first, _), (second, _)] = spans.reserve([ALIGN, ALIGN], time.monotonic())
+    assert not spans.release_all([first, first + 99])
+    assert not spans.release_all([first, first])
+    assert spans.held == 2
+    assert spans.release_all([first, second])
+    assert spans.held == 0
+
+
+def test_an_array_alive_at_interpreter_exit_is_not_released() -> None:
+    script = (
+        "import numpy as np\n"
+        "from reactor_runtime.ipc.lease import leased_array\n"
+        "kept = leased_array(memoryview(bytes(8)), np.dtype(np.uint8), (8,),"
+        " lambda: print('released', flush=True))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+    assert "released" not in done.stdout
+
+
+def test_a_release_that_runs_while_the_reader_holds_its_lock_does_not_deadlock(
+    tmp_path: Path, block: SharedSlot
+) -> None:
+    # A collection can run inside the reader's own locked section, on the
+    # same thread, and run a leased array's release there.
+    released: list[int] = []
+    reader = LeaseReader(tmp_path, released.append)
+    reader.attach(block.name)
+    cycle: list[object] = [reader.lease(0, ALIGN, np.dtype(np.uint8), (ALIGN,), hold=1)]
+    cycle.append(cycle)
+    del cycle
+
+    def collect_under_lock() -> None:
+        with reader._lock:
+            gc.collect()
+
+    worker = threading.Thread(target=collect_under_lock, daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert released == [1]
+    assert reader.live == (0, 0)
+    reader.close()
+
+
+def test_a_lease_the_reader_refuses_leaves_no_live_array(tmp_path: Path, block: SharedSlot) -> None:
+    reader = LeaseReader(tmp_path, lambda _: None)
+    reader.attach(block.name)
+    with pytest.raises(ValueError, match="leased array"):
+        reader.lease(0, ALIGN, np.dtype(np.uint8), (ALIGN + 1,), hold=1)
+    assert reader.live == (0, 0)
+    reader.close()

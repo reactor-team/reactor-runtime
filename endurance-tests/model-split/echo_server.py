@@ -15,7 +15,11 @@ from pathlib import Path
 
 from echo_model import EchoInput, EchoModel, EchoResult
 
-from reactor_runtime.model_server import ModelServer, ServerRequest
+from reactor_runtime.model_server import ModelServer, ServerRequest, payload_type
+
+# A typed codec carries only registered types; echo_model imports no runtime.
+payload_type(EchoInput)
+payload_type(EchoResult)
 
 
 class EchoServer(ModelServer[EchoInput, EchoResult]):

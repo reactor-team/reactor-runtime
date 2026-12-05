@@ -238,6 +238,12 @@ LEASE_WAIT = 2.0
 RELEASE_BATCH = 512
 """The most hold ids one release frame names; more wait for the next frame."""
 
+_RELEASE_ID_BYTES = 9
+"""The most bytes one hold id takes in a typed release frame."""
+
+_RELEASE_HEAD_BYTES = 128
+"""More than the bytes a typed release frame takes besides its hold ids."""
+
 
 @payload_type(name="rr.ShmSetup")
 @dataclass(frozen=True)
@@ -332,6 +338,9 @@ class ShmLink:
             PayloadTooLarge: The message's arrays do not fit this end's block,
                 or its header passes the frame limit. Nothing was sent, and the
                 link goes on.
+            BlockFull: With ``typed-lease``, a result found too little free
+                space in the output block: the session has not released
+                enough earlier spans. Nothing was sent, and the link goes on.
             SharedSlotAllocationFailed: A cancel's replacement block cannot be
                 allocated; the cancel was not sent, and the link keeps its
                 block.
@@ -427,8 +436,12 @@ class ShmLink:
         if spans is None or type(holds) is not tuple:
             raise ProtocolError("a release on a link that leases nothing, or with no hold ids")
         for hold in holds:
-            if type(hold) is not int or not spans.release(hold):
-                raise ProtocolError(f"the session released {hold!r}, which it does not hold")
+            if type(hold) is not int:
+                raise ProtocolError(f"the session released a {type(hold).__name__}, not a hold id")
+        if not spans.release_all(holds):
+            raise ProtocolError(
+                f"the session released {len(holds)} hold ids, one of them not held or repeated"
+            )
 
     def _queue_release(self, hold: int) -> None:
         """Hand a released hold id to the sender. Runs in a finalizer: never blocks."""
@@ -437,12 +450,14 @@ class ShmLink:
 
     def _send_releases(self) -> None:
         """Send each released hold id at once, until the link closes; never waits for a span."""
+        room = (self._stream.frame_limit - _RELEASE_HEAD_BYTES) // _RELEASE_ID_BYTES
+        batch = max(1, min(RELEASE_BATCH, room))
         while True:
             hold = self._releases.get()
             holds: list[int] = []
             while hold is not None:
                 holds.append(hold)
-                if len(holds) >= RELEASE_BATCH:
+                if len(holds) >= batch:
                     break
                 try:
                     hold = self._releases.get_nowait()
@@ -451,7 +466,7 @@ class ShmLink:
             if holds:
                 try:
                     self._stream.send_bytes(codecs.dumps(self._codec, Release(tuple(holds))))
-                except (Closed, OSError):
+                except Closed:
                     return
                 except Exception:
                     logger.exception("could not send a release; closing the link", slot=self._slot)
@@ -482,6 +497,10 @@ class ShmLink:
 
     def receive(self) -> Any:
         """Block for the next message, its arrays copied out of the peer's block.
+
+        With ``typed-lease``, a result's arrays on the session's end are
+        read-only and over the model server's block instead (see "Leased
+        results" above).
 
         On the model server's end, a step whose block the session already
         released is skipped: the session releases a request block only after
@@ -569,8 +588,8 @@ class ShmLink:
                 block.close()
         with self._read_lock:
             reader, self._reader = self._reader, None
-        if isinstance(reader, LeaseReader) and reader.live[0]:
-            count, held_bytes = reader.live
+        count, held_bytes = reader.live if isinstance(reader, LeaseReader) else (0, 0)
+        if count:
             logger.warning(
                 "the link closed while the session holds leased arrays; their memory stays in "
                 "use until they are gone",

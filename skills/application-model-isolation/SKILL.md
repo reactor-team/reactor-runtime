@@ -507,7 +507,9 @@ six:
   `reactor_runtime.ipc.typed` lists what crosses. For large results,
   `REACTOR_MODEL_SERVER_CODEC=typed-lease` passes a result's arrays to the
   application with no copy, as read-only arrays over the model server's
-  memory; an application that keeps one keeps a copy.
+  memory; an application that keeps results keeps copies, or sizes the
+  output block for what it keeps (the "Leased results" section of
+  `reactor_runtime.model_server.shm_link`).
 - **The application resets its slot.** `@session_started` calls
   `self.model.reset()`, so a session never runs on state the model kept for
   the one before; until it does, `step()` raises `ResetRequired`.
