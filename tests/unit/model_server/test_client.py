@@ -392,6 +392,7 @@ def test_link_config_reads_the_environment_with_defaults(monkeypatch: pytest.Mon
     monkeypatch.setenv("REACTOR_MODEL_SERVER_SOCKET", "/run/reactor-model-server/sock")
     monkeypatch.setenv("REACTOR_SESSION_SLOT", "2")
     monkeypatch.delenv("REACTOR_SHM_DIR", raising=False)
+    monkeypatch.delenv("REACTOR_MODEL_SERVER_CODEC", raising=False)
     monkeypatch.setenv("REACTOR_MODEL_SERVER_STEP_TIMEOUT", "0")
 
     config = link_config()
@@ -401,6 +402,8 @@ def test_link_config_reads_the_environment_with_defaults(monkeypatch: pytest.Mon
     )
     monkeypatch.setenv("REACTOR_SHM_DIR", "/dev/shm/s2")
     assert link_config().shm_dir == Path("/dev/shm/s2")
+    monkeypatch.setenv("REACTOR_MODEL_SERVER_CODEC", "typed")
+    assert link_config().codec == "typed"
 
 
 @pytest.mark.parametrize(
@@ -417,6 +420,14 @@ def test_link_config_reads_the_environment_with_defaults(monkeypatch: pytest.Mon
             },
             "number of seconds",
         ),
+        (
+            {
+                "REACTOR_MODEL_SERVER_SOCKET": "/s",
+                "REACTOR_SESSION_SLOT": "0",
+                "REACTOR_MODEL_SERVER_CODEC": "json",
+            },
+            "REACTOR_MODEL_SERVER_CODEC 'json' must be one of pickle, typed",
+        ),
     ],
 )
 def test_link_config_refuses_a_missing_or_malformed_variable(
@@ -426,6 +437,7 @@ def test_link_config_refuses_a_missing_or_malformed_variable(
         "REACTOR_MODEL_SERVER_SOCKET",
         "REACTOR_SESSION_SLOT",
         "REACTOR_MODEL_SERVER_CONNECT_TIMEOUT",
+        "REACTOR_MODEL_SERVER_CODEC",
     ):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():

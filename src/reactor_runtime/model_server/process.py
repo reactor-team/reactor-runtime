@@ -122,6 +122,7 @@ class ModelServerProcess:
             slot_directory=self._process.slot_directory,
             input_bytes=settings.shm_input_bytes,
             output_bytes=settings.shm_output_bytes,
+            codec=self._process.codec,
         )
         if isinstance(transport, UnixShmTransport):
             _check_directories(transport, self._process.max_sessions)
