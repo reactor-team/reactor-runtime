@@ -380,7 +380,10 @@ def limited(root: Path) -> Iterator[Pair]:
 def test_releases_fit_a_small_frame_limit(limited: Pair) -> None:
     kept = [limited.result(i, np.ones(1, np.uint8)) for i in range(1, 301)]
     assert limited.server.held == 300
-    del kept
+    # Hold the session's sends, so all 300 releases wait for one batch.
+    with limited.session._stream._send_lock:
+        del kept
+        gc.collect()
     _wait_for(lambda: limited.server.held == 0)
     assert limited.server.raised == []
 

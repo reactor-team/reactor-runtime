@@ -238,8 +238,8 @@ LEASE_WAIT = 2.0
 RELEASE_BATCH = 512
 """The most hold ids one release frame names; more wait for the next frame."""
 
-_RELEASE_ID_BYTES = 9
-"""The most bytes one hold id takes in a typed release frame."""
+_RELEASE_ID_BYTES = 14
+"""The most bytes one hold id takes in a typed release frame, for any 64-bit id."""
 
 _RELEASE_HEAD_BYTES = 128
 """More than the bytes a typed release frame takes besides its hold ids."""

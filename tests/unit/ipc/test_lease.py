@@ -236,17 +236,21 @@ def test_a_release_that_runs_while_the_reader_holds_its_lock_does_not_deadlock(
     released: list[int] = []
     reader = LeaseReader(tmp_path, released.append)
     reader.attach(block.name)
-    cycle: list[object] = [reader.lease(0, ALIGN, np.dtype(np.uint8), (ALIGN,), hold=1)]
-    cycle.append(cycle)
-    del cycle
 
     def collect_under_lock() -> None:
         with reader._lock:
             gc.collect()
 
     worker = threading.Thread(target=collect_under_lock, daemon=True)
-    worker.start()
-    worker.join(timeout=5)
+    gc.disable()
+    try:
+        cycle: list[object] = [reader.lease(0, ALIGN, np.dtype(np.uint8), (ALIGN,), hold=1)]
+        cycle.append(cycle)
+        del cycle
+        worker.start()
+        worker.join(timeout=5)
+    finally:
+        gc.enable()
     assert not worker.is_alive()
     assert released == [1]
     assert reader.live == (0, 0)
