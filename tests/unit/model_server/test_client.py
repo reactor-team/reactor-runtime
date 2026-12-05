@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import pickle
 import queue
 import socket
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -171,6 +173,21 @@ def test_a_step_returns_the_result_after_the_application_resets(rig: Rig) -> Non
 
     assert generation == client.generation == 2
     assert client.step(Tick(4)) == Frame(4, generation=2, session_id="s-1")
+
+
+def test_the_session_runtime_keeps_no_result_its_caller_dropped(rig: Rig) -> None:
+    # A leased result's spans come free only when nothing holds the result:
+    # the reader thread must not keep the last message while it waits.
+    client = rig.client()
+    client.reset(session_id="s-1")
+    result = client.step(Tick(4))
+    gone = weakref.ref(result)
+    del result
+    deadline = time.monotonic() + 5
+    while gone() is not None and time.monotonic() < deadline:
+        gc.collect()
+        time.sleep(0.01)
+    assert gone() is None
 
 
 def test_a_connected_session_runtime_stamps_its_role_and_slot(rig: Rig) -> None:

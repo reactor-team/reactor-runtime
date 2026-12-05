@@ -428,6 +428,9 @@ class ModelClient[RequestT, ResultT]:
                         if message.request_id == self._waiting:
                             self._replies[message.request_id] = message
                             self._cond.notify_all()
+                # Holding the last message while the next receive blocks would
+                # keep a leased result's spans after its caller dropped it.
+                message = None
         except Exception as exc:
             if self._state is not LinkState.CLOSED:
                 reason = f"{reason}: {exc}" if str(exc) else reason

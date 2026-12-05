@@ -9,6 +9,7 @@ the prefix can reclaim what a writer left behind with
 
 from __future__ import annotations
 
+import contextlib
 import pickle
 import secrets
 from pathlib import Path
@@ -119,6 +120,11 @@ class SharedSlot:
         return self._max_bytes
 
     @property
+    def buffer(self) -> memoryview:
+        """The current block's writable bytes, for a writer that places spans itself."""
+        return self._block.buf
+
+    @property
     def used(self) -> int:
         """Bytes the current call has written so far: the whole call once it is written."""
         return self._cursor
@@ -223,7 +229,12 @@ class SlotReader:
         return bytearray(self._block.buf[offset : offset + length])
 
     def close(self) -> None:
-        """Drop the mapping. The writer owns the block and unlinks it."""
-        if self._block is not None:
-            self._block.close()
-            self._block = None
+        """Drop the mapping. The writer owns the block and unlinks it.
+
+        A mapping that arrays still view (:class:`~reactor_runtime.ipc.lease.LeaseReader`)
+        is dropped, not unmapped: it unmaps when the last of them is gone.
+        """
+        block, self._block = self._block, None
+        if block is not None:
+            with contextlib.suppress(BufferError):
+                block.close()

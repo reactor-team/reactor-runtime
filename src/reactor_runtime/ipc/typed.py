@@ -82,7 +82,7 @@ MAX_NDIM = 32
 
 _NONE, _FALSE, _TRUE, _INT, _BIGINT, _FLOAT, _STR, _BYTES = range(8)
 _ARRAY, _SCALAR, _RECORD, _LIST, _TUPLE, _DICT, _ENUM = range(8, 15)
-_INLINE, _IN_BLOCK = 0, 1
+_INLINE, _IN_BLOCK, _LEASED = 0, 1, 2
 
 _U8 = struct.Struct("<B")
 _U16 = struct.Struct("<H")
@@ -90,6 +90,7 @@ _U32 = struct.Struct("<I")
 _I64 = struct.Struct("<q")
 _F64 = struct.Struct("<d")
 _ARRAY_HEAD = struct.Struct("<BBBQQ")  # dtype, ndim, where, offset, nbytes
+_U64 = struct.Struct("<Q")  # a leased array's hold id, after its shape
 _I64_MIN, _I64_MAX = -(1 << 63), (1 << 63) - 1
 
 _DTYPE_CODE = {name: code for code, name in enumerate(DTYPES)}
@@ -230,9 +231,67 @@ def decode(data: bytes, reader: SlotReader | None) -> Any:
     return value
 
 
+class Leasing:
+    """A frame whose arrays go into leased spans of the writer's block: :func:`prepare` builds it.
+
+    The frame is complete except for where each array lives. The writer
+    reserves one span per entry of :attr:`lengths`, then :meth:`finish` copies
+    each array into its span and returns the frame.
+    """
+
+    def __init__(self, writer: _Writer) -> None:
+        self._out = writer.out
+        self._leased = writer.leased
+
+    @property
+    def lengths(self) -> list[int]:
+        """The bytes of each array, in the order :meth:`finish` takes their spans."""
+        return [array.nbytes for _, array in self._leased]
+
+    def size(self, block: str) -> int:
+        """The frame's length once finished in the block named *block*."""
+        name = block.encode() if self._leased else b""
+        return len(MAGIC) + _U16.size + len(name) + len(self._out)
+
+    def finish(self, block: str, buf: memoryview, spans: list[tuple[int, int]]) -> bytes:
+        """Copy each array into its span of *buf*, the block named *block*; return the frame.
+
+        Args:
+            block: The block's name, which the frame carries.
+            buf: The block's writable bytes.
+            spans: ``(hold id, offset)`` for each array, in :attr:`lengths` order.
+        """
+        if len(spans) != len(self._leased):
+            raise ValueError(f"{len(self._leased)} arrays need as many spans, not {len(spans)}")
+        out = bytearray(self._out)
+        for (head, array), (hold, offset) in zip(self._leased, spans, strict=True):
+            buf[offset : offset + array.nbytes] = array.reshape(-1).view(np.uint8).data
+            _U64.pack_into(out, head + 3, offset)
+            ndim = out[head + 1]
+            _U64.pack_into(out, head + _ARRAY_HEAD.size + 8 * ndim, hold)
+        name = block.encode() if self._leased else b""
+        return b"".join((MAGIC, _U16.pack(len(name)), name, out))
+
+
+def prepare(obj: Any) -> Leasing:
+    """Encode *obj* for a ``typed-lease`` link: each non-empty array goes into a leased span.
+
+    Nothing is written into a block yet: the caller reserves the spans, then
+    calls :meth:`Leasing.finish`.
+
+    Raises:
+        TypeError: *obj* holds a value this codec does not carry, as for :func:`encode`.
+    """
+    writer = _Writer(None, lease=True)
+    writer.put(obj, 0)
+    return Leasing(writer)
+
+
 class _Writer:
-    def __init__(self, slot: SharedSlot | None) -> None:
+    def __init__(self, slot: SharedSlot | None, *, lease: bool = False) -> None:
         self.slot = slot
+        self.lease = lease
+        self.leased: list[tuple[int, np.ndarray]] = []
         self.out = bytearray()
         self.in_block = False
         self.needed = 0
@@ -331,7 +390,9 @@ class _Writer:
             array = array.copy(order="C")
         offset = 0
         where = _INLINE
-        if self.slot is not None and array.nbytes:
+        if self.lease and array.nbytes:
+            where = _LEASED
+        elif self.slot is not None and array.nbytes:
             where = _IN_BLOCK
             self.in_block = True
             self.needed += array.nbytes
@@ -342,8 +403,12 @@ class _Writer:
                     self.refused = exc
         out = self.out
         out.append(_ARRAY)
+        head = len(out)
         out += _ARRAY_HEAD.pack(code, array.ndim, where, offset, array.nbytes)
         out += struct.pack(f"<{array.ndim}Q", *array.shape)
+        if where == _LEASED:
+            self.leased.append((head, array))
+            out += _U64.pack(0)
         if where == _INLINE:
             out += array.reshape(-1).view(np.uint8).data
 
@@ -447,9 +512,26 @@ class _Reader:
             at += nbytes
         elif where == _IN_BLOCK:
             raw = self._copy(offset, nbytes)
+        elif where == _LEASED:
+            (hold,) = _U64.unpack_from(self.view, at)
+            return self._lease(offset, nbytes, dtype, shape, hold), at + _U64.size
         else:
             raise TypedFrameError(f"an array names an unknown place {where}")
         return np.frombuffer(raw, dtype=dtype).reshape(shape), at
+
+    def _lease(
+        self, offset: int, nbytes: int, dtype: np.dtype, shape: tuple[int, ...], hold: int
+    ) -> np.ndarray:
+        lease = getattr(self.reader, "lease", None)
+        if lease is None or not self.block:
+            raise TypedFrameError(
+                "a leased array on a link that did not agree on typed-lease, or with no block"
+            )
+        assert self.reader is not None
+        if not self.attached:
+            self.reader.attach(self.block)
+            self.attached = True
+        return lease(offset, nbytes, dtype, shape, hold)
 
     def _copy(self, offset: int, nbytes: int) -> bytearray:
         if self.reader is None or not self.block:
