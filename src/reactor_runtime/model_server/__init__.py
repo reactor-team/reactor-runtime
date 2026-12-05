@@ -27,6 +27,7 @@ from reactor_runtime.model_server.client import LinkState, ModelClient
 from reactor_runtime.model_server.config import LinkConfig, link_config
 from reactor_runtime.model_server.errors import (
     BatchFailed,
+    BlockFull,
     ClientClosed,
     ModelServerError,
     ModelServerLost,
@@ -62,6 +63,7 @@ __all__ = [
     "DEFAULT_BATCH_WINDOW",
     "MAX_BATCH_ON_CLASS_REFUSED_IN",
     "BatchFailed",
+    "BlockFull",
     "ClientClosed",
     "LinkConfig",
     "LinkListener",

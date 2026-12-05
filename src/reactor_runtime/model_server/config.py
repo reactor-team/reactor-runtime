@@ -38,7 +38,7 @@ CONNECT_TIMEOUT_ENV = "REACTOR_MODEL_SERVER_CONNECT_TIMEOUT"
 """Seconds ``connect()`` waits for the model server in all; 1800 when unset, ``0`` for no bound."""
 
 CODEC_ENV = "REACTOR_MODEL_SERVER_CODEC"
-"""How the link encodes messages: ``pickle`` when unset, or ``typed``; the same on both halves.
+"""How the link encodes messages: ``pickle`` (unset), ``typed`` or ``typed-lease``, on both halves.
 
 ``typed`` carries a message as typed values (:mod:`reactor_runtime.ipc.typed`),
 so the model server runs no code from a session to read its request or
@@ -46,9 +46,15 @@ signal. Every dataclass a request, a result or a signal holds is then
 registered with :func:`~reactor_runtime.model_server.payload_type`. A session
 and a model server that set it differently fail at the link's first exchange,
 naming this variable.
+
+``typed-lease`` is ``typed``, except for a result's arrays: the session gets
+them with no copy, as read-only arrays over the model server's memory, held
+until the session drops them (:mod:`reactor_runtime.model_server.shm_link`,
+"Leased results"). A step's arrays are copies the model owns in every mode,
+and so are a signal's arrays and empty arrays.
 """
 
-CODECS = ("pickle", "typed")
+CODECS = ("pickle", "typed", "typed-lease")
 """The values :data:`CODEC_ENV` takes."""
 
 DEFAULT_STEP_TIMEOUT = 30.0

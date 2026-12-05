@@ -504,7 +504,10 @@ six:
   `REACTOR_MODEL_SERVER_CODEC=typed` on both halves and decorate each
   dataclass and enum the messages hold with
   `@reactor_runtime.model_server.payload_type`; the docstring of
-  `reactor_runtime.ipc.typed` lists what crosses.
+  `reactor_runtime.ipc.typed` lists what crosses. For large results,
+  `REACTOR_MODEL_SERVER_CODEC=typed-lease` passes a result's arrays to the
+  application with no copy, as read-only arrays over the model server's
+  memory; an application that keeps one keeps a copy.
 - **The application resets its slot.** `@session_started` calls
   `self.model.reset()`, so a session never runs on state the model kept for
   the one before; until it does, `step()` raises `ResetRequired`.

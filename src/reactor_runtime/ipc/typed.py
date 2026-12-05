@@ -30,6 +30,12 @@ What travels, compared with :func:`~reactor_runtime.ipc.pack`:
   for a tensor.
 
 A frame starts with :data:`MAGIC`, so a reader tells it apart from a pickle.
+
+An array travels inline, as a span of the writer's block that the reader
+copies, or, on a link in ``typed-lease`` mode, as a leased span: the reader
+maps it read-only and releases its hold id when the array is gone. A reader
+refuses a leased span unless its link agreed on ``typed-lease`` when it
+opened.
 """
 
 from __future__ import annotations
@@ -198,6 +204,9 @@ def encode(obj: Any, slot: SharedSlot | None) -> bytes:
 
 def decode(data: bytes, reader: SlotReader | None) -> Any:
     """Rebuild the object a typed frame holds; its arrays are copies the caller owns.
+
+    Leased arrays are the exception: a lease-mode link decodes through its own
+    reader, which builds them read-only over the writer's block.
 
     Raises:
         TypedFrameError: *data* is not a well-formed typed frame, names a type

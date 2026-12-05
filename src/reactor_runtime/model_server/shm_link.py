@@ -7,14 +7,16 @@ server under a directory of its own for that slot. A session's
 :class:`~reactor_runtime.model_server.protocol.Result` write their arrays into
 a block their sender creates in that directory
 (:class:`~reactor_runtime.ipc.SharedSlot`), and only the small header crosses
-the socket; the other end copies the arrays out
-(:func:`~reactor_runtime.ipc.unpack`) as soon as it reads the header. The
-arrays a model's ``step()`` receives are its own.
+the socket; the model server copies a step's arrays out
+(:func:`~reactor_runtime.ipc.unpack`) as soon as it reads the header, so the
+arrays a model's ``step()`` receives are its own. The session copies a
+result's arrays out the same way, except with ``typed-lease`` (below).
 
 Every other message, a :class:`~reactor_runtime.model_server.protocol.Signal`
 included, is encoded whole into its frame, under the frame limit: a signal
 carries small values, and large data belongs in a step. That keeps one message
-in a block at a time in each direction, with no acknowledgement. A session
+in a block at a time in each direction, with no acknowledgement, except for
+results with ``typed-lease``. A session
 sends its next step only once the previous one is answered or cancelled, and
 a session has one request at a time on the model server, so a result is
 written only after the previous one was sent; the one overlap, a late result
@@ -58,7 +60,37 @@ long step finds its slot's directory empty. The setup probe below is gone
 before the session allocates its first request block. A slot's directory
 therefore holds at most two request blocks and one output block, in whole
 64 KiB pages: :func:`~reactor_runtime.core.shm_slot_bytes`, the size a
-deployment gives each slot's volume.
+deployment gives each slot's volume, while the session holds no leased array
+from an earlier link (below).
+
+Leased results. With ``typed-lease``, the session does not copy a result's
+arrays. It gets read-only arrays over the model server's output block. The
+model server splits that block into spans, one per array, and writes a span
+again only after the session released it. The session holds a span while the
+array or any view of it is alive. When the last one is gone, the session
+sends a release at once.
+
+A result whose arrays do not fit the whole block is refused with
+:class:`~reactor_runtime.model_server.PayloadTooLarge`, as in every mode. A
+result that fits, but finds too little free space within 2 seconds, fails with
+:class:`~reactor_runtime.model_server.BlockFull`. The request fails alone, and
+the link goes on. An application that keeps results holds that space: size
+``model.resources.sessions.shared_memory.output`` for the results it keeps
+plus one, and allow for gaps: kept arrays can split the free space, and a
+result needs one free range per array. Keeping a copy, ``np.array(x)``, avoids
+both. A leased array is read-only: an in-place operation on a tensor made from
+one with ``torch.from_numpy`` writes into memory the process cannot write, and
+ends the process. Copy it first.
+
+When the session's link closes, an array it still holds stays readable, and
+its memory stays in use in the slot's volume until the array is gone; that
+link's output block then counts on top of the size above. The session's
+releases reach the model server on the same reader as its signals: a model's
+``signal()`` that does not return at once delays them, and a result waiting
+for space can then fail with ``BlockFull``.
+
+Requests do not change: the model server copies them, and a cancel moves the
+session to a new request block as above.
 
 Each end reports how much of its block a model uses, so an author can size the
 blocks from a real run. A link serves one session after another, each opened

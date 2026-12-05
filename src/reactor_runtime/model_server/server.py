@@ -362,6 +362,9 @@ class ServerSettings:
     def shm_slot_bytes(self) -> int:
         """The most shared memory one session's slot holds, which its volume must fit.
 
+        With ``typed-lease``, it holds while no session keeps a leased result
+        past its link's close (:mod:`~reactor_runtime.model_server.shm_link`).
+
         :func:`~reactor_runtime.core.shm_slot_bytes` of the two block sizes.
         """
         return shm_slot_bytes(self.shm_input_bytes, self.shm_output_bytes)
