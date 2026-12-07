@@ -20,11 +20,12 @@ from reactor_runtime import (
     MediaInput,
     Output,
     ReactorApp,
+    StepOutcome,
     Video,
     event,
     session_started,
 )
-from reactor_runtime.apps.robot import Observation, ReactorRobotApp
+from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
 from reactor_runtime.core.model import ClientConnected, SessionStarted
 from reactor_runtime.core.values import CompletedStep, ConnId
 from reactor_runtime.interface.model.contract import ModelContract
@@ -105,6 +106,27 @@ class BrokenPlainPolicy(BrokenBody, ReactorApp):
 
 class BrokenRobotPolicy(BrokenBody, ReactorRobotApp):
     pass
+
+
+class ActingBody(PolicyBody):
+    def generate(self, input: Observation) -> Actions:  # type: ignore[ty:invalid-method-override] (a policy returns Actions)
+        self.observations.append(input)
+        return Actions([[0.0, 1.0]], dt_ms=20)
+
+
+class UnadaptedActingPolicy(ActingBody, ReactorRobotApp):
+    pass
+
+
+class ActingPolicy(ActingBody, ReactorRobotApp):
+    def __init__(self) -> None:
+        super().__init__()
+        self.actions: list[Actions] = []
+
+    async def process_output(self, outcome: StepOutcome, /) -> PolicyView:
+        assert isinstance(outcome.result, Actions)
+        self.actions.append(outcome.result)
+        return PolicyView(scene_view=np.zeros((2, 2, 3), dtype=np.uint8))
 
 
 type Policy = PlainPolicy | RobotPolicy
@@ -211,3 +233,23 @@ async def test_an_error_from_generate_ends_the_loop(
     await _go_live(app)
     with pytest.raises(RuntimeError, match="no policy here"):
         await asyncio.wait_for(app.run(), timeout=1.0)
+
+
+async def test_the_inherited_process_output_refuses_actions() -> None:
+    app = UnadaptedActingPolicy()
+    _ready(app)
+    await _go_live(app)
+    with pytest.raises(NotImplementedError):
+        await asyncio.wait_for(app.run(), timeout=1.0)
+
+
+async def test_a_policy_that_returns_actions_writes_process_output() -> None:
+    app = ActingPolicy()
+    steps = _ready(app)
+    await _go_live(app)
+    await _run_for(app)
+
+    assert app.actions
+    assert len(app.actions) == len(app.observations)
+    assert app.actions[0].rows == 1
+    assert steps

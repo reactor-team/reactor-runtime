@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import numbers
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -11,7 +12,7 @@ from typing import Any
 import numpy as np
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Observation:
     """The camera frames and robot state of one capture, as ``generate()`` reads them.
 
@@ -58,6 +59,22 @@ class Observation:
         object.__setattr__(self, "repeated", frozenset(self.repeated))
         object.__setattr__(self, "missing", frozenset(self.missing))
 
+    def __reduce__(self) -> tuple[type[Observation], tuple[Any, ...]]:
+        """Pickle the observation as its constructor arguments, so it crosses a process."""
+        return (
+            Observation,
+            (
+                self.step,
+                self.capture_time_us,
+                dict(self.frames),
+                dict(self.state),
+                self.task,
+                dict(self.skew_us),
+                self.repeated,
+                self.missing,
+            ),
+        )
+
 
 @dataclass(frozen=True, eq=False, init=False)
 class Actions:
@@ -80,7 +97,8 @@ class Actions:
 
     Raises:
         ValueError: The rows of ``chunk`` differ in length, ``chunk`` is not
-            two-dimensional or is empty, ``dt_ms`` is not a finite number
+            two-dimensional or is empty, ``chunk`` holds NaN or infinity,
+            ``dt_ms`` is not a finite number
             greater than zero, or ``names`` does not hold one distinct name
             per column.
         TypeError: ``chunk`` holds something other than numbers, ``dt_ms`` is
@@ -104,6 +122,10 @@ class Actions:
         object.__setattr__(self, "dt_ms", _as_period(dt_ms))
         object.__setattr__(self, "names", _as_names(names, self.chunk.shape[1]))
         object.__setattr__(self, "extra", MappingProxyType(dict(extra or {})))
+
+    def __reduce__(self) -> tuple[type[Actions], tuple[Any, ...]]:
+        """Pickle the actions as their constructor arguments, so they cross a process."""
+        return (Actions, (self.chunk, self.dt_ms, self.names, dict(self.extra)))
 
     @property
     def rows(self) -> int:
@@ -130,9 +152,12 @@ def _as_chunk(chunk: np.ndarray | Sequence[Sequence[float]]) -> np.ndarray:
                 f"every row of an action chunk must have the same length, got lengths {lengths}"
             )
     try:
-        array = np.array(chunk, dtype=np.float64)
+        source = np.asarray(chunk)
     except (TypeError, ValueError) as exc:
         raise TypeError(f"an action chunk holds numbers only: {exc}") from exc
+    if source.dtype.kind not in "iuf":
+        raise TypeError(f"an action chunk holds numbers only, got values of type {source.dtype}")
+    array = np.array(source, dtype=np.float64)
     if array.ndim != 2:
         raise ValueError(
             f"an action chunk is two-dimensional (rows, columns), got shape {array.shape}"
@@ -141,13 +166,15 @@ def _as_chunk(chunk: np.ndarray | Sequence[Sequence[float]]) -> np.ndarray:
         raise ValueError(
             f"an action chunk has at least one row and one column, got shape {array.shape}"
         )
+    if not np.isfinite(array).all():
+        raise ValueError("an action chunk holds finite numbers only, got NaN or infinity")
     array.flags.writeable = False
     return array
 
 
 def _as_period(dt_ms: float) -> float:
     """Return *dt_ms* as a float, refusing a period that is not finite and positive."""
-    if isinstance(dt_ms, bool) or not isinstance(dt_ms, int | float):
+    if isinstance(dt_ms, bool | np.bool_) or not isinstance(dt_ms, numbers.Real):
         raise TypeError(f"dt_ms must be a number, got {type(dt_ms).__name__}")
     period = float(dt_ms)
     if not math.isfinite(period) or period <= 0:

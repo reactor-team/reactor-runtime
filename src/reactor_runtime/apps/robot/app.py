@@ -15,7 +15,11 @@ class ReactorRobotApp(ReactorApp):
     as it does for a ``ReactorApp``, in streamed and stepped sessions alike.
 
     A policy's ``generate()`` takes an :class:`Observation` and returns
-    :class:`Actions`. ``process_input()`` builds that observation and, as on a
-    ``ReactorApp``, is the subclass's to write; what it returns is what
-    ``generate()`` gets.
+    :class:`Actions`. This class does not adapt either hook yet, so a policy
+    writes both. ``process_input()`` builds the observation: the inherited one
+    returns ``self.state``, or ``None`` when no state is declared, never an
+    :class:`Observation`. ``process_output()`` turns the :class:`Actions` into
+    what the client receives: the inherited one only accepts an
+    :class:`~reactor_runtime.Output` and raises ``NotImplementedError`` on
+    :class:`Actions`.
     """
