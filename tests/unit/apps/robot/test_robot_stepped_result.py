@@ -233,6 +233,12 @@ async def test_the_fields_are_the_streamed_ones_for_the_same_capture(stepped: St
         await streamed._dispatch_reactor_event(ClientConnected(ARM, 1))
         await asyncio.sleep(0.02)
         streamed._input_buffers["scene"].push(_frame(50_000, 7), ARM, streamed._sessions_started)
+        # The policy steps as soon as the capture is whole, so the frame is on
+        # its view first, as the stepped step emits it before generate().
+        for _ in range(200):
+            if streamed._views is not None and streamed._views.emitted.get("scene") == 1:
+                break
+            await asyncio.sleep(0.005)
         streamed._observe(capture_time_us=50_000, state={"n": 7})
         for _ in range(200):
             await asyncio.sleep(0.005)
