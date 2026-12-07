@@ -75,7 +75,7 @@ class TestDeadline:
         assert sync.take() is not None
         sync.push("scene", 2_000, "s2")
         sync.push("state", 2_000, {"n": 2})
-        clock.advance_us(DEADLINE_US)
+        clock.advance_us(DEADLINE_US + 1)
         sync.push("wrist", 2_000, "w2")
         taken = sync.take()
         assert taken is not None
@@ -89,10 +89,29 @@ class TestDeadline:
         sync = _sync("drop", clock)
         sync.push("scene", 2_000, "s2")
         sync.push("state", 2_000, {"n": 2})
-        clock.advance_us(DEADLINE_US)
+        clock.advance_us(DEADLINE_US + 1)
         sync.push("wrist", 2_000, "w2")
         assert sync.take() is None
         assert sync.stats().late_dropped == 1
+
+    def test_a_track_that_arrives_exactly_at_the_deadline_joins(self) -> None:
+        clock = FakeClock()
+        sync = _sync("drop", clock)
+        sync.push("scene", 2_000, "s2")
+        sync.push("state", 2_000, {"n": 2})
+        clock.advance_us(DEADLINE_US)
+        sync.push("wrist", 2_000, "w2")
+        taken = sync.take()
+        assert taken is not None
+        assert taken.frames == {"scene": "s2", "wrist": "w2"}
+
+    def test_with_a_zero_deadline_an_item_with_the_reference_joins(self) -> None:
+        clock = FakeClock()
+        sync = _sync("drop", clock, deadline_us=0)
+        sync.push("scene", 2_000, "s2")
+        sync.push("wrist", 2_000, "w2")
+        sync.push("state", 2_000, {"n": 2})
+        assert sync.take() is not None
 
     def test_the_deadline_runs_from_the_reference_items_arrival(self) -> None:
         clock = FakeClock()

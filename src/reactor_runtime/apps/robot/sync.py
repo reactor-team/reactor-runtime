@@ -483,16 +483,16 @@ class InputSynchronizer:
 
         Only arrivals and *now*, all on the runtime's clock, decide whether the
         deadline has passed, counted in whole microseconds from the arrival of
-        the capture's reference item. An item that arrived at or after the
-        deadline is late for this capture even when it is held when the
-        capture is resolved.
+        the capture's reference item. An item that arrived after the deadline
+        is late for this capture even when it is held when the capture is
+        resolved.
         """
         items: dict[str, tuple[int, Any]] = {}
         late: list[str] = []
         for name, ring in self._rings.items():
             at = ring.nearest(stamp, self._tolerance_us, self._last_used.get(name))
             if at is None or (
-                name != self._reference and self._past_deadline(arrived_at, ring.arrivals[at])
+                name != self._reference and self._arrived_late(arrived_at, ring.arrivals[at])
             ):
                 late.append(name)
             else:
@@ -507,6 +507,17 @@ class InputSynchronizer:
             items.update({name: self._last_items[name] for name in late})
             return _Join(items, repeated=frozenset(late))
         return "drop"
+
+    def _arrived_late(self, arrived_at: float, at: float) -> bool:
+        """Return whether an item that reached the runtime at *at* came after the deadline.
+
+        An item that arrives exactly at the deadline, or with the reference
+        item itself under a zero deadline, is on time.
+        """
+        return (
+            self._deadline_us is not None
+            and round((at - arrived_at) * 1_000_000) > self._deadline_us
+        )
 
     def _past_deadline(self, arrived_at: float, at: float) -> bool:
         """Return whether *at* is past the deadline of a capture whose reference arrived then."""
