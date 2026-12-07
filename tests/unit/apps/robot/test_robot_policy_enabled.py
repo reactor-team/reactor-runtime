@@ -16,7 +16,7 @@ from typing import Any, ClassVar
 import numpy as np
 import pytest
 
-from reactor_runtime import MediaInput, Video
+from reactor_runtime import MediaInput, Video, session_ended, session_started
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
 from reactor_runtime.apps.robot.roles import COMMAND_NOT_ALLOWED, OPERATOR, ROBOT, Role
 from reactor_runtime.apps.robot.status import INVALID_POLICY_ENABLED, RobotStatus
@@ -302,3 +302,29 @@ async def test_a_refused_command_sends_no_status() -> None:
 
     assert wire.statuses() == []
     assert app.robot_status().policy_enabled
+
+
+async def test_the_session_hooks_see_the_policy_switched_on() -> None:
+    class Hooked(Policy):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hooks: list[tuple[str, bool]] = []
+
+        @session_started
+        def started(self) -> None:
+            self.hooks.append(("started", self.policy_enabled))
+
+        @session_ended
+        def ended(self) -> None:
+            self.hooks.append(("ended", self.policy_enabled))
+
+    app = Hooked()
+    Wire(app)
+    await _live(app)
+    await _send(app, VIEWER, "set_policy_enabled", enabled=False)
+    assert not app.policy_enabled
+    await app._dispatch_reactor_event(SessionEnded("s", EndReason.STOPPED))
+    await _send(app, VIEWER, "set_policy_enabled", enabled=False)
+    await app._dispatch_reactor_event(SessionStarted("s2"))
+
+    assert app.hooks == [("started", True), ("ended", True), ("started", True)]

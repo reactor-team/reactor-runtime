@@ -1021,7 +1021,12 @@ class ReactorRobotApp(ReactorApp):
         connection whose role steps leaves while others stay: the robot that
         connects next may bring a new clock, whose stamps would be stale
         against the old one's.
+
+        The policy is switched on before the ``@session_started`` and
+        ``@session_ended`` hooks run, so they see ``policy_enabled`` true.
         """
+        if isinstance(event, SessionStarted | SessionEnded):
+            self._policy_on.set()
         await super()._dispatch_reactor_event(event)
         robot_left = False
         if isinstance(event, ClientDisconnected):
@@ -1041,7 +1046,6 @@ class ReactorRobotApp(ReactorApp):
                 self._status_base = self._sync.stats()
                 self._status_key = None
                 self._reports.reset()
-                self._policy_on.set()
                 if isinstance(event, SessionStarted):
                     self._policy_steps = 0
         elif isinstance(event, ClientDisconnected) and (event.total == 0 or robot_left):
