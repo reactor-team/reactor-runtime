@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
+from collections.abc import Callable
 from typing import Any
 
 from reactor_runtime.apps.robot.loop import PolicyPacer, read_camera
@@ -70,17 +72,26 @@ class ReactorRobotApp(ReactorApp):
     them into an :class:`~reactor_runtime.apps.robot.sync.InputSynchronizer`,
     one track per camera plus one for the state, joined by exact capture
     stamp. A frame that carries no capture stamp cannot be joined and is
-    dropped and counted. The policy loop then runs one step at a time:
+    dropped and counted, with a warning naming its camera on the first one of
+    each session. The readers take every video track's frames, so camera
+    frames reach the policy only through the default ``process_input()``: an
+    override that reads a camera track itself competes with the readers and
+    gets at most the frames they have not taken yet. Tracks that are not
+    video, such as audio, are not read by the runtime and stay the
+    subclass's to read. The policy loop then runs one step at a time:
     ``process_input()``, ``generate()`` and ``process_output()``, under the
     step lock as on a ``ReactorApp``, and the output and report of each step
     as on a ``ReactorApp``. ``generate()`` runs on a worker thread, so the
     readers keep taking frames meanwhile; command handlers and lifecycle
-    hooks still wait for the step to end.
+    hooks still wait for the step to end. A stop that lands while
+    ``generate()`` runs waits for that call to return before the loop ends,
+    so the model is never left running behind a stopped loop.
 
     The default ``process_input()`` takes the newest complete capture not
     used yet and builds its :class:`Observation`; with none, it refuses the
-    step with :data:`NO_OBSERVATION` and the loop asks again a few
-    milliseconds later, without calling the model. A capture is used at most
+    step with :data:`NO_OBSERVATION` and the loop asks again as soon as a
+    frame or a state arrives, or a few milliseconds later at the latest,
+    without calling the model. A capture is used at most
     once and never after a newer one: a model slower than the robot skips the
     captures that completed while it ran instead of queueing them, and the
     synchronizer counts them.
@@ -89,7 +100,8 @@ class ReactorRobotApp(ReactorApp):
         fps: The rate the policy loop runs at, in steps per second, when the
             class declares it: steps start on a fixed grid of ``1 / fps``
             seconds and a step that overruns its slot skips the slots it
-            missed. Left out, steps run back to back, each as soon as an
+            missed. A session end or the last client leaving ends the wait
+            for the next slot at once. Left out, steps run back to back, each as soon as an
             observation is ready. As on a ``ReactorApp``, a pinned ``fps``
             is also the rate emitted media plays out at.
 
@@ -103,6 +115,10 @@ class ReactorRobotApp(ReactorApp):
     _cameras: tuple[str, ...]
     _unstamped: int
     _policy_steps: int
+    _pushed: asyncio.Event
+    """Set when a frame or a state goes into the synchronizer, waking a refused loop."""
+    _gate_dropped: asyncio.Event
+    """Set when the live gate drops, waking a loop that waits for its next slot."""
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Build the contract as a ``ReactorApp`` does, then keep ``observe`` built in.
@@ -137,6 +153,15 @@ class ReactorRobotApp(ReactorApp):
         self._sync = InputSynchronizer(tracks=self._cameras, data_tracks=(STATE_TRACK,))
         self._unstamped = 0
         self._policy_steps = 0
+        self._pushed = asyncio.Event()
+        self._gate_dropped = asyncio.Event()
+
+    def _update_live(self) -> None:
+        """Reconcile the live gate as a ``ReactorApp`` does, waking the policy loop on a drop."""
+        drops = self._gate_drops
+        super()._update_live()
+        if self._gate_drops != drops:
+            self._gate_dropped.set()
 
     async def process_input(self) -> Any:
         """Return the observation of the newest complete capture not used yet.
@@ -145,7 +170,12 @@ class ReactorRobotApp(ReactorApp):
         array, and the state of the capture's ``observe`` message. Its
         ``step`` is the number of steps the session ran before it, and its
         ``skew_us`` is zero for every camera, as the join is exact. Override
-        to shape the observation; call ``super()`` to take the capture.
+        to shape the observation; call ``super()`` to take the capture. In a
+        streamed session the camera readers take every video frame as it
+        arrives, so camera frames reach the policy only through ``super()``:
+        an override that reads ``self.media.<camera>`` itself competes with
+        the readers and gets at most the frames they have not taken yet.
+        Tracks that are not video, such as audio, stay the override's to read.
 
         Returns:
             The :class:`Observation`. An override returns whatever its
@@ -213,6 +243,7 @@ class ReactorRobotApp(ReactorApp):
         entry = StampedState(capture_time_us, state, time.monotonic())
         self._observed.push(entry)
         self._sync.push(STATE_TRACK, entry.capture_time_us, entry.state)
+        self._pushed.set()
 
     async def _dispatch_reactor_event(self, event: ReactorEvent) -> None:
         """Run the lifecycle as a ``ReactorApp`` does, then drop the inputs it ends."""
@@ -223,6 +254,7 @@ class ReactorRobotApp(ReactorApp):
                 self._sync.reset()
                 if isinstance(event, SessionStarted):
                     self._policy_steps = 0
+                    self._unstamped = 0
         elif isinstance(event, ClientDisconnected) and event.total == 0:
             async with self._step_lock:
                 self._observed.clear()
@@ -240,22 +272,32 @@ class ReactorRobotApp(ReactorApp):
                 failure. It ends the model loop, as on a ``ReactorApp``.
         """
         drops = self._gate_drops
+        self._gate_dropped.clear()
+
+        def is_open() -> bool:
+            return self._live.is_set() and self._gate_drops == drops
+
         self._sync.reset()
         for entry in self._observed.entries():
             self._sync.push(STATE_TRACK, entry.capture_time_us, entry.state)
         readers = [
-            asyncio.create_task(read_camera(name, self._input_buffers[name], self._take_frame))
+            asyncio.create_task(
+                read_camera(name, self._input_buffers[name], self._take_frame, is_open)
+            )
             for name in self._cameras
         ]
         pacer = PolicyPacer(float(self.fps) if self._fps_pinned else None)
         try:
-            while self._live.is_set() and self._gate_drops == drops:
+            while is_open():
                 _raise_failed(readers)
-                await pacer.wait()
-                if not (self._live.is_set() and self._gate_drops == drops):
+                await pacer.wait(self._gate_dropped)
+                if not is_open():
                     break
+                # Cleared before the step, so a push while it runs wakes the next wait.
+                self._pushed.clear()
                 if not await self._policy_step(pacer):
-                    await asyncio.sleep(_REFUSED_SLEEP)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self._pushed.wait(), timeout=_REFUSED_SLEEP)
                 else:
                     await asyncio.sleep(0)
         finally:
@@ -285,7 +327,7 @@ class ReactorRobotApp(ReactorApp):
             self._policy_steps += 1
             input_ms = (time.perf_counter() - input_started) * 1000.0
             self._report_input_waits(session)
-            outcome: StepOutcome = await asyncio.to_thread(self._generate, observation)
+            outcome: StepOutcome = await _run_to_end(self._generate, observation)
             output_started = time.perf_counter()
             returned = await self.process_output(outcome)
             stages = self._step_stages(
@@ -309,9 +351,16 @@ class ReactorRobotApp(ReactorApp):
     def _take_frame(self, camera: str, frame: InputFrame) -> None:
         """Hand one camera frame to the synchronizer, or count it when it has no stamp."""
         if frame.capture_time_us is None:
+            if self._unstamped == 0:
+                logger.warning(
+                    "camera frame without a capture stamp dropped; it can never join an "
+                    "observation, so the policy will not step on it",
+                    camera=camera,
+                )
             self._unstamped += 1
             return
         self._sync.push(camera, frame.capture_time_us, frame)
+        self._pushed.set()
 
 
 def _camera_names(cls: type[ReactorApp]) -> tuple[str, ...]:
@@ -321,6 +370,23 @@ def _camera_names(cls: type[ReactorApp]) -> tuple[str, ...]:
         return ()
     _, inputs = holder
     return tuple(name for name, info in inputs.__tracks__.items() if info.kind is TrackKind.VIDEO)
+
+
+async def _run_to_end[**P, R](func: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
+    """Run *func* on a worker thread and return its result, never leaving it running.
+
+    A cancellation that lands while *func* runs is held until *func* returns,
+    then raised: a worker thread cannot be stopped, so the caller waits for
+    it rather than leave it running behind a cancelled task.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({work})
+        raise
 
 
 def _raise_failed(readers: list[asyncio.Task[None]]) -> None:

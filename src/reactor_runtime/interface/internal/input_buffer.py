@@ -161,6 +161,23 @@ class InputBuffer:
                 return self._take_latest(n)
             return self._take_fifo(n)
 
+    def wait_ready(self, timeout: float | None = None) -> bool:
+        """Block until a frame is buffered or the track closes, taking nothing.
+
+        A thread blocked here consumes no frame, so a caller that stops
+        waiting, or never collects the result, leaves every frame buffered.
+
+        Args:
+            timeout: Seconds to wait, or ``None`` to wait indefinitely.
+
+        Returns:
+            Whether a frame was buffered or the track closed before *timeout*.
+        """
+        with self._condition:
+            return self._condition.wait_for(
+                lambda: len(self._buffer) > 0 or self._closed, timeout=timeout
+            )
+
     def _take_latest(self, n: int) -> list[InputFrame]:
         """Return the *n* newest frames and drop the rest. Caller holds the lock."""
         taken = list(self._buffer)[len(self._buffer) - n :]

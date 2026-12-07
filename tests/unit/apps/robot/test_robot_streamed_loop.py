@@ -8,6 +8,7 @@ and robot states arrive as ``observe`` commands; the policy records what each
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
@@ -18,9 +19,16 @@ import pytest
 
 from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
+from reactor_runtime.apps.robot import app as robot_app
 from reactor_runtime.apps.robot.app import NO_OBSERVATION
 from reactor_runtime.apps.robot.loop import PolicyPacer
-from reactor_runtime.core.model import ClientConnected, ClientDisconnected, SessionStarted
+from reactor_runtime.core.model import (
+    ClientConnected,
+    ClientDisconnected,
+    EndReason,
+    SessionEnded,
+    SessionStarted,
+)
 from reactor_runtime.core.values import CompletedStep, ConnId, InputFrame
 from reactor_runtime.interface.events.errors import ApplicationError
 
@@ -63,6 +71,28 @@ class SlowPolicy(RecordingPolicy):
 
 class PacedPolicy(RecordingPolicy):
     fps = 40
+
+
+class SlowPacedPolicy(RecordingPolicy):
+    fps = 1
+
+
+class BlockingPolicy(RecordingPolicy):
+    """Blocks in ``generate()`` until the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.returned = threading.Event()
+
+    def generate(self, input: Observation, /) -> Actions:
+        self.entered.set()
+        self.release.wait(5.0)
+        try:
+            return super().generate(input)
+        finally:
+            self.returned.set()
 
 
 @pytest.fixture(autouse=True)
@@ -188,6 +218,92 @@ async def test_a_frame_without_a_capture_stamp_is_dropped_and_counted() -> None:
     assert app._sync.stats().pushed == 0
 
 
+async def test_the_first_unstamped_frame_of_each_session_is_warned_about(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = RecordingPolicy()
+    _ready(app)
+    await _go_live(app)
+    with caplog.at_level(logging.WARNING, logger=robot_app.__name__):
+        async with _running(app):
+            for _ in range(2):
+                app._input_buffers["scene"].push(_frame(1, None), CONN, app._sessions_started)
+            await _until(lambda: app._unstamped == 2)
+        await app._dispatch_reactor_event(SessionEnded("s", EndReason.STOPPED))
+        await _go_live(app)
+        assert app._unstamped == 0
+        async with _running(app):
+            app._input_buffers["wrist"].push(_frame(1, None), CONN, app._sessions_started)
+            await _until(lambda: app._unstamped == 1)
+
+    cameras = [
+        getattr(record, "reactor_fields", {}).get("camera")
+        for record in caplog.records
+        if "without a capture stamp" in record.getMessage()
+    ]
+    assert cameras == ["scene", "wrist"]
+
+
+async def test_stopping_the_loop_waits_for_a_generate_call_in_flight() -> None:
+    app = BlockingPolicy()
+    _ready(app)
+    await _go_live(app)
+    task = asyncio.create_task(app.run())
+    _capture(app, 0)
+    await _until(app.entered.is_set)
+
+    task.cancel()
+    await asyncio.sleep(0.05)
+    # The model still runs on its thread, so the loop has not ended.
+    assert not task.done()
+
+    app.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert app.returned.is_set()
+
+
+async def test_the_first_capture_of_a_reopened_gate_survives_the_old_readers() -> None:
+    app = RecordingPolicy()
+    _ready(app)
+    await _go_live(app)
+    async with _running(app):
+        _capture(app, 0)
+        await _until(lambda: len(app.observations) == 1)
+        await app._dispatch_reactor_event(SessionEnded("s", EndReason.STOPPED))
+        await _go_live(app)
+        _capture(app, 1)
+        await _until(lambda: len(app.observations) == 2)
+
+    assert app.observations[1].capture_time_us == 2_000
+
+
+async def test_a_gate_drop_ends_the_wait_for_the_next_slot() -> None:
+    app = SlowPacedPolicy()
+    _ready(app)
+    await _go_live(app)
+    async with _running(app):
+        _capture(app, 0)
+        await _until(lambda: len(app.observations) == 1)
+        # The next slot is a second away; the next session steps well before it.
+        await app._dispatch_reactor_event(SessionEnded("s", EndReason.STOPPED))
+        await _go_live(app)
+        _capture(app, 1)
+        await _until(lambda: len(app.observations) == 2, within=0.5)
+
+
+async def test_a_completed_capture_wakes_a_refused_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    # With no fallback in sight, only the push can wake the loop in time.
+    monkeypatch.setattr(robot_app, "_REFUSED_SLEEP", 10.0)
+    app = RecordingPolicy()
+    _ready(app)
+    await _go_live(app)
+    async with _running(app):
+        await asyncio.sleep(0.02)
+        _capture(app, 0)
+        await _until(lambda: len(app.observations) == 1, within=0.5)
+
+
 async def test_generate_runs_off_the_event_loop() -> None:
     app = RecordingPolicy()
     _ready(app)
@@ -277,6 +393,16 @@ async def test_the_pacer_keeps_a_grid_and_skips_missed_slots() -> None:
     pacer.started()
     await pacer.wait()
     assert time.monotonic() - late >= 0.009
+
+
+async def test_a_set_interrupt_ends_the_pacer_wait() -> None:
+    pacer = PolicyPacer(1)
+    pacer.started()
+    interrupt = asyncio.Event()
+    interrupt.set()
+    started = time.monotonic()
+    await pacer.wait(interrupt)
+    assert time.monotonic() - started < 0.1
 
 
 async def test_a_pacer_without_a_rate_never_waits() -> None:
