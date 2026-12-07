@@ -239,21 +239,25 @@ async def test_an_error_from_generate_ends_the_loop(
         await asyncio.wait_for(app.run(), timeout=1.0)
 
 
-async def test_the_inherited_process_output_refuses_actions() -> None:
+async def test_the_inherited_process_output_reports_actions_with_no_media() -> None:
     app = UnadaptedActingPolicy()
-    _ready(app)
+    steps = _ready(app)
     await _go_live(app)
-    with pytest.raises(NotImplementedError):
-        await asyncio.wait_for(app.run(), timeout=1.0)
+    await _run_for(app)
+
+    assert steps
+    assert all(step.error is None for step in steps)
 
 
-async def test_a_policy_that_returns_actions_writes_process_output() -> None:
+async def test_an_override_of_process_output_receives_each_steps_actions() -> None:
     app = ActingPolicy()
     steps = _ready(app)
     await _go_live(app)
     await _run_for(app)
 
     assert app.actions
-    assert len(app.actions) == len(app.observations)
-    assert app.actions[0].rows == 1
+    # The run can stop between generate() and process_output(), so the last
+    # observation may have no actions yet.
+    assert len(app.observations) - len(app.actions) in (0, 1)
+    assert all(actions.rows == 1 for actions in app.actions)
     assert steps
