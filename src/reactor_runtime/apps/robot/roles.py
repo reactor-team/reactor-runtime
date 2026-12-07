@@ -5,7 +5,7 @@ Every connection of a robot session plays one role, named by the class's
 command and is answered with ``joined``, sent to that connection only::
 
     {"type": "join", "data": {"role": "robot"}}
-    {"type": "joined", "data": {"role": "robot", "step": true}}
+    {"type": "joined", "data": {"role": "robot", "step": true, "commands": ["observe", "join"]}}
 
 ``join`` is a connection's first command, sent once: any other command
 before it is refused with :data:`NOT_JOINED`, and a second ``join`` with
