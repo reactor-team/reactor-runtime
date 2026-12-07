@@ -9,7 +9,7 @@ import pytest
 
 from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
-from reactor_runtime.apps.robot.history import HistoryWindow
+from reactor_runtime.apps.robot.history import HISTORY_MAX_ITEMS, HistoryWindow
 from reactor_runtime.core.model import ClientDisconnected, SessionStarted
 from reactor_runtime.core.values import ConnId, InputFrame
 from reactor_runtime.interface.events.errors import ApplicationError
@@ -96,6 +96,22 @@ class TestHistoryWindow:
         for n in range(10):
             history.push("state", 1_000_000 + n, n)
         assert history.held() == 4
+
+    def test_a_track_faster_than_max_items_is_thinned_not_cut_short(self) -> None:
+        period_us = 10_000_000
+        frame_us = 16_667
+        history = HistoryWindow(("scene",), length=3, period_us=period_us)
+        frames = 2 * period_us // frame_us + 2
+        for n in range(frames):
+            history.push("scene", n * frame_us, n * frame_us)
+        newest = (frames - 1) * frame_us
+        assert history.held() <= HISTORY_MAX_ITEMS
+        window = history.window("scene", newest, newest, newest)
+        assert window is not None
+        oldest, middle, _ = window
+        span_step = 2 * period_us // HISTORY_MAX_ITEMS + frame_us
+        assert abs(oldest - (newest - 2 * period_us)) <= span_step
+        assert abs(middle - (newest - period_us)) <= span_step
 
     def test_reset_drops_everything(self) -> None:
         history = self._history()

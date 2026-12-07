@@ -37,7 +37,7 @@ HISTORY_FILL: tuple[str, ...] = get_args(HistoryFill)
 """Every value ``history_fill`` accepts."""
 
 HISTORY_MAX_ITEMS = 512
-"""The most items a :class:`HistoryWindow` keeps per track by default, whatever their stamps."""
+"""The most items a :class:`HistoryWindow` keeps per track by default; a faster track is thinned."""
 
 
 class _Track:
@@ -58,7 +58,22 @@ class _Track:
         self.stamps.insert(at, capture_time_us)
         self.items.insert(at, item)
         if len(self.stamps) > max_items:
-            del self.stamps[0], self.items[0]
+            self._thin()
+
+    def _thin(self) -> None:
+        """Drop the item whose loss leaves the smallest gap, keeping the oldest and newest.
+
+        Dropping an inner item merges the two gaps around it; the smallest
+        merged gap goes, the older one on a tie, so a track that arrives faster
+        than it can be held keeps items spread evenly over its span. With fewer
+        than three items held, the oldest goes.
+        """
+        stamps = self.stamps
+        if len(stamps) < 3:
+            del stamps[0], self.items[0]
+            return
+        drop = min(range(1, len(stamps) - 1), key=lambda at: stamps[at + 1] - stamps[at - 1])
+        del stamps[drop], self.items[drop]
 
     def newest_at_or_before(self, bound_us: int) -> int | None:
         at = bisect.bisect_right(self.stamps, bound_us) - 1
@@ -82,9 +97,12 @@ class HistoryWindow:
     track already holds replaces the one held. Each push drops, on its
     track, what no window can need for a capture stamped ``lag_us`` before
     the newest item or later, so a track holds about ``length`` periods plus
-    ``lag_us`` of items, and never more than ``max_items``: past that, its
-    oldest item goes first. A capture older than that finds the slots it
-    needs gone, and fills them as ``fill`` says.
+    ``lag_us`` of items, and never more than ``max_items``. A track that
+    arrives faster than that is thinned where it is densest, keeping its
+    oldest and newest items, so the span a window needs stays covered and each
+    slot gets an item at most the span over ``max_items`` from its instant. A
+    capture older than the span finds the slots it needs gone, and fills them
+    as ``fill`` says.
 
     Not thread-safe: it lives on the model's event loop and is touched only
     there.
