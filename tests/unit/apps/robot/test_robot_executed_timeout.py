@@ -219,6 +219,23 @@ async def test_the_reports_expire_a_wait_only_past_its_deadline() -> None:
     assert reports.held() == 0
 
 
+def test_a_report_past_the_deadline_does_not_count_before_expire_runs() -> None:
+    reports = ExecutedReports(timeout_s=0.5)
+    reports.sent(3, wait=True, now=10.0)
+    assert not reports.report(3, 2, now=10.5)
+    assert reports.awaiting == 3
+    assert reports.expire(now=10.5) == 3
+    assert reports.take_rows() is None
+
+
+def test_a_report_within_the_deadline_counts() -> None:
+    reports = ExecutedReports(timeout_s=0.5)
+    reports.sent(3, wait=True, now=10.0)
+    assert reports.report(3, 2, now=10.4)
+    assert reports.awaiting is None
+    assert reports.take_rows() == 2
+
+
 def test_reports_without_a_timeout_never_expire() -> None:
     reports = ExecutedReports()
     reports.sent(0, wait=True, now=0.0)

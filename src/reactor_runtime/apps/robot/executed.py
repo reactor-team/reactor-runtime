@@ -197,14 +197,27 @@ class ExecutedReports:
         self._reported.set()
         return step
 
-    def report(self, step: int, rows: int) -> bool:
+    def report(self, step: int, rows: int, now: float | None = None) -> bool:
         """Take the robot's report that it played *rows* rows of *step*'s chunk.
 
+        A report for an awaited chunk that comes at or past the wait's deadline
+        does not count, whether or not :meth:`expire` has run yet: the wait is
+        left for :meth:`expire` to end as timed out.
+
+        Args:
+            step: The step of the chunk played.
+            rows: How many of its rows were played.
+            now: The runtime's monotonic clock in seconds; read from
+                :func:`time.monotonic` when ``None``.
+
         Returns:
-            Whether the report counts: it is for the newest chunk sent. A
-            report that counts ends the wait for that chunk.
+            Whether the report counts: it is for the newest chunk sent, and
+            within its wait's deadline when it is awaited. A report that counts
+            ends the wait for that chunk.
         """
         if step != self._sent:
+            return False
+        if self._awaiting == step and self.remaining(now) == 0:
             return False
         self._rows = rows
         if self._awaiting == step:
