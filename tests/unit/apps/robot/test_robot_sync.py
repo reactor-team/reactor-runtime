@@ -54,9 +54,10 @@ class TestConstruction:
             InputSynchronizer(**kwargs)
 
     def test_push_refuses_unknown_track(self) -> None:
+        sync = _sync()
         with pytest.raises(KeyError, match="unknown track 'top'"):
-            _sync().push("top", 1, "frame")
-        assert _sync().stats().pushed == 0
+            sync.push("top", 1, "frame")
+        assert sync.stats().pushed == 0
 
 
 class TestExactJoin:

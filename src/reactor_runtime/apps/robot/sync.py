@@ -24,8 +24,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
-SYNC_BUFFER_SIZE = 4
-"""How many items each track keeps by default."""
+SYNC_BUFFER_SIZE = 8
+"""How many items each track keeps by default: a quarter of a second at 30 Hz."""
 
 
 @dataclass(frozen=True)
@@ -144,6 +144,12 @@ class InputSynchronizer:
     policy at most once and never after a newer one. Taking a set discards,
     on every track, the items stamped at or before it.
 
+    A track can run at most ``buffer`` captures ahead of the slowest one. If
+    the robot state, say, arrives more than ``buffer`` captures before the
+    camera frames of the same capture, its item is dropped before they arrive
+    and that capture never joins: :meth:`take` keeps returning ``None`` while
+    the lag lasts, and the only sign is :attr:`SyncStats.dropped` rising.
+
     Items are kept as pushed, without copying or checking them.
 
     Not thread-safe: it lives on the model's event loop and is touched only
@@ -152,12 +158,13 @@ class InputSynchronizer:
     Args:
         tracks: The camera tracks, whose items land in :attr:`InputSet.frames`.
         data_tracks: The data tracks, such as the robot state, whose items land
-            in :attr:`InputSet.data`. None by default.
+            in :attr:`InputSet.data`. Empty by default.
         reference: The track whose stamps define the captures, one of
             ``tracks`` or ``data_tracks``. Defaults to the first camera track,
             or the first data track when there is no camera track.
-        buffer: How many items each track keeps. At least 1. Defaults to
-            :data:`SYNC_BUFFER_SIZE`.
+        buffer: How many items each track keeps, and so how many captures a
+            track can run ahead of the slowest one and still join. At least 1.
+            Defaults to :data:`SYNC_BUFFER_SIZE`.
 
     Raises:
         ValueError: There is no track at all, a track name appears twice,
