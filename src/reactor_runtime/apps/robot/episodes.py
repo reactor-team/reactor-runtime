@@ -141,7 +141,8 @@ def episode_hooks(cls: type) -> dict[str, Callable[..., Any]]:
 
     Raises:
         TypeError: If two methods are marked with the same hook, in the same
-            class or in a subclass, or a subclass replaces a hook with
+            class or in a subclass, one method name is marked with both hooks
+            across the class's bases, or a subclass replaces a hook with
             something that is not a method taking ``episode``.
     """
     owners: dict[str, tuple[type, str]] = {}
@@ -158,6 +159,13 @@ def episode_hooks(cls: type) -> dict[str, Callable[..., Any]]:
                         "episode hook, so override the inherited one and call super()"
                     )
                 owners.setdefault(kind, (klass, attr_name))
+    if len(owners) == 2 and len({attr_name for _, attr_name in owners.values()}) == 1:
+        (first, name), (second, _) = owners.values()
+        raise TypeError(
+            f"{first.__qualname__}.{name} and {second.__qualname__}.{name} mark the same "
+            "method name with both @episode_started and @episode_ended; one method "
+            "cannot be both hooks, so give each hook a method of its own"
+        )
     hooks: dict[str, Callable[..., Any]] = {}
     for kind, (klass, attr_name) in owners.items():
         hook = inspect.getattr_static(cls, attr_name)

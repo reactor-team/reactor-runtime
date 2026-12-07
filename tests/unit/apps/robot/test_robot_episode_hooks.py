@@ -8,7 +8,6 @@ over, and observations come out of the default ``process_input()``.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
 from typing import Any
 
@@ -84,7 +83,7 @@ class HistoryPolicy(HookedPolicy):
 
 
 class RepeatingPolicy(HookedPolicy):
-    sync_deadline_ms = 1
+    sync_deadline_ms = 0
     on_late = "repeat_last"
 
 
@@ -124,10 +123,11 @@ def _frame(stamp: int, value: int) -> InputFrame:
 
 
 def _capture(app: ReactorRobotApp, stamp: int, value: int, *, wrist: bool = True) -> None:
-    app._take_frame("scene", _frame(stamp, value), None)
+    # The reference frame goes last, so with a zero deadline the others join it.
     if wrist:
         app._take_frame("wrist", _frame(stamp, value), None)
     app._observe(capture_time_us=stamp, state={"n": value})
+    app._take_frame("scene", _frame(stamp, value), None)
 
 
 async def _observation(app: ReactorRobotApp) -> Observation:
@@ -179,6 +179,18 @@ def test_a_subclass_extends_a_hook_by_overriding_it() -> None:
 
     assert Extended.__robot_episode_hooks__["episode_started"] is Extended.__dict__["begin"]
     assert ReactorRobotApp.__robot_episode_hooks__ == {}
+
+
+def test_one_method_name_cannot_be_both_hooks_across_a_subclass() -> None:
+    class Base(ReactorRobotApp):
+        @episode_started
+        def hook(self, episode: Episode) -> None: ...
+
+    with pytest.raises(TypeError, match="both @episode_started and @episode_ended"):
+
+        class Swapped(Base):
+            @episode_ended
+            def hook(self, episode: Episode) -> None: ...
 
 
 def test_a_subclass_cannot_replace_a_hook_with_a_non_method() -> None:
@@ -383,8 +395,6 @@ async def test_repeat_last_never_repeats_an_item_of_the_last_episode() -> None:
     _capture(app, 3_000, 3)
     assert (await _observation(app)).capture_time_us == 3_000
     _capture(app, 4_000, 4, wrist=False)
-    # The wrist is late, and repeated, once the deadline has passed.
-    await asyncio.sleep(0.005)
     obs = await _observation(app)
     assert obs.capture_time_us == 4_000
     assert obs.repeated == {"wrist"}
@@ -442,18 +452,13 @@ def test_a_clock_jump_after_a_cut_starts_over() -> None:
 
 
 def test_after_a_cut_repeat_last_has_nothing_to_repeat_until_a_new_set() -> None:
-    now = [0.0]
-    sync = InputSynchronizer(
-        tracks=("scene", "wrist"), deadline_us=0, on_late="repeat_last", clock=lambda: now[0]
-    )
-    # Both arrive at the same instant, so neither is late.
-    sync.push("scene", 1_000, "s1")
+    sync = InputSynchronizer(tracks=("scene", "wrist"), deadline_us=0, on_late="repeat_last")
     sync.push("wrist", 1_000, "w1")
+    sync.push("scene", 1_000, "s1")
     assert sync.take() is not None
 
     sync.cut()
     sync.push("scene", 2_000, "s2")
-    now[0] = 1.0
 
     assert sync.take() is None
     assert sync.stats().late_dropped == 1
