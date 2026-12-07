@@ -98,6 +98,17 @@ def test_a_subclass_cannot_declare_its_own_observe() -> None:
                 pass
 
 
+def test_a_subclass_cannot_override_observe_under_its_method_name() -> None:
+    from reactor_runtime import event
+
+    with pytest.raises(TypeError, match="rebinds the observe command"):
+
+        class Overriding(ReactorRobotApp):
+            @event(name="observe")
+            def _observe(self, capture_time_us: int) -> None:
+                pass
+
+
 async def test_valid_messages_land_in_the_buffer_in_stamp_order() -> None:
     app = Policy()
     replies = _ready(app)

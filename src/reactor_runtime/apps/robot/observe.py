@@ -6,8 +6,8 @@ A robot sends its state on the data channel as the ``observe`` command::
 
 ``capture_time_us`` is the stamp of the capture the state belongs to, on the
 robot's monotonic clock, the same stamp its camera frames carry. The
-:class:`ObserveBuffer` keeps the newest of these, in stamp order, until the
-camera frames of the same capture arrive.
+:class:`ObserveBuffer` keeps the newest of these in stamp order, bounded until
+they are replaced, evicted, or cleared at a session or connection boundary.
 """
 
 from __future__ import annotations
@@ -36,8 +36,8 @@ class StampedState:
     Attributes:
         capture_time_us: The capture stamp, in microseconds on the robot's
             monotonic clock. Zero or more.
-        state: The robot state, as the JSON object the robot sent. A read-only
-            copy.
+        state: The robot state, as the JSON object the robot sent. A shallow,
+            read-only copy: nested arrays and objects are shared, not frozen.
         received_at: When the runtime received it, in seconds on its own
             monotonic clock.
     """

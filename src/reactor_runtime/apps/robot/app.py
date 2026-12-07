@@ -22,6 +22,7 @@ from reactor_runtime.core.model import (
 from reactor_runtime.interface.app import ReactorApp
 from reactor_runtime.interface.events.decorators import event
 from reactor_runtime.interface.events.errors import CommandError
+from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.log import get_logger
 
 logger = get_logger(__name__)
@@ -58,6 +59,25 @@ class ReactorRobotApp(ReactorApp):
     """
 
     _observed: ObserveBuffer
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Build the contract as a ``ReactorApp`` does, then keep ``observe`` built in.
+
+        A subclass ``@event`` named ``observe`` on a method of another name is
+        already a duplicate command; one on a method named ``_observe`` would
+        be taken as an override, so it is refused here.
+
+        Raises:
+            TypeError: The subclass rebinds the ``observe`` command.
+        """
+        super().__init_subclass__(**kwargs)
+        observe = ModelContract.of(cls).commands.get("observe")
+        if observe is None or observe.handler is not ReactorRobotApp.__dict__["_observe"]:
+            raise TypeError(
+                f"{cls.__qualname__} rebinds the observe command. A ReactorRobotApp "
+                f"takes the robot state as its built-in observe command; a subclass "
+                f"cannot declare its own."
+            )
 
     def _on_loop_ready(self) -> None:
         """Create the loop-bound state, the session's observe buffer included."""
@@ -104,6 +124,8 @@ class ReactorRobotApp(ReactorApp):
         """Run the lifecycle as a ``ReactorApp`` does, then drop the states it ends."""
         await super()._dispatch_reactor_event(event)
         if isinstance(event, SessionStarted | SessionEnded):
-            self._observed.reset()
+            async with self._step_lock:
+                self._observed.reset()
         elif isinstance(event, ClientDisconnected) and event.total == 0:
-            self._observed.clear()
+            async with self._step_lock:
+                self._observed.clear()
