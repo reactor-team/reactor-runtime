@@ -62,6 +62,38 @@ class TestDeadline:
         assert taken.missing == frozenset()
         assert sync.stats().late == 0
 
+    @pytest.mark.parametrize(
+        ("on_late", "missing", "repeated"),
+        [("partial", {"wrist"}, set()), ("repeat_last", set(), {"wrist"})],
+    )
+    def test_a_track_that_arrives_after_the_deadline_is_not_joined(
+        self, on_late: OnLate, missing: set[str], repeated: set[str]
+    ) -> None:
+        clock = FakeClock()
+        sync = _sync(on_late, clock)
+        _complete(sync, 1_000, 1)
+        assert sync.take() is not None
+        sync.push("scene", 2_000, "s2")
+        sync.push("state", 2_000, {"n": 2})
+        clock.advance_us(DEADLINE_US)
+        sync.push("wrist", 2_000, "w2")
+        taken = sync.take()
+        assert taken is not None
+        assert taken.missing == missing
+        assert taken.repeated == repeated
+        assert taken.frames.get("wrist") != "w2"
+        assert sync.stats().late == 1
+
+    def test_a_track_that_arrives_after_the_deadline_drops_the_capture(self) -> None:
+        clock = FakeClock()
+        sync = _sync("drop", clock)
+        sync.push("scene", 2_000, "s2")
+        sync.push("state", 2_000, {"n": 2})
+        clock.advance_us(DEADLINE_US)
+        sync.push("wrist", 2_000, "w2")
+        assert sync.take() is None
+        assert sync.stats().late_dropped == 1
+
     def test_the_deadline_runs_from_the_reference_items_arrival(self) -> None:
         clock = FakeClock()
         sync = _sync("partial", clock)
@@ -286,13 +318,15 @@ class TestAppSettings:
 
         app = Repeating()
         app._on_loop_ready()
-        app._take_frame("scene", _frame(1_000))
+        # With a zero deadline only the items held when the reference frame
+        # arrives join its capture, so they go in first.
         app._take_frame("wrist", _frame(1_000))
         app._observe(capture_time_us=1_000, state={"n": 1})
+        app._take_frame("scene", _frame(1_000))
         first = await app.process_input()
         assert isinstance(first, Observation)
-        app._take_frame("scene", _frame(2_000))
         app._observe(capture_time_us=2_000, state={"n": 2})
+        app._take_frame("scene", _frame(2_000))
         obs = await app.process_input()
         assert isinstance(obs, Observation)
         assert obs.capture_time_us == 2_000

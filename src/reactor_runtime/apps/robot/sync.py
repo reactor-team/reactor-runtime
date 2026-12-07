@@ -481,21 +481,25 @@ class InputSynchronizer:
     ) -> _Join | Literal["wait", "drop"]:
         """Return what each track gives the capture *stamp*, or whether it waits or is dropped.
 
-        Only the arrival of the capture's reference item and *now*, both on
-        the runtime's clock, decide whether the deadline has passed; the wait
-        is counted in whole microseconds.
+        Only arrivals and *now*, all on the runtime's clock, decide whether the
+        deadline has passed, counted in whole microseconds from the arrival of
+        the capture's reference item. An item that arrived at or after the
+        deadline is late for this capture even when it is held when the
+        capture is resolved.
         """
         items: dict[str, tuple[int, Any]] = {}
         late: list[str] = []
         for name, ring in self._rings.items():
             at = ring.nearest(stamp, self._tolerance_us, self._last_used.get(name))
-            if at is None:
+            if at is None or (
+                name != self._reference and self._past_deadline(arrived_at, ring.arrivals[at])
+            ):
                 late.append(name)
             else:
                 items[name] = (ring.stamps[at], ring.items[at])
         if not late:
             return _Join(items)
-        if self._deadline_us is None or round((now - arrived_at) * 1_000_000) < self._deadline_us:
+        if not self._past_deadline(arrived_at, now):
             return "wait"
         if self._on_late == "partial":
             return _Join(items, missing=frozenset(late))
@@ -503,6 +507,13 @@ class InputSynchronizer:
             items.update({name: self._last_items[name] for name in late})
             return _Join(items, repeated=frozenset(late))
         return "drop"
+
+    def _past_deadline(self, arrived_at: float, at: float) -> bool:
+        """Return whether *at* is past the deadline of a capture whose reference arrived then."""
+        return (
+            self._deadline_us is not None
+            and round((at - arrived_at) * 1_000_000) >= self._deadline_us
+        )
 
     def _hand_out(self, stamp: int, joined: _Join) -> InputSet:
         """Take the set *joined* gives the capture *stamp* and trim every ring behind it."""
