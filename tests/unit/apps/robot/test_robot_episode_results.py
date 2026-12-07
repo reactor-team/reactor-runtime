@@ -84,6 +84,11 @@ class FailingPolicy(ResultsPolicy):
         raise RuntimeError("no chunk")
 
 
+class NanPolicy(ResultsPolicy):
+    def generate(self, input: Observation, /) -> Actions:
+        return Actions([[0.0, 0.5]], dt_ms=10.0, names=["j0", "j1"], extra={"score": float("inf")})
+
+
 class FilingPolicy(ResultsPolicy):
     """A process_output() that keeps its own files, one under a name the class owns."""
 
@@ -219,6 +224,21 @@ async def test_a_failed_step_keeps_no_file() -> None:
 
     assert steps[0].error == "RuntimeError: no chunk"
     assert steps[0].files == {}
+
+
+async def test_a_step_json_cannot_hold_is_left_out_and_the_loop_goes_on() -> None:
+    app, sent, steps = _ready(NanPolicy())
+    await _live(app)
+    await _send(app, "start_episode")
+
+    assert await _step(app, 1_000)
+    assert await _step(app, 2_000)
+
+    assert len(steps) == 2
+    assert [step.error for step in steps] == [None, None]
+    assert all("step.json" not in step.files for step in steps)
+    assert "episode.json" in steps[0].files
+    assert len([m for m in sent if isinstance(m, ActionsMessage)]) == 2
 
 
 async def test_the_class_files_replace_a_returned_file_of_the_same_name() -> None:

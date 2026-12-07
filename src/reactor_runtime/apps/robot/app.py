@@ -1624,7 +1624,9 @@ class ReactorRobotApp(ReactorApp):
         """Return what the running step keeps in its step result, or ``None`` without a capture.
 
         Called under the step lock once the step's actions went out and its
-        episode ended, if the step ended it.
+        episode ended, if the step ended it. A file whose record JSON cannot
+        hold, such as one with a NaN or an infinite number, is left out and
+        logged; the step and the loop go on.
         """
         capture = self._capture
         if capture is None:
@@ -1647,19 +1649,23 @@ class ReactorRobotApp(ReactorApp):
             capture_to_action_ms=None if message is None else message.capture_to_action_ms,
             observation=observed,
         )
-        files = {STEP_FILE: encode_json(record)}
+        files: dict[str, bytes] = {}
+        _encode_into(files, STEP_FILE, record, capture.step)
         if self._episodes.started == capture.episode:
-            files[EPISODE_FILE] = encode_json(
+            _encode_into(
+                files,
+                EPISODE_FILE,
                 episode_record(
                     episode_id=capture.episode,
                     steps=self._episodes.steps,
                     duration_ms=self._episodes.duration_ms,
                     outcome=None if self._episodes.running else self._episodes.ended_by,
-                )
+                ),
+                capture.step,
             )
         if not self.save_observations or observed is None:
             return _SavedStep(files)
-        files[STATE_FILE] = encode_json(dict(observed.state))
+        _encode_into(files, STATE_FILE, dict(observed.state), capture.step)
         frames = {name: observed.frames[name] for name in self._cameras if name in observed.frames}
         return _SavedStep(files, frames)
 
@@ -2041,3 +2047,11 @@ def _raise_failed(readers: list[asyncio.Task[None]]) -> None:
             error = reader.exception()
             if error is not None:
                 raise error
+
+
+def _encode_into(files: dict[str, bytes], name: str, record: Mapping[str, Any], step: int) -> None:
+    """Add *record* to *files* as JSON under *name*, or log and leave it out when it cannot be."""
+    try:
+        files[name] = encode_json(record)
+    except (TypeError, ValueError) as unsavable:
+        logger.warning("step result file not saved", file=name, step=step, reason=str(unsavable))
