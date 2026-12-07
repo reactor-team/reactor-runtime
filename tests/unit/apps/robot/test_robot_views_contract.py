@@ -16,6 +16,7 @@ from reactor_runtime.apps.robot.views import view_name
 from reactor_runtime.core.values import TrackDirection, TrackKind
 from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.interface.model.schema import track_schema
+from reactor_runtime.interface.tracks import OUTPUT_REGISTRY
 from reactor_runtime.interface.tracks.input import INPUT_REGISTRY
 
 
@@ -148,6 +149,7 @@ def test_leaving_the_clashing_camera_out_of_views_is_accepted(
     [
         ("scene", "must be None or a collection of camera names"),
         (3, "must be None or a collection of camera names"),
+        ((name for name in ("scene",)), "must be None or a collection of camera names"),
         (("arm",), "names 'arm', which is not one of its cameras"),
         (("mic",), "names 'mic', which is not one of its cameras"),
         ((1,), "names 1, which is not one of its cameras"),
@@ -162,6 +164,30 @@ def test_a_views_setting_that_is_not_cameras_fails_when_the_class_is_defined(
         class Policy(ReactorRobotApp):
             media: Cameras
             views = setting
+
+
+def test_a_view_that_would_replace_an_output_of_the_same_name_fails() -> None:
+    class PolicySceneView(Output):
+        telemetry: Video
+
+    with pytest.raises(TypeError, match="'PolicySceneView', but an output of that name"):
+
+        class Policy(ReactorRobotApp):
+            media: Cameras
+
+    assert OUTPUT_REGISTRY["PolicySceneView"] is PolicySceneView
+
+
+def test_a_class_redefined_under_the_same_name_replaces_its_own_views() -> None:
+    class Policy(ReactorRobotApp):
+        media: Cameras
+
+    first = Policy.view_outputs()["scene"]
+
+    class Policy(ReactorRobotApp):
+        media: Cameras
+
+    assert Policy.view_outputs()["scene"] is not first
 
 
 def test_a_subclass_reads_its_own_views() -> None:

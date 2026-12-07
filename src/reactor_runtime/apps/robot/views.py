@@ -12,13 +12,16 @@ schema like any other track, and a client resumes it to watch it.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
-from reactor_runtime.interface.tracks import Output, Video
+from reactor_runtime.interface.tracks import OUTPUT_REGISTRY, Output, Video
 
 VIEW_SUFFIX = "_view"
 """What a camera's name ends with to name its view."""
+
+_VIEW_MARK = "__robot_view__"
+"""Set on each generated view class, so a class redefined later may replace its own views."""
 
 
 def view_name(camera: str) -> str:
@@ -39,12 +42,13 @@ def resolve_views(owner: str, cameras: tuple[str, ...], views: Any) -> tuple[str
         The cameras to view, in the order *cameras* declares them.
 
     Raises:
-        TypeError: *views* is a string or not a collection, or names a camera
+        TypeError: *views* is a string or not a collection (a generator or
+            another one-shot iterable included), or names a camera
             the class does not have, or the same camera twice.
     """
     if views is None:
         return cameras
-    if isinstance(views, str | bytes) or not isinstance(views, Iterable):
+    if isinstance(views, str | bytes) or not isinstance(views, Collection):
         raise TypeError(
             f"{owner}.views must be None or a collection of camera names, got {views!r}"
         )
@@ -80,7 +84,9 @@ def declare_views(
 
     Raises:
         TypeError: A view's name is also the name of one of the class's
-            inputs, so the track would be declared in both directions.
+            inputs, so the track would be declared in both directions, or the
+            view's output class, ``<Class><Camera>View``, would take the
+            registry name of an output the model already declares.
     """
     taken = set(inputs)
     declared: dict[str, type[Output]] = {}
@@ -93,14 +99,23 @@ def declare_views(
                 "out of views"
             )
         title = "".join(part.capitalize() for part in name.split("_"))
+        class_name = f"{owner.__name__}{title}"
+        existing = OUTPUT_REGISTRY.get(class_name)
+        if existing is not None and not getattr(existing, _VIEW_MARK, False):
+            raise TypeError(
+                f"{owner.__qualname__} declares the view of its camera {camera!r} as the "
+                f"output {class_name!r}, but an output of that name is already declared; "
+                f"rename that output or leave {camera!r} out of views"
+            )
         declared[camera] = type(
-            f"{owner.__name__}{title}",
+            class_name,
             (Output,),
             {
                 "__module__": owner.__module__,
                 "__qualname__": f"{owner.__qualname__}.{title}",
                 "__annotations__": {name: Video},
                 "__doc__": f"The view of the camera {camera!r} of {owner.__qualname__}.",
+                _VIEW_MARK: True,
             },
         )
     return declared
