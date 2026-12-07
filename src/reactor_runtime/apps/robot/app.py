@@ -969,7 +969,9 @@ class ReactorRobotApp(ReactorApp):
         returned :class:`Actions` is reported with the ``actions`` message's
         fields as its ``data``, which the requester reads in the step's
         result, and every other connection gets the ``actions`` message
-        itself.
+        itself. Once the actions went out, the step succeeds for the requester
+        too: data or an error ``process_output()`` returned is logged and
+        dropped.
         """
         async with self._step_lock:
             session = self._sessions_started
@@ -1029,6 +1031,15 @@ class ReactorRobotApp(ReactorApp):
         if undelivered is not None:
             report = replace(report, error=undelivered)
         elif message is not None:
+            if report.error is not None:
+                # Everyone else already has these actions; the requester must
+                # read the same ones, so the step reports success.
+                logger.warning(
+                    "step error from process_output() dropped: the step's actions went out",
+                    step=message.step,
+                    error=report.error,
+                )
+                report = replace(report, error=None)
             if report.data is not None:
                 logger.warning(
                     "step data from process_output() replaced by the step's actions",

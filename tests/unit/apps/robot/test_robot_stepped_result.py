@@ -79,11 +79,18 @@ class DataArm(ChunkArm):
         return StepCompleted(data={"mine": True})
 
 
+class ErrorArm(ChunkArm):
+    """A process_output() that reports an error for a step whose actions went out."""
+
+    async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
+        return StepCompleted(error="mine")
+
+
 @pytest.fixture(autouse=True)
 def _seed_registries(
     isolate_interface_registries: None, register_model: Callable[[type], None]
 ) -> None:
-    for cls in (ChunkArm, FlakyArm, UnserializableArm, DataArm):
+    for cls in (ChunkArm, FlakyArm, UnserializableArm, DataArm, ErrorArm):
         register_model(cls)
 
 
@@ -296,6 +303,20 @@ async def test_the_actions_replace_the_data_process_output_returned() -> None:
 
     [step] = harness.steps
     assert _data(step)["extra"] == {"n": 3}
+    [message] = harness.to(OPERATOR, ActionsMessage)
+    assert actions_data(message) == _data(step)
+
+
+async def test_the_requester_reads_the_actions_others_got_even_if_process_output_failed() -> None:
+    harness = await _stepped(ErrorArm())
+    try:
+        harness.step("r1", 50_000, 3)
+        await harness.settle()
+    finally:
+        await harness.stop()
+
+    [step] = harness.steps
+    assert step.error is None
     [message] = harness.to(OPERATOR, ActionsMessage)
     assert actions_data(message) == _data(step)
 
