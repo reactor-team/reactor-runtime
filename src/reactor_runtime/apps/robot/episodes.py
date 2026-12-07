@@ -125,8 +125,9 @@ class Episode:
         task: The task ``start_episode`` gave, or ``None`` when it gave none
             or the episode started on its own.
         seed: The seed ``start_episode`` gave, or ``None``.
-        metadata: The metadata ``start_episode`` gave, read-only; empty when
-            it gave none.
+        metadata: The metadata ``start_episode`` gave, read-only all the way
+            down: each JSON object in it is a read-only mapping and each array
+            a tuple. Empty when it gave none.
     """
 
     index: int
@@ -138,8 +139,26 @@ class Episode:
     metadata: Mapping[str, Any] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
-        """Keep a read-only copy of the metadata the caller passed."""
-        object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
+        """Keep a read-only copy of the metadata the caller passed, nested values included."""
+        object.__setattr__(self, "metadata", freeze_json(dict(self.metadata)))
+
+
+def freeze_json(value: Any) -> Any:
+    """Return a read-only copy of the JSON *value*: objects as mappings, arrays as tuples."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: freeze_json(item) for key, item in value.items()})
+    if isinstance(value, list | tuple):
+        return tuple(freeze_json(item) for item in value)
+    return value
+
+
+def thaw_json(value: Any) -> Any:
+    """Return a plain, mutable copy of a value :func:`freeze_json` made, ready to serialize."""
+    if isinstance(value, Mapping):
+        return {key: thaw_json(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [thaw_json(item) for item in value]
+    return value
 
 
 def parse_episode_start(task: Any, seed: Any, metadata: Any) -> str | None:

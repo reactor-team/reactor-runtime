@@ -206,6 +206,19 @@ async def test_the_episode_metadata_is_read_only() -> None:
         metadata["try"] = 3
 
 
+async def test_nested_metadata_is_read_only_and_reaches_every_consumer_as_sent() -> None:
+    app, wire = await _live(FieldsPolicy())
+    sent = {"arm": {"joints": [1, 2]}, "tags": ["a"]}
+    await _send(app, "start_episode", metadata=sent)
+
+    [(_, episode)] = app.heard
+    nested: Any = episode.metadata["arm"]
+    with pytest.raises(TypeError):
+        nested["joints"] = []
+    assert episode.metadata["arm"]["joints"] == (1, 2)
+    assert wire.of(EpisodeStarted)[0].to_wire_format()["data"]["metadata"] == sent
+
+
 @pytest.mark.parametrize(
     "fields",
     [

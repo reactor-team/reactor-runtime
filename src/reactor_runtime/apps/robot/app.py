@@ -29,6 +29,7 @@ from reactor_runtime.apps.robot.episodes import (
     episode_hooks,
     episode_seed,
     parse_episode_start,
+    thaw_json,
 )
 from reactor_runtime.apps.robot.executed import (
     INVALID_EXECUTED,
@@ -1399,11 +1400,13 @@ class ReactorRobotApp(ReactorApp):
         await self._call_hook(
             self.__robot_episode_hooks__.get("episode_started"), None, episode=episode
         )
-        started = EpisodeStarted(
-            episode_id=episode.index,
-            task=episode.task,
-            seed=episode.seed,
-            metadata=dict(episode.metadata),
+        await self.send(
+            EpisodeStarted(
+                episode_id=episode.index,
+                task=episode.task,
+                seed=episode.seed,
+                metadata=thaw_json(episode.metadata),
+            )
         )
         await self.send(started)
         self._status_if_changed()
@@ -1753,7 +1756,7 @@ class ReactorRobotApp(ReactorApp):
                     episode_id=capture.episode,
                     task=episode.task,
                     seed=episode.seed,
-                    metadata=dict(episode.metadata),
+                    metadata=thaw_json(episode.metadata),
                     steps=self._episodes.steps,
                     duration_ms=self._episodes.duration_ms,
                     outcome=episode.outcome,
