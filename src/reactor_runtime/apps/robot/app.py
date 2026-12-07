@@ -488,12 +488,15 @@ class ReactorRobotApp(ReactorApp):
     ) -> None:
         """Keep the state of one capture.
 
+        A state whose stamp is stale for the synchronizer is dropped there and
+        not kept for the session either, so it never joins a later capture.
+
         The contract checks both fields before the handler runs, so a malformed
         message never reaches it.
         """
         entry = StampedState(capture_time_us, state, time.monotonic())
-        self._push_state(entry)
-        self._observed.push(entry)
+        if self._push_state(entry) != "stale":
+            self._observed.push(entry)
         self._pushed.set()
 
     def _put(self, queue: asyncio.Queue[Inbound], item: Inbound) -> None:
@@ -815,17 +818,16 @@ class ReactorRobotApp(ReactorApp):
         )
         return None
 
-    def _push_state(self, entry: StampedState) -> None:
-        """Hand one stamped robot state to the synchronizer, with when it arrived."""
-        self._on_pushed(
+    def _push_state(self, entry: StampedState) -> Pushed:
+        """Hand one stamped robot state to the synchronizer and return what became of it."""
+        pushed = self._sync.push(
             STATE_TRACK,
-            self._sync.push(
-                STATE_TRACK,
-                entry.capture_time_us,
-                _Received(entry.state, entry.received_at),
-                arrived_at=entry.received_at,
-            ),
+            entry.capture_time_us,
+            _Received(entry.state, entry.received_at),
+            arrived_at=entry.received_at,
         )
+        self._on_pushed(STATE_TRACK, pushed)
+        return pushed
 
     def _take_frame(self, camera: str, frame: InputFrame, source: ConnId | None) -> None:
         """Hand one camera frame to the synchronizer, or refuse it when it has no stamp.

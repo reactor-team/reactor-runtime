@@ -245,6 +245,16 @@ class TestStampRulesInTheApp:
         assert stats.stale == 2
         assert dict(stats.buffered) == {"scene": 1, "wrist": 0, "state": 1}
 
+    def test_a_stale_state_is_not_kept_for_the_next_session_of_the_loop(self) -> None:
+        app = StampedPolicy()
+        _ready(app)
+
+        app._observe(capture_time_us=2_000, state={"n": 0})
+        app._observe(capture_time_us=1_000, state={"n": -1})
+
+        assert [entry.capture_time_us for entry in app._observed.entries()] == [2_000]
+        assert app._observed.stats().accepted == 1
+
     @pytest.mark.parametrize(
         "jumped",
         [
