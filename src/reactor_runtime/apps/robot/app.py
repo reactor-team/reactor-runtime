@@ -954,11 +954,17 @@ class ReactorRobotApp(ReactorApp):
         self._report_step(report, session, request=accepted, files=files)
 
     def _take_requested(self) -> None:
-        """Keep the stamp of the capture an accepted stepped step took, and act on a clock jump."""
+        """Commit the capture an accepted stepped step took: keep its stamp, consume its state.
+
+        The states stamped at or before the one the step took are dropped, so
+        a later request never joins a state an earlier step already used; a
+        refused step keeps them for the next request.
+        """
         capture, self._requested = self._requested, None
         if capture is None:
             return
         self._requested_last_us = capture.capture_time_us
+        self._observed.consume(capture.state.capture_time_us, after_jump=capture.jumped)
         if capture.jumped:
             logger.warning("robot clock jumped between step requests")
             self._latency.clear()

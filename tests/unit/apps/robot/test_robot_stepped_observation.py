@@ -282,6 +282,28 @@ async def test_a_clock_jump_back_is_taken_as_the_first_capture_of_the_new_clock(
     assert "stale" in refusal.reason
 
 
+async def test_a_request_with_no_state_of_its_own_does_not_reuse_an_earlier_steps_state(
+    stepped: Stepped,
+) -> None:
+    stepped.step("r1", {"scene": _frame(50_000), "wrist": _frame(50_000)}, state_us=50_000)
+    stepped.step("r2", {"scene": _frame(50_001), "wrist": _frame(50_001)})
+    await stepped.settle()
+
+    assert [o.capture_time_us for o in stepped.app.observations] == [50_000]
+    [refusal] = stepped.refusals
+    assert refusal.request_id == "r2"
+    assert stepped.app._observed.entries() == ()
+
+
+async def test_a_refused_request_keeps_its_state_for_the_next_one(stepped: Stepped) -> None:
+    stepped.step("r1", {"scene": _frame(50_000)}, state_us=50_000)
+    await stepped.settle()
+    stepped.step("r2", {"scene": _frame(50_000), "wrist": _frame(50_000)})
+    await stepped.settle()
+
+    assert [o.capture_time_us for o in stepped.app.observations] == [50_000]
+
+
 async def test_the_state_may_be_the_reference() -> None:
     harness = await _stepped(StateReference())
     try:
