@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-
 from collections.abc import Callable
 
 import numpy as np
@@ -243,16 +241,13 @@ class TestApp:
 
     async def test_a_missing_camera_has_no_window(self) -> None:
         class Partial(HistoryPolicy):
-            sync_deadline_ms = 20
+            sync_deadline_ms = 0
             on_late = "partial"
 
         app = Partial()
         app._on_loop_ready()
-        app._take_frame("scene", _frame(1_000_000, 0), None)
         app._observe(capture_time_us=1_000_000, state={"joints": [0]})
-        # The frame and the state arrive in time; the wrist is late once the
-        # deadline passes.
-        await asyncio.sleep(0.04)
+        app._take_frame("scene", _frame(1_000_000, 0), None)
         obs = await _observation(app)
         assert set(obs.frames) == {"scene"}
         assert obs.missing == {"wrist"}
