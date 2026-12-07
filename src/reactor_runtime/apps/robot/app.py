@@ -102,17 +102,17 @@ class ReactorRobotApp(ReactorApp):
     frame off its track as it arrives, and every ``observe`` state goes with
     them into an :class:`~reactor_runtime.apps.robot.sync.InputSynchronizer`,
     one track per camera plus one for the state. A capture is defined by the
-    stamps of the ``sync_reference`` track; every other track joins it with
-    its item stamped closest to the reference stamp, at most
-    ``sync_tolerance_ms`` away, so cameras stamped independently of the state
-    and of each other still form one capture. A frame that carries no
-    capture stamp cannot be joined and is dropped and counted, with a warning
-    naming its camera on the first one of each session. The readers take every video track's frames, so camera
+    stamps of the ``sync_reference`` track; every other track joins it with its
+    item stamped closest to the reference stamp, at most ``sync_tolerance_ms``
+    away, so cameras stamped independently of the state and of each other still
+    form one capture. A frame that carries no capture stamp cannot be joined
+    and is dropped and counted, with a warning naming its camera on the first
+    one of each session. The readers take every video track's frames, so camera
     frames reach the policy only through the default ``process_input()``: an
     override that reads a camera track itself competes with the readers and
-    gets at most the frames they have not taken yet. Tracks that are not
-    video, such as audio, are not read by the runtime and stay the
-    subclass's to read. The policy loop then runs one step at a time:
+    gets at most the frames they have not taken yet. Tracks that are not video,
+    such as audio, are not read by the runtime and stay the subclass's to read.
+    The policy loop then runs one step at a time:
     ``process_input()``, ``generate()`` and ``process_output()``, under the
     step lock as on a ``ReactorApp``, and the output and report of each step
     as on a ``ReactorApp``. ``generate()`` runs on a worker thread, so the

@@ -19,9 +19,9 @@ class Observation:
 
     Every frame and the state belong to one capture, stamped on the robot's
     clock when it captured them; ``skew_us`` says how far each frame's own
-    stamp is from the capture's. The mappings are read-only copies, so holding
-    an observation past ``generate()`` is safe; the frame arrays themselves are
-    not copied.
+    stamp is from the capture's, the stamp of the ``sync_reference`` track. The
+    mappings are read-only copies, so holding an observation past
+    ``generate()`` is safe; the frame arrays themselves are not copied.
 
     Attributes:
         step: The number of the step this observation is for, counted from 0
@@ -36,8 +36,11 @@ class Observation:
         task: The task the policy is asked to perform, or ``None`` when no task
             is set.
         skew_us: Per camera, the stamp of its frame minus ``capture_time_us``,
-            in microseconds. Zero for a frame captured with the state; a camera
-            missing from the mapping has no measured skew.
+            in microseconds. Zero for a frame stamped exactly with the capture,
+            which is the stamp of the class's ``sync_reference`` track: with a
+            camera as the reference, a frame can have zero skew while the state
+            was stamped apart from it. A camera missing from the mapping has no
+            measured skew.
         repeated: The cameras whose frame is the last one seen again, because
             no new frame arrived in time for this capture. Empty by default.
         missing: The cameras that have no frame in this observation, and so no
