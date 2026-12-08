@@ -251,6 +251,8 @@ class ReactorRobotApp(ReactorApp):
     runs, and ``reset``, which ends the running episode, if any, and is
     never refused. The robot leaving ends the running episode: the last
     connection whose role steps leaving, or the last connection of any role.
+    However it ends, an episode takes the wait for the robot's ``executed``
+    report and the rows reported with it, so the next episode owes none.
     A session starts ``idle``, and its end drops its episodes. Read the
     phase with :meth:`episode_phase`. A subclass that declares its own
     ``start_episode``, ``end_episode`` or ``reset`` command fails when the
@@ -966,6 +968,9 @@ class ReactorRobotApp(ReactorApp):
     def _end_episode(self) -> None:
         """End the running episode; the session is ``ended`` until the next one starts.
 
+        The wait for the robot's ``executed`` report and the rows it reported
+        end with the episode, so the next one starts owing none.
+
         Raises:
             CommandError: ``no_episode``, while no episode is running.
         """
@@ -973,6 +978,7 @@ class ReactorRobotApp(ReactorApp):
             raise CommandError(
                 NO_EPISODE, f"no episode is running; the session is {self._episodes.phase}"
             )
+        self._reports.reset()
         logger.info("episode ended", episode=self._episodes.started, by="end_episode")
 
     @event(
@@ -980,8 +986,13 @@ class ReactorRobotApp(ReactorApp):
         description="End the running episode, if any, and go back to idle.",
     )
     def _reset(self) -> None:
-        """End the running episode, if any, and leave the session ``idle``; never refused."""
+        """End the running episode, if any, and leave the session ``idle``; never refused.
+
+        An episode it ends drops the ``executed`` wait and rows, as
+        ``end_episode`` does.
+        """
         if self._episodes.reset():
+            self._reports.reset()
             logger.info("episode ended", episode=self._episodes.started, by="reset")
 
     def episode_phase(self) -> EpisodePhase:
@@ -1155,6 +1166,7 @@ class ReactorRobotApp(ReactorApp):
                 # Under the step lock, so a step that is running ends inside its episode.
                 async with self._step_lock:
                     if self._episodes.end():
+                        self._reports.reset()
                         logger.info(
                             "episode ended", episode=self._episodes.started, by="robot_left"
                         )

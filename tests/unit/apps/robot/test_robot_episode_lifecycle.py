@@ -73,6 +73,38 @@ class ImplicitPolicy(ExplicitPolicy):
     episodes = "implicit"
 
 
+class ExecutedPolicy(ExplicitPolicy):
+    """Waits for the robot's report of each chunk, and records every observation."""
+
+    trigger = "executed"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[Observation] = []
+
+    def generate(self, input: Observation, /) -> Actions:
+        self.seen.append(input)
+        return super().generate(input)
+
+
+class TickRowsPolicy(ExecutedPolicy):
+    trigger = "tick"
+
+
+class PausedImplicitPolicy(ImplicitPolicy):
+    """Holds ``process_input()`` until the test lets it go on."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.go_on = asyncio.Event()
+
+    async def process_input(self) -> Observation:
+        self.entered.set()
+        await self.go_on.wait()
+        return await super().process_input()
+
+
 class SteppedPolicy(ExplicitPolicy):
     """Takes a step request with no capture, so a stepped step reaches ``generate()``."""
 
@@ -91,7 +123,15 @@ type Policy = ExplicitPolicy | ImplicitPolicy
 def _seed_registries(
     isolate_interface_registries: None, register_model: Callable[[type], None]
 ) -> None:
-    for cls in (ExplicitPolicy, ImplicitPolicy, SteppedPolicy, ImplicitSteppedPolicy):
+    for cls in (
+        ExplicitPolicy,
+        ImplicitPolicy,
+        SteppedPolicy,
+        ImplicitSteppedPolicy,
+        ExecutedPolicy,
+        TickRowsPolicy,
+        PausedImplicitPolicy,
+    ):
         register_model(cls)
 
 
@@ -510,6 +550,49 @@ async def test_implicit_the_next_observation_after_an_end_starts_the_next_episod
 
     assert set(app.phases) == {"running"}
     assert app._episodes.started == 3
+
+
+@pytest.mark.parametrize("end", [END_EPISODE, RESET, "robot_left"])
+async def test_an_ended_episode_leaves_no_executed_wait_to_the_next(end: str) -> None:
+    app = ExecutedPolicy()
+    _ready(app)
+    await _live(app, ARM, VIEWER)
+    robot = Robot(app)
+    async with _running(app):
+        await _send(app, VIEWER, START_EPISODE)
+        await robot.until_generated(app, 1)
+        assert app._reports.awaiting == 0
+        # Episode 1 ends with its chunk unreported.
+        if end == "robot_left":
+            await app._dispatch_reactor_event(ClientDisconnected(ARM, 1))
+            await app._dispatch_reactor_event(ClientConnected(ARM, 2))
+            await _send(app, ARM, "join", None, role=ROBOT)
+        else:
+            await _send(app, VIEWER, end)
+        assert app._reports.held() == 0
+
+        await _send(app, VIEWER, START_EPISODE)
+        await robot.until_generated(app, 2)
+
+    assert app._episodes.started == 2
+    assert app.seen[1].executed_rows is None
+
+
+async def test_rows_reported_in_one_episode_do_not_reach_the_next() -> None:
+    app = TickRowsPolicy()
+    _ready(app)
+    await _live(app, ARM, VIEWER)
+    robot = Robot(app)
+    async with _running(app):
+        await _send(app, VIEWER, START_EPISODE)
+        await robot.until_generated(app, 1)
+        await _send(app, VIEWER, END_EPISODE)
+        app._executed(step=app.seen[-1].step, rows=1)
+        await _send(app, VIEWER, START_EPISODE)
+        ran = len(app.seen)
+        await robot.until_generated(app, ran + 1)
+
+    assert app.seen[ran].executed_rows is None
 
 
 # -- generate() only inside an episode: stepped ---------------------------------------
