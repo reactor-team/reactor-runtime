@@ -59,6 +59,9 @@ STATE_TRACK = "state"
 NO_OBSERVATION = "no observation"
 """The reason the default ``process_input()`` refuses a step when no capture is complete."""
 
+_BUILTIN_COMMANDS = {"observe": "_observe", "join": "_join"}
+"""Each built-in command's name and the ``ReactorRobotApp`` method that handles it."""
+
 
 class ReactorRobotApp(ReactorApp):
     """Base class a robot policy subclasses.
@@ -189,24 +192,27 @@ class ReactorRobotApp(ReactorApp):
     _capture: _StepCapture | None
 
     def __init_subclass__(cls, **kwargs: object) -> None:
-        """Build the contract as a ``ReactorApp`` does, then keep ``observe`` built in.
+        """Build the contract as a ``ReactorApp`` does, then keep the built-in commands.
 
-        A subclass ``@event`` named ``observe`` on a method of another name is
-        already a duplicate command; one on a method named ``_observe`` would
-        be taken as an override, so it is refused here.
+        A subclass ``@event`` named after a built-in command (``observe``,
+        ``join``) on a method of another name is already a duplicate command;
+        one on the built-in's own method name would be taken as an override,
+        so it is refused here.
 
         Raises:
-            TypeError: The subclass rebinds the ``observe`` command, or names a
+            TypeError: The subclass rebinds a built-in command, or names a
                 camera after the state track.
         """
         super().__init_subclass__(**kwargs)
-        observe = ModelContract.of(cls).commands.get("observe")
-        if observe is None or observe.handler is not ReactorRobotApp.__dict__["_observe"]:
-            raise TypeError(
-                f"{cls.__qualname__} rebinds the observe command. A ReactorRobotApp "
-                f"takes the robot state as its built-in observe command; a subclass "
-                f"cannot declare its own."
-            )
+        commands = ModelContract.of(cls).commands
+        for name, attribute in _BUILTIN_COMMANDS.items():
+            command = commands.get(name)
+            if command is None or command.handler is not ReactorRobotApp.__dict__[attribute]:
+                raise TypeError(
+                    f"{cls.__qualname__} rebinds the {name} command. A ReactorRobotApp "
+                    f"provides {name} as a built-in command; a subclass cannot declare "
+                    f"its own."
+                )
         if STATE_TRACK in _camera_names(cls):
             raise TypeError(
                 f"{cls.__qualname__} declares a camera named {STATE_TRACK!r}, the name the "

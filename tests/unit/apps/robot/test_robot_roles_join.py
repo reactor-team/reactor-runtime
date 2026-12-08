@@ -270,6 +270,17 @@ def test_a_subclass_cannot_declare_its_own_join() -> None:
                 pass
 
 
+def test_a_subclass_cannot_override_join_under_its_method_name() -> None:
+    from reactor_runtime import event
+
+    with pytest.raises(TypeError, match="rebinds the join command"):
+
+        class Overriding(ReactorRobotApp):
+            @event(name="join")
+            def _join(self, role: str) -> None:
+                pass
+
+
 @pytest.mark.parametrize(
     ("roles", "default_role", "said"),
     [
