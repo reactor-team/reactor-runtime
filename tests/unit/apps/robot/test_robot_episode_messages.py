@@ -20,6 +20,7 @@ from reactor_runtime.apps.robot import Actions, Episode, Observation, ReactorRob
 from reactor_runtime.apps.robot.loop import PolicyPacer
 from reactor_runtime.apps.robot.messages import ActionsMessage, EpisodeEnded, EpisodeStarted
 from reactor_runtime.apps.robot.roles import OPERATOR, ROBOT
+from reactor_runtime.apps.robot.status import RobotStatus
 from reactor_runtime.core.model import (
     ClientConnected,
     ClientDisconnected,
@@ -187,7 +188,7 @@ async def test_no_actions_leave_once_the_episode_ended() -> None:
 
     assert not await _step(app, 2_000)
     assert [a.episode_id for a in _of(sent, ActionsMessage)] == [1]
-    assert isinstance(sent[-1], EpisodeEnded)
+    assert isinstance([m for m in sent if not isinstance(m, RobotStatus)][-1], EpisodeEnded)
 
 
 async def test_a_chunk_whose_episode_ends_before_it_leaves_is_never_sent() -> None:

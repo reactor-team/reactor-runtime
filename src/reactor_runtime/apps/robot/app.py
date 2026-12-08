@@ -1036,6 +1036,7 @@ class ReactorRobotApp(ReactorApp):
         if self._episodes.running:
             await self._finish_episode("reset")
         self._episodes.reset()
+        self._status_if_changed()
 
     def episode_phase(self) -> EpisodePhase:
         """Return where the session stands in its episode life cycle.
@@ -1282,6 +1283,7 @@ class ReactorRobotApp(ReactorApp):
             self.__robot_episode_hooks__.get("episode_started"), None, episode=Episode(index)
         )
         await self.send(EpisodeStarted(episode_id=index))
+        self._status_if_changed()
 
     async def _finish_episode(self, by: EpisodeEndReason) -> None:
         """End the running episode, drop its inputs, run ``episode_ended`` and tell every client.
@@ -1307,6 +1309,7 @@ class ReactorRobotApp(ReactorApp):
                 duration_ms=self._episodes.duration_ms,
             )
         )
+        self._status_if_changed()
 
     def _cut_inputs(self) -> None:
         """Drop what the synchronizer, the history window and the ``observe`` buffer hold.
@@ -1576,6 +1579,8 @@ class ReactorRobotApp(ReactorApp):
             capture_to_action_p50_ms=p50,
             capture_to_action_p95_ms=p95,
             policy_enabled=self.policy_enabled,
+            episode_phase=self._episodes.phase,
+            episode_id=self._episodes.started if self._episodes.running else None,
         )
 
     def _connections(self) -> dict[str, int]:
@@ -1592,8 +1597,9 @@ class ReactorRobotApp(ReactorApp):
 
         The state is what a client acts on rather than reads as a trend: the
         connections per role, the cameras refused, whether the robot's clock
-        offset is known and whether the policy is on. Counts that move with
-        every step go out once a second instead. A connection arriving sends
+        offset is known, whether the policy is on and the episode phase and
+        id. Counts that move with every step go out once a second instead. A
+        connection arriving sends
         nothing: it has not settled the wire format its messages take yet,
         so the status reaches it with its ``join`` or the next beat.
         """
@@ -1729,6 +1735,8 @@ def _status_key(status: RobotStatus) -> tuple[Any, ...]:
         tuple(status.refusing),
         status.clock_offset_us is not None,
         status.policy_enabled,
+        status.episode_phase,
+        status.episode_id,
     )
 
 

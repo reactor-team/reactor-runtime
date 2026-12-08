@@ -10,7 +10,7 @@ message (:class:`RobotStatus`)::
      "observe": {"accepted": 825, "evicted": 793, "buffered": 32},
      "unstamped": 0, "actions_failed": 0, "executed_timeouts": 0, "clock_offset_us": -1520,
      "capture_to_action_p50_ms": 48.2, "capture_to_action_p95_ms": 61.7,
-     "policy_enabled": true}}
+     "policy_enabled": true, "episode_phase": "running", "episode_id": 2}}
 
 The latency from a capture on the robot to its ``actions`` leaving the runtime
 spans two clocks: the capture stamp is on the robot's, the send on the
@@ -24,6 +24,10 @@ reported, the latency is unknown and reported as ``null``.
 An operator turns the policy off and on with the built-in
 ``set_policy_enabled`` command, ``{enabled}``; ``policy_enabled`` tells every
 client which it is.
+
+``episode_phase`` and ``episode_id`` say where the session stands in its
+episodes, so a client that joins mid-episode learns of the running episode
+without having heard its ``episode_started``.
 """
 
 from __future__ import annotations
@@ -143,6 +147,18 @@ class RobotStatus(ModelMessage):
         description=(
             "Whether the policy runs: false after an operator turned it off with "
             "set_policy_enabled, until one turns it on again or the session starts over."
+        )
+    )
+    episode_phase: str = MessageField(
+        description=(
+            "Where the session stands in its episodes: idle before the first and after a "
+            "reset, running while one runs, ended once it ended until the next starts."
+        )
+    )
+    episode_id: int | None = MessageField(
+        description=(
+            "The running episode, numbered from 1 in the session as in episode_started, or "
+            "null while none runs."
         )
     )
 
