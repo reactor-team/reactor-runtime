@@ -92,7 +92,7 @@ class TickRowsPolicy(ExecutedPolicy):
 
 
 class PausedImplicitPolicy(ImplicitPolicy):
-    """Holds ``process_input()`` until the test lets it go on."""
+    """Holds ``process_input()`` once it has an observation, until the test lets it go on."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -100,9 +100,10 @@ class PausedImplicitPolicy(ImplicitPolicy):
         self.go_on = asyncio.Event()
 
     async def process_input(self) -> Observation:
+        observation = await super().process_input()
         self.entered.set()
         await self.go_on.wait()
-        return await super().process_input()
+        return observation
 
 
 class SteppedPolicy(ExplicitPolicy):
@@ -593,6 +594,26 @@ async def test_rows_reported_in_one_episode_do_not_reach_the_next() -> None:
         await robot.until_generated(app, ran + 1)
 
     assert app.seen[ran].executed_rows is None
+
+
+async def test_a_step_held_in_process_input_when_the_last_client_leaves_ends_its_episode() -> None:
+    app = PausedImplicitPolicy()
+    _ready(app)
+    await _live(app, ARM)
+    robot = Robot(app)
+    async with _running(app):
+        robot.capture()
+        await asyncio.wait_for(app.entered.wait(), 2.0)
+        assert app.episode_phase() == "idle"
+
+        left = asyncio.create_task(app._dispatch_reactor_event(ClientDisconnected(ARM, 0)))
+        await asyncio.sleep(0.01)
+        app.go_on.set()
+        await asyncio.wait_for(left, 2.0)
+
+        assert not app._episodes.running
+    assert app.phases == ["running"]
+    assert app.episode_phase() == "ended"
 
 
 # -- generate() only inside an episode: stepped ---------------------------------------

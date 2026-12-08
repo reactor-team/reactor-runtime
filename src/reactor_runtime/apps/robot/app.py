@@ -1162,14 +1162,25 @@ class ReactorRobotApp(ReactorApp):
         if isinstance(event, ClientDisconnected):
             left = self._roles.pop(event.conn_id, None)
             robot_left = left is not None and self.roles[left].step and not self._robot_connected()
-            if self._episodes.running and (event.total == 0 or robot_left):
-                # Under the step lock, so a step that is running ends inside its episode.
+            if event.total == 0 or robot_left:
+                # Whether an episode runs is read under the step lock: a step
+                # waiting in process_input() may yet start one, and it must end.
                 async with self._step_lock:
                     if self._episodes.end():
                         self._reports.reset()
                         logger.info(
                             "episode ended", episode=self._episodes.started, by="robot_left"
                         )
+                    # The robot that connects next may bring a new clock, and
+                    # never saw the old chunk, so it owes no report.
+                    self._observed.clear()
+                    self._reset_inputs()
+                    self._refusing.clear()
+                    self._reports.reset()
+                    if robot_left:
+                        # Its clock has an offset of its own.
+                        self._latency.clear()
+                        self._clock_offset_us = None
         elif isinstance(event, SessionEnded):
             self._roles.clear()
         if isinstance(event, SessionStarted | SessionEnded):
@@ -1188,16 +1199,6 @@ class ReactorRobotApp(ReactorApp):
                 self._reports.reset()
                 if isinstance(event, SessionStarted):
                     self._policy_steps = 0
-        elif isinstance(event, ClientDisconnected) and (event.total == 0 or robot_left):
-            async with self._step_lock:
-                self._observed.clear()
-                self._reset_inputs()
-                self._refusing.clear()
-                self._reports.reset()
-                if robot_left:
-                    # The next robot's clock has an offset of its own.
-                    self._latency.clear()
-                    self._clock_offset_us = None
         if isinstance(event, ClientDisconnected):
             self._status_if_changed()
 
