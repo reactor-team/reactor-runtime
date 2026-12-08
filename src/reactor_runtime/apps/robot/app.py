@@ -123,10 +123,10 @@ class ReactorRobotApp(ReactorApp):
     connection, stamped with the step and the ``capture_time_us`` of its
     observation, before the step's media and report. This delivery is the
     class's own: ``process_output()`` cannot replace or suppress it, only add
-    to it. Actions whose ``extra`` cannot be written as JSON are not sent; the
-    step is answered with ``actions_failed`` instead and reported with the
-    error. Every step that ran is reported with :meth:`complete_step`, as on a
-    ``ReactorApp``.
+    to it. Actions whose ``extra`` cannot be written as strict JSON, which
+    has no NaN or infinity, are not sent; the step is answered with
+    ``actions_failed`` instead and reported with the error. Every step that
+    ran is reported with :meth:`complete_step`, as on a ``ReactorApp``.
 
     When ``generate()`` raises, the default ``process_output()`` sends
     ``actions_failed``
@@ -476,7 +476,7 @@ class ReactorRobotApp(ReactorApp):
             return None
         extra = dict(actions.extra)
         try:
-            json.dumps(extra)
+            json.dumps(extra, allow_nan=False)
         except (TypeError, ValueError) as error:
             reason = f"Actions.extra is not JSON: {error}"
             logger.warning("actions not sent", step=capture.step, reason=reason)

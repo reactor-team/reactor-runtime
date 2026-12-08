@@ -7,6 +7,7 @@ a robot sends them; every message the app broadcasts is recorded.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -72,8 +73,12 @@ class OverridingPolicy(ChunkPolicy):
 
 
 class UnserializableExtraPolicy(ChunkPolicy):
+    """Returns an ``extra`` holding :attr:`value`, which strict JSON cannot encode."""
+
+    value: Any = object()
+
     def generate(self, input: Observation, /) -> Actions:
-        return Actions([[1.0]], dt_ms=10.0, extra={"handle": object()})
+        return Actions([[1.0]], dt_ms=10.0, extra={"handle": self.value})
 
 
 class StrictPolicy(ChunkPolicy):
@@ -225,8 +230,10 @@ async def test_an_override_of_process_output_cannot_suppress_delivery() -> None:
     assert [(a.step, a.capture_time_us) for a in delivered] == [(0, _stamp(0))]
 
 
-async def test_an_extra_that_is_not_json_is_answered_with_actions_failed() -> None:
+@pytest.mark.parametrize("value", [object(), math.nan, math.inf, -math.inf])
+async def test_an_extra_that_is_not_json_is_answered_with_actions_failed(value: Any) -> None:
     app = UnserializableExtraPolicy()
+    app.value = value
     sent, steps = _ready(app)
     await _go_live(app)
     async with _running(app):
