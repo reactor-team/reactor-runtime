@@ -87,7 +87,9 @@ class ExecutedReports:
         self._sent: int | None = None
         self._awaiting: int | None = None
         self._rows: int | None = None
+        # Set exactly while no report is awaited, so a reset wakes every waiter.
         self._reported = asyncio.Event()
+        self._reported.set()
 
     @property
     def awaiting(self) -> int | None:
@@ -106,6 +108,8 @@ class ExecutedReports:
         self._awaiting = step if wait else None
         if wait:
             self._reported.clear()
+        else:
+            self._reported.set()
 
     def report(self, step: int, rows: int) -> bool:
         """Take the robot's report that it played *rows* rows of *step*'s chunk.
@@ -128,7 +132,11 @@ class ExecutedReports:
         return rows
 
     async def wait(self) -> None:
-        """Wait until no report is awaited; return at once when none is."""
+        """Wait until no report is awaited; return at once when none is.
+
+        Returns as soon as the awaited report arrives, a later :meth:`sent`
+        awaits none, or :meth:`reset` drops the wait.
+        """
         if self._awaiting is None:
             return
         await self._reported.wait()
@@ -138,8 +146,11 @@ class ExecutedReports:
         return sum(value is not None for value in (self._sent, self._awaiting, self._rows))
 
     def reset(self) -> None:
-        """Drop the chunk sent, the wait and the rows held, as for a new session."""
+        """Drop the chunk sent, the wait and the rows held, as for a new session.
+
+        A :meth:`wait` in progress returns.
+        """
         self._sent = None
         self._awaiting = None
         self._rows = None
-        self._reported.clear()
+        self._reported.set()

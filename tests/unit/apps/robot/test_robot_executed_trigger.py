@@ -296,6 +296,25 @@ async def test_an_operator_leaving_keeps_the_wait() -> None:
         assert app._reports.awaiting == 0
 
 
+async def test_a_reset_wakes_a_wait_in_progress() -> None:
+    reports = ExecutedReports()
+    reports.sent(0, wait=True)
+    waiting = asyncio.create_task(reports.wait())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    reports.reset()
+    await asyncio.wait_for(waiting, 0.1)
+
+
+async def test_a_chunk_sent_without_a_wait_ends_a_wait_in_progress() -> None:
+    reports = ExecutedReports()
+    reports.sent(0, wait=True)
+    waiting = asyncio.create_task(reports.wait())
+    await asyncio.sleep(0)
+    reports.sent(1, wait=False)
+    await asyncio.wait_for(waiting, 0.1)
+
+
 async def test_a_robot_clock_jump_drops_the_wait() -> None:
     app = ExecutedPolicy()
     _, steps = _ready(app)
