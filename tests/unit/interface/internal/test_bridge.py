@@ -15,7 +15,7 @@ from reactor_runtime import (
     event,
     session_started,
 )
-from reactor_runtime.core import SessionStarted
+from reactor_runtime.core import SessionStarted, StepResultsConfig
 from reactor_runtime.core.values import (
     CommandFailure,
     ConnId,
@@ -262,6 +262,25 @@ def test_bind_outbound_wires_the_broadcast_sink() -> None:
     sinks.bind(bridge)
     asyncio.run(model.send(Reply(text="x")))
     assert sinks.broadcast == [Reply(text="x")]
+
+
+def test_bind_outbound_hands_the_model_how_steps_are_saved() -> None:
+    bridge, model = make_bridge()
+    config = StepResultsConfig(enabled=True, video_crf=30)
+    bridge.bind_outbound(
+        broadcast=lambda msg: None,
+        addressed=lambda conn, msg, req: None,
+        media=lambda chunk: None,
+        step_results=config,
+    )
+    assert model._step_results is config
+
+
+def test_without_a_config_the_model_saves_no_step() -> None:
+    bridge, model = make_bridge()
+    Sinks().bind(bridge)
+    assert model._step_results == StepResultsConfig()
+    assert not model._step_results.enabled
 
 
 def test_emit_reaches_the_media_sink_as_a_chunk() -> None:

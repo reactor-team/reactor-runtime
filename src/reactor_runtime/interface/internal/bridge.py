@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from reactor_runtime.core.model import Command, ReactorEvent
+from reactor_runtime.core.service import StepResultsConfig
 from reactor_runtime.core.values import ConnId, InputFrame
 from reactor_runtime.interface.internal.reactor_core import (
     AddressedSink,
@@ -308,6 +309,7 @@ class ModelBridge:
         command_timing: CommandTimingSink | None = None,
         frame_timing: FrameTimingSink | None = None,
         step_refusal: StepRefusalSink | None = None,
+        step_results: StepResultsConfig | None = None,
     ) -> None:
         """Wire the model's outbound paths down into the runner. Call once.
 
@@ -338,6 +340,8 @@ class ModelBridge:
             frame_timing: Sink for a frame's time in a stage only the model
                 sees, for the connection that sent the frame.
             step_refusal: Sink for each requested step the model refused.
+            step_results: How the runtime saves each finished step, for the
+                model to read; ``None`` leaves step results off.
 
         Raises:
             RuntimeError: If outbound has already been bound.
@@ -353,6 +357,8 @@ class ModelBridge:
         )
         self._model._bind_timing(command_timing=command_timing, frame_timing=frame_timing)
         self._model._bind_step_refusal(step_refusal)
+        if step_results is not None:
+            self._model._bind_step_results(step_results)
         if failure is not None:
             self._model.bind_failure(failure)
         self._outbound_bound = True

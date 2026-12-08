@@ -2,7 +2,8 @@
 
 When the runtime saves step results (the manifest's ``step_results:``
 block), every step the streamed policy loop runs on a capture keeps, beside
-the runtime's own ``result.json``:
+the runtime's own ``result.json``, the files below. Without the block, none
+is built, and no frame is encoded:
 
 ``step.json``
     What the step did: its numbers, the capture it observed, the chunk it
@@ -33,7 +34,8 @@ policy observed:
     One video stream per camera of the observation, in the order the class
     declares them; a camera missing from the observation has none. Each
     stream holds the capture's frame or, with a ``history`` above 1, the
-    frames of the window, oldest first, at the class's ``fps``.
+    frames of the window, oldest first, at the class's ``fps``, encoded
+    with the manifest's ``step_results:`` codec settings.
 
 ``state.json``
     The observation's ``state``, as ``generate()`` read it.
@@ -136,12 +138,15 @@ def encode_json(record: Mapping[str, Any]) -> bytes:
     return json.dumps(record, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def encode_inputs(frames: Mapping[str, np.ndarray], fps: float) -> bytes | None:
+def encode_inputs(
+    frames: Mapping[str, np.ndarray], fps: float, config: StepResultsConfig
+) -> bytes | None:
     """Return the camera *frames* of one observation as an MP4 file, or ``None`` if it cannot.
 
-    Each camera becomes one H.264 stream, in the order of *frames*, playing
-    its frame, or its window of frames, at *fps*. Runs the encoder in the
-    calling thread.
+    Each camera becomes one video stream, in the order of *frames*, playing
+    its frame, or its window of frames, at *fps*, encoded with the codec,
+    preset and quality of *config*, the manifest's ``step_results:``
+    settings. Runs the encoder in the calling thread.
 
     Returns:
         The file's bytes. ``None`` when *frames* is empty, or a frame is not
@@ -159,7 +164,7 @@ def encode_inputs(frames: Mapping[str, np.ndarray], fps: float) -> bytes | None:
     with tempfile.TemporaryDirectory(prefix="reactor-robot-inputs-") as directory:
         path = Path(directory) / INPUTS_FILE
         try:
-            write_mp4(path, bundle, fps, StepResultsConfig())
+            write_mp4(path, bundle, fps, config)
             return path.read_bytes()
         except (OSError, ValueError, TypeError, av.FFmpegError) as error:
             logger.warning("observed frames not saved", error=str(error))

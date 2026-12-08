@@ -2367,6 +2367,10 @@ def _saved_result(runner: Runner, step: int) -> dict[str, Any]:
     return json.loads(path.read_text())
 
 
+async def test_the_loaded_model_is_told_how_steps_are_saved(saving_runner: Runner) -> None:
+    assert created_models[-1]._step_results is saving_runner._cfg.step_results
+
+
 async def test_a_saved_step_is_journalled_saved_then_ready(saving_runner: Runner) -> None:
     saving_runner.start_session({"session_id": _SAVING_SESSION_ID})
     saving_runner._record_step(_step(saving_runner))

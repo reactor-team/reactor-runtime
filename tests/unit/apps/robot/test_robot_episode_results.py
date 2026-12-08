@@ -17,12 +17,13 @@ import numpy as np
 import pytest
 
 from reactor_runtime import MediaInput, ReactorApp, Video
-from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
+from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp, results
+from reactor_runtime.apps.robot import app as robot_app
 from reactor_runtime.apps.robot.episodes import EpisodeLifecycle
 from reactor_runtime.apps.robot.loop import PolicyPacer
 from reactor_runtime.apps.robot.messages import ActionsMessage, EpisodeEnded
 from reactor_runtime.apps.robot.roles import ROBOT
-from reactor_runtime.core import CompletedStep
+from reactor_runtime.core import CompletedStep, StepResultsConfig
 from reactor_runtime.core.model import ClientConnected, SessionStarted
 from reactor_runtime.core.values import ConnId, InputFrame
 from reactor_runtime.interface.app.outcome import StepOutcome
@@ -113,10 +114,17 @@ def _seed_registries(
         register_model(cls)
 
 
-def _ready[T: ReactorApp](app: T) -> tuple[T, list[ModelMessage], list[CompletedStep]]:
+SAVING = StepResultsConfig(enabled=True)
+
+
+def _ready[T: ReactorApp](
+    app: T, step_results: StepResultsConfig = SAVING
+) -> tuple[T, list[ModelMessage], list[CompletedStep]]:
+    """Bring *app* up with its sinks recorded, saving step results unless told otherwise."""
     sent: list[ModelMessage] = []
     steps: list[CompletedStep] = []
     app._on_loop_ready()
+    app._bind_step_results(step_results)
     app.bind_output(
         broadcast=sent.append,
         addressed=lambda conn, message, request: None,
@@ -392,6 +400,49 @@ async def test_with_history_inputs_hold_the_window_of_each_camera() -> None:
         "t": [1_000, 1_000, 1_000],
         "grip": [[0.1, 0.2], [0.1, 0.2], [0.1, 0.2]],
     }
+
+
+# -- the manifest's step_results ---------------------------------------------------------
+
+
+async def test_without_step_results_no_file_is_built_and_no_frame_is_encoded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def never(*args: Any) -> bytes:
+        raise AssertionError("encoded frames no step result keeps")
+
+    monkeypatch.setattr(robot_app, "encode_inputs", never)
+    app, sent, steps = _ready(SavingPolicy(), StepResultsConfig())
+    await _live(app)
+    await _send(app, "start_episode")
+
+    assert await _step(app, 1_000)
+
+    assert len([m for m in sent if isinstance(m, ActionsMessage)]) == 1
+    assert steps[0].error is None
+    assert steps[0].files == {}
+
+
+async def test_the_inputs_are_encoded_with_the_manifests_codec_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    used: list[StepResultsConfig] = []
+    write = results.write_mp4
+
+    def recording(path: Any, bundle: Any, fps: float, config: StepResultsConfig) -> None:
+        used.append(config)
+        write(path, bundle, fps, config)
+
+    monkeypatch.setattr(results, "write_mp4", recording)
+    config = StepResultsConfig(enabled=True, video_preset="ultrafast", video_crf=40)
+    app, _, steps = _ready(SavingPolicy(), config)
+    await _live(app)
+    await _send(app, "start_episode")
+
+    assert await _step(app, 1_000)
+
+    assert used == [config]
+    assert "inputs.mp4" in steps[0].files
 
 
 # -- the life cycle remembers what ended an episode -------------------------------------

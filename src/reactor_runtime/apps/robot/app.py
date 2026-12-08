@@ -311,7 +311,9 @@ class ReactorRobotApp(ReactorApp):
     also keeps ``inputs.mp4`` and ``state.json``, what the policy observed.
     :mod:`~reactor_runtime.apps.robot.results` describes each file. These
     names are the class's: a file ``process_output()`` returns under one of
-    them is replaced. A step reported with an error keeps no file.
+    them is replaced. A step reported with an error keeps no file. Without
+    step results, none of these files is built and no frame is encoded,
+    whatever ``save_observations`` says.
 
     Class attributes:
         episodes: Who starts an episode. ``"explicit"``, the default: a
@@ -332,7 +334,8 @@ class ReactorRobotApp(ReactorApp):
         save_observations: Whether each saved step result also keeps what the
             policy observed: the camera frames as ``inputs.mp4`` and the
             state as ``state.json``. Defaults to ``False``. The frames are
-            encoded after the step lock is released and before the policy
+            encoded with the manifest's ``step_results:`` codec settings,
+            after the step lock is released and before the policy
             loop's next step, on a worker thread, so turning it on slows a
             policy loop that runs back to back by the encode. A value that is
             not a ``bool`` fails when the class is defined.
@@ -1534,7 +1537,7 @@ class ReactorRobotApp(ReactorApp):
                     await self._finish_episode("max_episode_steps")
                 saved = (
                     None
-                    if undelivered is not None
+                    if undelivered is not None or not self._step_results.enabled
                     else self._saved_step(outcome, observation, message)
                 )
             finally:
@@ -1673,7 +1676,9 @@ class ReactorRobotApp(ReactorApp):
         """Return the files of *saved*, with its camera frames encoded on a worker thread."""
         files = dict(saved.files)
         if saved.frames:
-            inputs = await asyncio.to_thread(encode_inputs, saved.frames, float(self.fps))
+            inputs = await asyncio.to_thread(
+                encode_inputs, saved.frames, float(self.fps), self._step_results
+            )
             if inputs is not None:
                 files[INPUTS_FILE] = inputs
         return files
