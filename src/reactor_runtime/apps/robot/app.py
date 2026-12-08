@@ -296,6 +296,11 @@ class ReactorRobotApp(ReactorApp):
             not a collection, or that names a camera the class does not
             have or one camera twice, fails when the class is defined, and
             so does a view whose name is also one of the class's inputs.
+            Outputs are registered for the whole process, as every
+            :class:`~reactor_runtime.Output` is, so the views a class
+            declares stay in the contract of its subclasses even when one
+            sets ``views`` to fewer cameras: a base class meant to be
+            subclassed with other views sets ``views = ()``.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
