@@ -157,9 +157,7 @@ class InputBuffer:
                 raise TimeoutError(f"timed out waiting for {n} frame(s) after {timeout}s")
             if self._closed and len(self._buffer) < n:
                 raise BufferClosed("buffer closed")
-            if mode is ReadMode.LATEST:
-                return self._take_latest(n)
-            return self._take_fifo(n)
+            return [entry.frame for entry in self._take(n, mode)]
 
     def wait_ready(self, timeout: float | None = None) -> bool:
         """Block until a frame is buffered or the track closes, taking nothing.
@@ -178,21 +176,27 @@ class InputBuffer:
                 lambda: len(self._buffer) > 0 or self._closed, timeout=timeout
             )
 
-    def _take_latest(self, n: int) -> list[InputFrame]:
-        """Return the *n* newest frames and drop the rest. Caller holds the lock."""
+    def _take(self, n: int, mode: ReadMode) -> list[_Entry]:
+        """Take *n* entries as *mode* says. Caller holds the lock."""
+        if mode is ReadMode.LATEST:
+            return self._take_latest(n)
+        return self._take_fifo(n)
+
+    def _take_latest(self, n: int) -> list[_Entry]:
+        """Return the *n* newest entries and drop the rest. Caller holds the lock."""
         taken = list(self._buffer)[len(self._buffer) - n :]
         self._note_waits(taken)
         self._buffer.clear()
         self._samples = 0
-        return [entry.frame for entry in taken]
+        return taken
 
-    def _take_fifo(self, n: int) -> list[InputFrame]:
-        """Pop the *n* oldest frames. Caller holds the lock."""
+    def _take_fifo(self, n: int) -> list[_Entry]:
+        """Pop the *n* oldest entries. Caller holds the lock."""
         taken = [self._buffer.popleft() for _ in range(n)]
         self._note_waits(taken)
         if self._max_samples is not None:
             self._samples -= sum(_sample_count(entry.frame) for entry in taken)
-        return [entry.frame for entry in taken]
+        return taken
 
     def _note_waits(self, taken: list[_Entry]) -> None:
         """Note how long the frames *taken* waited. Caller holds the lock."""
@@ -224,14 +228,32 @@ class InputBuffer:
         Raises:
             BufferClosed: The track has closed.
         """
+        taken = self.try_read_sent(n, mode)
+        return None if taken is None else [frame for frame, _ in taken]
+
+    def try_read_sent(
+        self, n: int = 1, mode: ReadMode = ReadMode.LATEST
+    ) -> list[tuple[InputFrame, ConnId | None]] | None:
+        """Return *n* frames with their senders without blocking, as :meth:`try_read` does.
+
+        Args:
+            n: How many frames to return.
+            mode: Whether to return the newest or the oldest frames.
+
+        Returns:
+            *n* pairs of a frame and the connection that pushed it (``None``
+            when the push named none), or ``None`` if fewer are available
+            (the buffer is left untouched).
+
+        Raises:
+            BufferClosed: The track has closed.
+        """
         with self._lock:
             if self._closed:
                 raise BufferClosed("buffer closed")
             if len(self._buffer) < n:
                 return None
-            if mode is ReadMode.LATEST:
-                return self._take_latest(n)
-            return self._take_fifo(n)
+            return [(entry.frame, entry.source) for entry in self._take(n, mode)]
 
     @property
     def available(self) -> int:

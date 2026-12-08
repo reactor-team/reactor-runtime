@@ -14,7 +14,7 @@ import contextlib
 import time
 from collections.abc import Callable
 
-from reactor_runtime.core.values import InputFrame
+from reactor_runtime.core.values import ConnId, InputFrame
 from reactor_runtime.interface.internal.input_buffer import BufferClosed, InputBuffer, ReadMode
 
 READ_POLL_S = 0.1
@@ -24,7 +24,7 @@ READ_POLL_S = 0.1
 async def read_camera(
     name: str,
     buffer: InputBuffer,
-    on_frame: Callable[[str, InputFrame], None],
+    on_frame: Callable[[str, InputFrame, ConnId | None], None],
     keep_reading: Callable[[], bool],
 ) -> None:
     """Hand every frame of one camera to *on_frame*, oldest first, until cancelled.
@@ -40,20 +40,21 @@ async def read_camera(
     Args:
         name: The camera's track name, passed to *on_frame*.
         buffer: The camera's input track.
-        on_frame: Called with *name* and each frame.
+        on_frame: Called with *name*, each frame and the connection that
+            sent it, or ``None`` when the frame names no sender.
         keep_reading: Checked before each take; false ends the reader.
     """
     while keep_reading():
         await asyncio.to_thread(buffer.wait_ready, READ_POLL_S)
         while keep_reading():
             try:
-                frames = buffer.try_read(1, mode=ReadMode.FIFO)
+                frames = buffer.try_read_sent(1, mode=ReadMode.FIFO)
             except BufferClosed:
                 return
             if frames is None:
                 break
-            for frame in frames:
-                on_frame(name, frame)
+            for frame, source in frames:
+                on_frame(name, frame, source)
 
 
 class PolicyPacer:

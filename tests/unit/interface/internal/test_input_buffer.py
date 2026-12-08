@@ -41,6 +41,17 @@ def test_try_read_fifo_preserves_order_and_leaves_rest() -> None:
     assert buffer.available == 1
 
 
+def test_try_read_sent_returns_each_frame_with_its_sender() -> None:
+    buffer = InputBuffer()
+    buffer.push(frame(1), ConnId(7))
+    buffer.push(frame(2))
+    read = buffer.try_read_sent(2, mode=ReadMode.FIFO)
+    assert read is not None
+    assert [(f.pts, source) for f, source in read] == [(1.0, ConnId(7)), (2.0, None)]
+    assert buffer.available == 0
+    assert buffer.try_read_sent(1) is None
+
+
 def test_total_received_counts_every_push() -> None:
     buffer = InputBuffer()
     buffer.push(frame())

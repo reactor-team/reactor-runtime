@@ -161,9 +161,10 @@ class ReactorRobotApp(ReactorApp):
     :data:`~reactor_runtime.apps.robot.roles.COMMAND_NOT_ALLOWED` code and a
     reason naming the role and the command, and its handler is not called.
     Only a role that steps may send ``observe``, request a step, send a
-    command as one of a step request's calls, or push frames to a stepped
-    session; a step request from any other role is refused, and its pushed
-    frames are dropped. ``join`` is open to every role, so a connection
+    command as one of a step request's calls, push frames to a stepped
+    session, or stream camera frames into a streamed one; a step request from
+    any other role is refused, and its pushed or streamed frames are dropped
+    before they reach the synchronizer. ``join`` is open to every role, so a connection
     checked against its default role can still take another. Commands with
     no connection, such as a session's starting input, are not checked.
 
@@ -728,8 +729,13 @@ class ReactorRobotApp(ReactorApp):
             STATE_TRACK, entry.capture_time_us, _Received(entry.state, entry.received_at)
         )
 
-    def _take_frame(self, camera: str, frame: InputFrame) -> None:
-        """Hand one camera frame to the synchronizer, or count it when it has no stamp."""
+    def _take_frame(self, camera: str, frame: InputFrame, source: ConnId | None) -> None:
+        """Hand one camera frame to the synchronizer, or count it when it has no stamp.
+
+        A frame sent by a connection whose role does not step is dropped.
+        """
+        if source is not None and not self.roles[self._role_for(source)].step:
+            return
         if frame.capture_time_us is None:
             if self._unstamped == 0:
                 logger.warning(
