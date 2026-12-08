@@ -323,11 +323,8 @@ async def test_a_view_frame_queued_when_the_session_ends_is_not_shown_in_the_nex
         sink_release.set()
         app.release.set()
 
-    # The end of the running episode waits for the step, so the frame queued
-    # behind the held emit may still be shown, but in the session it was read
-    # in: no view frame counts toward the next.
-    assert _view_frames(chunks, "scene_view")[:1] == [0]
-    assert {chunk.session for chunk in chunks} == {1}
+    assert _view_frames(chunks, "scene_view") == [0]
+    assert [chunk.session for chunk in chunks] == [1]
 
 
 def test_the_pacing_measures_stamps_and_falls_back_to_arrivals() -> None:

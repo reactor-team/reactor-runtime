@@ -255,6 +255,37 @@ async def test_session_started_and_ended_hooks_fire() -> None:
     assert ("session_ended",) in model.calls
 
 
+class ClosingModel(Model):
+    """Records when its session-end seam runs, and what it sees then."""
+
+    async def _before_session_ended(self) -> None:
+        self.calls.append(("before", self._live.is_set(), self._step_lock.locked()))
+        await asyncio.sleep(0)
+
+
+async def test_the_session_end_seam_runs_after_the_gate_drops_under_the_hooks_lock() -> None:
+    model = ClosingModel()
+    _ready(model)
+    await model._dispatch_reactor_event(SessionStarted("s-1"))
+    await model._dispatch_reactor_event(ClientConnected(ConnId(1001), 1))
+    assert model._live.is_set()
+
+    await model._dispatch_reactor_event(SessionEnded("s-1", EndReason.STOPPED))
+
+    ends = [call for call in model.calls if call[0] in ("before", "session_ended")]
+    assert ends == [("before", False, True), ("session_ended",)]
+
+
+async def test_the_session_end_seam_does_nothing_on_a_reactor_app() -> None:
+    model = Model()
+    _ready(model)
+    await model._dispatch_reactor_event(SessionStarted("s-1"))
+
+    await model._before_session_ended()
+
+    assert model.calls == [("session_started",)]
+
+
 async def test_session_end_clears_occupancy_without_a_per_client_close() -> None:
     model = Model()
     _ready(model)

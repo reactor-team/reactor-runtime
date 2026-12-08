@@ -1177,12 +1177,8 @@ class ReactorRobotApp(ReactorApp):
         The policy is switched on before the ``@session_started`` and
         ``@session_ended`` hooks run, so they see ``policy_enabled`` true.
         """
-        if isinstance(event, SessionStarted | SessionEnded):
+        if isinstance(event, SessionStarted):
             self._policy_on.set()
-        if isinstance(event, SessionEnded) and self._episodes.running:
-            async with self._step_lock:
-                if self._episodes.running:
-                    await self._finish_episode("session_ended")
         await super()._dispatch_reactor_event(event)
         robot_left = False
         if isinstance(event, ClientDisconnected):
@@ -1224,6 +1220,16 @@ class ReactorRobotApp(ReactorApp):
                     self._policy_steps = 0
         if isinstance(event, ClientDisconnected):
             self._status_if_changed()
+
+    async def _before_session_ended(self) -> None:
+        """End the running episode and switch the policy on, before ``@session_ended`` runs.
+
+        The live gate has already dropped and the step lock is held, so no
+        step starts an episode, or sends actions, after the last one ends.
+        """
+        if self._episodes.running:
+            await self._finish_episode("session_ended")
+        self._policy_on.set()
 
     async def _begin_episode(self, *, by: str, cut: bool) -> None:
         """Start an episode and run the ``episode_started`` hook. The caller holds the step lock.

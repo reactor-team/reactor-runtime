@@ -8,6 +8,8 @@ over, and observations come out of the default ``process_input()``.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -24,6 +26,7 @@ from reactor_runtime.apps.robot import (
     episode_started,
 )
 from reactor_runtime.apps.robot.loop import PolicyPacer
+from reactor_runtime.apps.robot.messages import ActionsMessage
 from reactor_runtime.apps.robot.roles import OPERATOR, ROBOT
 from reactor_runtime.apps.robot.sync import InputSynchronizer
 from reactor_runtime.core.model import (
@@ -91,7 +94,7 @@ class RepeatingPolicy(HookedPolicy):
 def _seed_registries(
     isolate_interface_registries: None, register_model: Callable[[type], None]
 ) -> None:
-    for cls in (HookedPolicy, ImplicitHookedPolicy, HistoryPolicy, RepeatingPolicy):
+    for cls in (HookedPolicy, ImplicitHookedPolicy, HistoryPolicy, RepeatingPolicy, SlowEndPolicy):
         register_model(cls)
 
 
@@ -253,6 +256,69 @@ async def test_the_session_ending_runs_episode_ended_before_session_ended() -> N
 
     assert [kind for kind, _ in app.heard] == ["started", "ended", "session_ended"]
     assert app.heard[1] == ("ended", Episode(1, ended_by="session_ended"))
+
+
+class SlowEndPolicy(ImplicitHookedPolicy):
+    """Yields in its ``episode_ended`` hook, and counts the actions sent until it returns."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.actions = 0
+        self.actions_at_end: int | None = None
+
+    @episode_ended
+    async def finish(self, episode: Episode) -> None:
+        self.heard.append(("ended", episode))
+        self.actions_at_end = self.actions
+        for _ in range(5):
+            await asyncio.sleep(0.01)
+
+
+async def test_no_step_runs_after_the_session_ending_ends_the_last_episode() -> None:
+    app = SlowEndPolicy()
+
+    def broadcast(message: object) -> None:
+        if isinstance(message, ActionsMessage):
+            app.actions += 1
+
+    app._on_loop_ready()
+    app.bind_output(
+        broadcast=broadcast,
+        addressed=lambda conn, message, request: None,
+        media=lambda chunk: None,
+        step=lambda step: None,
+    )
+    await _live(app, ARM)
+    stamp = 1_000
+
+    async def stream() -> None:
+        nonlocal stamp
+        while True:
+            app._input_buffers["wrist"].push(_frame(stamp, 1), ARM, app._sessions_started)
+            app._observe(capture_time_us=stamp, state={"n": 1})
+            app._input_buffers["scene"].push(_frame(stamp, 1), ARM, app._sessions_started)
+            stamp += 10_000
+            await asyncio.sleep(0.002)
+
+    loop = asyncio.create_task(app.run())
+    robot = asyncio.create_task(stream())
+    try:
+        deadline = time.monotonic() + 2.0
+        while app.actions < 3:
+            assert time.monotonic() < deadline, "the policy never stepped"
+            await asyncio.sleep(0.005)
+
+        await app._dispatch_reactor_event(SessionEnded("s", EndReason.STOPPED))
+        await asyncio.sleep(0.05)
+    finally:
+        robot.cancel()
+        loop.cancel()
+        await asyncio.gather(robot, loop, return_exceptions=True)
+
+    kinds = [kind for kind, _ in app.heard]
+    assert kinds == ["started", "ended", "session_ended"]
+    assert app.heard[1] == ("ended", Episode(1, ended_by="session_ended"))
+    assert app.actions == app.actions_at_end
 
 
 async def test_a_session_ending_with_no_episode_running_runs_no_episode_hook() -> None:
