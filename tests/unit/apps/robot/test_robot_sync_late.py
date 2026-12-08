@@ -105,6 +105,31 @@ class TestDeadline:
         assert taken is not None
         assert taken.frames == {"scene": "s2", "wrist": "w2"}
 
+    @pytest.mark.parametrize("on_late", ["repeat_last", "partial", "drop"])
+    def test_a_closer_late_item_does_not_shadow_an_on_time_one(self, on_late: OnLate) -> None:
+        clock = FakeClock()
+        sync = InputSynchronizer(
+            ("scene", "wrist"),
+            ("state",),
+            tolerance_us=5_000,
+            deadline_us=DEADLINE_US,
+            on_late=on_late,
+            clock=clock,
+        )
+        sync.push("scene", 10_000, "s10")
+        sync.push("state", 10_000, {"n": 10})
+        clock.advance_us(5_000)
+        sync.push("wrist", 8_000, "w8")
+        clock.advance_us(20_000)
+        sync.push("wrist", 10_000, "w10")
+        taken = sync.take()
+        assert taken is not None
+        assert taken.frames == {"scene": "s10", "wrist": "w8"}
+        assert taken.skew_us["wrist"] == -2_000
+        assert taken.missing == frozenset()
+        assert taken.repeated == frozenset()
+        assert sync.stats().late == 0
+
     def test_with_a_zero_deadline_an_item_with_the_reference_joins(self) -> None:
         clock = FakeClock()
         sync = _sync("drop", clock, deadline_us=0)

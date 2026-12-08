@@ -184,18 +184,26 @@ class _Ring:
         """Discard the item at *at*."""
         del self.stamps[at], self.items[at], self.arrivals[at]
 
-    def nearest(self, capture_time_us: int, tolerance_us: int, after_us: int | None) -> int | None:
+    def nearest(
+        self,
+        capture_time_us: int,
+        tolerance_us: int,
+        after_us: int | None,
+        arrived_by: Callable[[float], bool] | None = None,
+    ) -> int | None:
         """Return where the item closest to *capture_time_us* is, or ``None``.
 
-        Only items stamped within *tolerance_us* of it, and newer than
-        *after_us* when given, are candidates; of two equally close, the newer
-        one wins.
+        Only items stamped within *tolerance_us* of it, newer than *after_us*
+        when given, and whose arrival *arrived_by* accepts when given, are
+        candidates; of two equally close, the newer one wins.
         """
         low = bisect.bisect_left(self.stamps, capture_time_us - tolerance_us)
         high = bisect.bisect_right(self.stamps, capture_time_us + tolerance_us)
         best: int | None = None
         for at in range(low, high):
             if after_us is not None and self.stamps[at] <= after_us:
+                continue
+            if arrived_by is not None and not arrived_by(self.arrivals[at]):
                 continue
             distance = abs(self.stamps[at] - capture_time_us)
             if best is None or distance <= abs(self.stamps[best] - capture_time_us):
@@ -257,7 +265,9 @@ class InputSynchronizer:
     capture when a late track has given no set anything since the
     synchronizer was created or reset; ``partial`` hands it out without the
     late tracks, listed in :attr:`InputSet.missing`; ``drop`` discards it. A
-    track that arrives after the deadline is not waited for. Waiting is
+    track that arrives after the deadline is not waited for, and its late
+    item does not compete with an on-time one: within ``tolerance_us`` a
+    track joins with its closest item that arrived by the deadline. Waiting is
     measured from arrivals on the runtime's ``clock``; the robot's stamps are
     only compared with each other, never with the runtime's clock. A capture
     still waiting does not hold back an older one that is complete or past
@@ -485,15 +495,24 @@ class InputSynchronizer:
         deadline has passed, counted in whole microseconds from the arrival of
         the capture's reference item. An item that arrived after the deadline
         is late for this capture even when it is held when the capture is
-        resolved.
+        resolved, and never takes the place of an on-time item: a track
+        joins with its closest item that arrived in time, and is late only
+        when it has none.
         """
         items: dict[str, tuple[int, Any]] = {}
         late: list[str] = []
+
+        def on_time(at: float) -> bool:
+            return not self._arrived_late(arrived_at, at)
+
         for name, ring in self._rings.items():
-            at = ring.nearest(stamp, self._tolerance_us, self._last_used.get(name))
-            if at is None or (
-                name != self._reference and self._arrived_late(arrived_at, ring.arrivals[at])
-            ):
+            at = ring.nearest(
+                stamp,
+                self._tolerance_us,
+                self._last_used.get(name),
+                None if name == self._reference else on_time,
+            )
+            if at is None:
                 late.append(name)
             else:
                 items[name] = (ring.stamps[at], ring.items[at])
