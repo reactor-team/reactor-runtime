@@ -205,9 +205,32 @@ class OutputStream:
             compute_time: Wall-clock seconds spent producing it, if measured.
             drop: Discard overflow downstream instead of waiting for room.
         """
+        await self._emit_bundle(self._core._to_bundle(output), compute_time=compute_time, drop=drop)
+
+    async def _emit_together(
+        self,
+        outputs: Sequence[Output],
+        *,
+        compute_time: float | None = None,
+        drop: bool = False,
+    ) -> None:
+        """Hand several outputs, each one frame of distinct tracks, downstream as one chunk.
+
+        Their frames play on the same tick, at one rate, as if one output held
+        every track; a connection's pacer then sees one stream of chunks
+        rather than one per output, each overwriting the other's rate.
+        """
+        tracks: dict[str, TrackData] = {}
+        for output in outputs:
+            tracks.update(self._core._to_bundle(output).tracks)
+        await self._emit_bundle(MediaBundle(tracks=tracks), compute_time=compute_time, drop=drop)
+
+    async def _emit_bundle(
+        self, bundle: MediaBundle, *, compute_time: float | None, drop: bool
+    ) -> None:
+        """Hand *bundle* to the bound media sink as a chunk, as :meth:`emit` does."""
         emitted_at = time.perf_counter()
         core = self._core
-        bundle = core._to_bundle(output)
         n_frames = bundle.frame_count
         fps = core._playout_rate(n_frames, compute_time)
         core._last_emit_fps = fps

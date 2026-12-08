@@ -228,6 +228,27 @@ async def test_a_view_plays_at_its_cameras_frame_interval() -> None:
     assert rates[1:] == [pytest.approx(25.0), pytest.approx(25.0)]
 
 
+async def test_two_cameras_at_one_rate_share_one_chunk_per_tick_at_that_rate() -> None:
+    app = ViewingPolicy()
+    chunks: list[MediaChunk] = []
+    _ready(app, chunks.append)
+    await _go_live(app)
+    async with _running(app):
+        for n in range(4):
+            stamp = 1_000_000 + 33_333 * n
+            _push(app, "scene", n, stamp)
+            _push(app, "wrist", n, stamp)
+            await _until(lambda n=n: len(_view_frames(chunks, "wrist_view")) == n + 1)
+            await asyncio.sleep(0.04)
+
+    # Each tick carries both views: one chunk per frame time, not one per camera,
+    # so a connection plays them at the cameras' rate without dropping half.
+    assert _view_frames(chunks, "scene_view") == [0, 1, 2, 3]
+    assert all(set(chunk.bundle.tracks) == {"scene_view", "wrist_view"} for chunk in chunks[1:])
+    assert len(chunks) <= 5
+    assert [chunk.fps for chunk in chunks[-3:]] == [pytest.approx(30.0, rel=0.01)] * 3
+
+
 async def test_a_blocked_view_does_not_delay_generate() -> None:
     app = ViewingPolicy()
     release = threading.Event()
@@ -247,8 +268,10 @@ async def test_a_blocked_view_does_not_delay_generate() -> None:
             await asyncio.sleep(0.02)
             views = app._views
             assert views is not None
-            # One emit per view is stuck in the sink; the rest wait or were dropped.
-            assert len(held) == 2
+            # One tick, the views' frames queued for it in one chunk, is stuck
+            # in the sink; the rest wait or were dropped.
+            assert len(held) == 1
+            assert set(held[0].bundle.tracks) <= {"scene_view", "wrist_view"}
             assert views.emitted == {"scene": 0, "wrist": 0}
             assert views.dropped["scene"] >= 6 - 1 - 2
     finally:

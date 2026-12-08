@@ -7,7 +7,7 @@ import contextlib
 import json
 import math
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, ClassVar
@@ -772,7 +772,7 @@ class ReactorRobotApp(ReactorApp):
         self._status_key = None
         self._status_to = None
         self._views = None
-        self._step_views = StepViews(self.view_outputs(), self._emit_view)
+        self._step_views = StepViews(self.view_outputs(), self._emit_views, self._view_stamps.add)
         self._reports = ExecutedReports(
             None if self.executed_timeout_ms is None else self.executed_timeout_ms / 1000.0
         )
@@ -1851,18 +1851,19 @@ class ReactorRobotApp(ReactorApp):
             self._push_state(entry)
         served = self._sessions_started
 
-        async def emit_view(output: Output, interval_s: float | None) -> None:
-            # A frame queued before the gate dropped is not shown, and one in
-            # flight counts toward the session it was read in, not the next.
+        async def emit_views(outputs: Sequence[Output], interval_s: float | None) -> bool:
+            # Frames queued before the gate dropped are not shown, nor their
+            # stamps sent, and a tick in flight counts toward the session it
+            # was read in, not the next.
             if not is_open():
                 return
             token = STEP_SESSION.set(served)
             try:
-                await self._emit_view(output, interval_s)
+                await self._emit_views(outputs, interval_s)
             finally:
                 STEP_SESSION.reset(token)
 
-        views = ViewEmitter(self.view_outputs(), emit_view)
+        views = ViewEmitter(self.view_outputs(), emit_views, self._view_stamps.recorder())
         self._views = views
         views.start()
 
@@ -1916,9 +1917,9 @@ class ReactorRobotApp(ReactorApp):
             self._reset_inputs()
         _raise_failed(readers)
 
-    async def _emit_view(self, output: Output, interval_s: float | None) -> None:
-        """Emit one view frame at its camera's rate, dropping it downstream rather than waiting."""
-        await self.emit(output, compute_time=interval_s, drop=True)
+    async def _emit_views(self, outputs: Sequence[Output], interval_s: float | None) -> None:
+        """Emit one frame of several views as one chunk, dropped downstream if it cannot wait."""
+        await self.output._emit_together(outputs, compute_time=interval_s, drop=True)
 
     def _expire_executed_wait(self) -> None:
         """End the wait for an ``executed`` report once ``executed_timeout_ms`` has passed."""
