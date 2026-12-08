@@ -93,16 +93,25 @@ def test_an_observation_compares_by_identity_and_hashes() -> None:
 
 
 def test_an_observation_survives_pickling_read_only() -> None:
-    obs = _observation(task="stack the cups", skew_us={"scene": 0}, missing=["top"])
+    obs = _observation(
+        task="stack the cups",
+        skew_us={"scene": 0},
+        repeated=["wrist"],
+        missing=["top"],
+    )
 
     copy = pickle.loads(pickle.dumps(obs))
 
-    assert copy.step == obs.step
-    assert copy.capture_time_us == obs.capture_time_us
-    assert np.array_equal(copy.frames["scene"], obs.frames["scene"])
-    assert copy.state == obs.state
+    for f in dataclasses.fields(Observation):
+        original, restored = getattr(obs, f.name), getattr(copy, f.name)
+        if f.name == "frames":
+            assert set(restored) == set(original)
+            for name, frame in original.items():
+                assert np.array_equal(restored[name], frame)
+        else:
+            assert restored == original, f.name
     assert copy.task == "stack the cups"
-    assert copy.skew_us == {"scene": 0}
+    assert copy.repeated == frozenset({"wrist"})
     assert copy.missing == frozenset({"top"})
     with pytest.raises(TypeError):
         copy.frames["wrist"] = np.zeros((1, 1, 3), dtype=np.uint8)
@@ -202,7 +211,18 @@ def test_actions_refuse_a_chunk_that_is_not_a_non_empty_table(chunk: Any) -> Non
 
 
 @pytest.mark.parametrize(
-    "chunk", [[1.0, 2.0], [["a", "b"]], [["1.25"]], [[True]], [[1.0, None]], [[object()]]]
+    "chunk",
+    [
+        [1.0, 2.0],
+        [["a", "b"]],
+        [["1.25"]],
+        [[True]],
+        [[0.1, True]],
+        [[0.1, np.True_]],
+        [np.array([0.1, 0.2]), np.array([True, False])],
+        [[1.0, None]],
+        [[object()]],
+    ],
 )
 def test_actions_refuse_a_chunk_that_is_not_rows_of_numbers(chunk: Any) -> None:
     with pytest.raises(TypeError, match="action chunk"):
@@ -233,3 +253,27 @@ def test_actions_refuse_a_name_used_twice() -> None:
 def test_actions_refuse_names_that_are_not_strings(names: Any) -> None:
     with pytest.raises(TypeError):
         Actions([[0.0, 1.0]], dt_ms=10.0, names=names)
+
+
+@pytest.mark.parametrize("extra", [[], "", [("a", 1)], 0])
+def test_actions_refuse_extra_that_is_not_a_mapping(extra: Any) -> None:
+    with pytest.raises(TypeError, match="extra must be a mapping"):
+        Actions([[0.0]], dt_ms=10.0, extra=extra)
+
+
+def test_actions_refuse_extra_with_a_key_that_is_not_a_string() -> None:
+    with pytest.raises(TypeError, match="extra keys must be strings"):
+        Actions([[0.0]], dt_ms=10.0, extra={1: "one"})  # type: ignore[ty:invalid-argument-type] (the key under test)
+
+
+def test_actions_refuse_extra_that_json_cannot_encode() -> None:
+    with pytest.raises(TypeError, match="extra must be a JSON object"):
+        Actions([[0.0]], dt_ms=10.0, extra={"when": object()})
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_actions_refuse_extra_that_holds_nan_or_infinity(value: float) -> None:
+    with pytest.raises(ValueError, match="without NaN or infinity"):
+        Actions([[0.0]], dt_ms=10.0, extra={"confidence": value})
+    with pytest.raises(ValueError, match="without NaN or infinity"):
+        Actions([[0.0]], dt_ms=10.0, extra={"nested": [{"confidence": value}]})

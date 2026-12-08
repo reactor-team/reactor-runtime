@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 import numbers
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from types import MappingProxyType
 from typing import Any
 
@@ -61,19 +62,11 @@ class Observation:
 
     def __reduce__(self) -> tuple[type[Observation], tuple[Any, ...]]:
         """Pickle the observation as its constructor arguments, so it crosses a process."""
-        return (
-            Observation,
-            (
-                self.step,
-                self.capture_time_us,
-                dict(self.frames),
-                dict(self.state),
-                self.task,
-                dict(self.skew_us),
-                self.repeated,
-                self.missing,
-            ),
+        values = (getattr(self, f.name) for f in fields(self) if f.init)
+        args = tuple(
+            dict(value) if isinstance(value, MappingProxyType) else value for value in values
         )
+        return (type(self), args)
 
 
 @dataclass(frozen=True, eq=False, init=False)
@@ -93,16 +86,20 @@ class Actions:
         names: The name of each column, in order, or ``None`` to leave the
             columns unnamed. One distinct name per column.
         extra: Anything else the policy returns with the chunk, as a JSON
-            object for the robot. Empty by default.
+            object for the robot: string keys, and values ``json.dumps`` encodes
+            without NaN or infinity. Stored as a read-only copy. Empty by
+            default.
 
     Raises:
         ValueError: The rows of ``chunk`` differ in length, ``chunk`` is not
             two-dimensional or is empty, ``chunk`` holds NaN or infinity,
             ``dt_ms`` is not a finite number
-            greater than zero, or ``names`` does not hold one distinct name
-            per column.
-        TypeError: ``chunk`` holds something other than numbers, ``dt_ms`` is
-            not a number, or a name is not a string.
+            greater than zero, ``names`` does not hold one distinct name
+            per column, or ``extra`` holds NaN or infinity.
+        TypeError: ``chunk`` holds something other than numbers (a boolean
+            included), ``dt_ms`` is not a number, a name is not a string, or
+            ``extra`` is not a mapping, has a key that is not a string, or holds
+            a value JSON cannot encode.
     """
 
     chunk: np.ndarray
@@ -121,7 +118,7 @@ class Actions:
         object.__setattr__(self, "chunk", _as_chunk(chunk))
         object.__setattr__(self, "dt_ms", _as_period(dt_ms))
         object.__setattr__(self, "names", _as_names(names, self.chunk.shape[1]))
-        object.__setattr__(self, "extra", MappingProxyType(dict(extra or {})))
+        object.__setattr__(self, "extra", _as_extra(extra))
 
     def __reduce__(self) -> tuple[type[Actions], tuple[Any, ...]]:
         """Pickle the actions as their constructor arguments, so they cross a process."""
@@ -151,6 +148,9 @@ def _as_chunk(chunk: np.ndarray | Sequence[Sequence[float]]) -> np.ndarray:
             raise ValueError(
                 f"every row of an action chunk must have the same length, got lengths {lengths}"
             )
+        # NumPy promotes [[0.1, True]] to float64, so a boolean is caught here, before it.
+        if any(isinstance(value, bool | np.bool_) for row in chunk for value in row):
+            raise TypeError("an action chunk holds numbers only, not booleans")
     try:
         source = np.asarray(chunk)
     except (TypeError, ValueError) as exc:
@@ -200,3 +200,22 @@ def _as_names(names: Sequence[str] | None, columns: int) -> tuple[str, ...] | No
     if len(set(named)) != len(named):
         raise ValueError(f"column names must be distinct, got {list(named)}")
     return named
+
+
+def _as_extra(extra: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """Return *extra* as a read-only copy, refusing what is not a strict JSON object."""
+    if extra is None:
+        return MappingProxyType({})
+    if not isinstance(extra, Mapping):
+        raise TypeError(f"extra must be a mapping, got {type(extra).__name__}")
+    copied = dict(extra)
+    for key in copied:
+        if not isinstance(key, str):
+            raise TypeError(f"extra keys must be strings, got {type(key).__name__}")
+    try:
+        json.dumps(copied, allow_nan=False)
+    except ValueError as exc:
+        raise ValueError(f"extra must be a JSON object without NaN or infinity: {exc}") from exc
+    except TypeError as exc:
+        raise TypeError(f"extra must be a JSON object: {exc}") from exc
+    return MappingProxyType(copied)
