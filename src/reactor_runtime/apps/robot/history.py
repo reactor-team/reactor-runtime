@@ -50,14 +50,18 @@ class _Track:
     def __len__(self) -> int:
         return len(self.stamps)
 
-    def push(self, capture_time_us: int, item: Any, max_items: int) -> None:
+    def push(self, capture_time_us: int, item: Any) -> None:
+        """Insert *item* in stamp order, replacing the one held under the same stamp."""
         at = bisect.bisect_left(self.stamps, capture_time_us)
         if at < len(self.stamps) and self.stamps[at] == capture_time_us:
             self.items[at] = item
             return
         self.stamps.insert(at, capture_time_us)
         self.items.insert(at, item)
-        if len(self.stamps) > max_items:
+
+    def thin_to(self, max_items: int) -> None:
+        """Thin the track until it holds at most *max_items* items."""
+        while len(self.stamps) > max_items:
             self._thin()
 
     def _thin(self) -> None:
@@ -179,8 +183,9 @@ class HistoryWindow:
             KeyError: *track* is not one of the history's tracks.
         """
         held = self._track(track)
-        held.push(capture_time_us, item, self._max_items)
+        held.push(capture_time_us, item)
         held.keep_from(self._oldest_needed(held.stamps[-1] - self._lag_us))
+        held.thin_to(self._max_items)
 
     def window(
         self,

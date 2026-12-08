@@ -111,6 +111,15 @@ class TestHistoryWindow:
             history.push("state", 1_000_000 + n, n)
         assert history.held() == 4
 
+    def test_expired_items_are_dropped_before_the_track_is_thinned(self) -> None:
+        history = self._history(max_items=4)
+        for stamp in (0, 100_000, 200_000, 220_000):
+            history.push("scene", stamp, stamp)
+        # 0 is still needed for a capture at 220_000; a capture at 350_000 needs
+        # nothing before 100_000, so the push leaves four live items, within the cap.
+        history.push("scene", 350_000, 350_000)
+        assert history._tracks["scene"].stamps == [100_000, 200_000, 220_000, 350_000]
+
     def test_a_track_faster_than_max_items_is_thinned_not_cut_short(self) -> None:
         period_us = 10_000_000
         frame_us = 16_667
