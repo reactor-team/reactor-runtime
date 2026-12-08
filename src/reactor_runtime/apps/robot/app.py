@@ -1429,20 +1429,32 @@ class ReactorRobotApp(ReactorApp):
             default=None,
             description="Free text about the result, for a person to read, if any.",
         ),
+        episode_id: Any = InputField(
+            default=None,
+            description=(
+                "The episode to end, as episode_started numbered it; when given, "
+                "end_episode ends that episode only, never another that started since."
+            ),
+        ),
     ) -> None:
         """End the running episode with its result; the session is ``ended`` until the next one.
 
-        A ``result`` left out is ``aborted``. Unless the result is
-        ``success``, the episode's reason is ``end_episode``.
+        A ``result`` left out is ``aborted``; unless the result is
+        ``success``, the episode's reason is ``end_episode``. With
+        ``episode_id``, only that episode is ended: a client that saw episode
+        3 run can end it without ending an episode 4 another client started
+        meanwhile.
 
         The wait for the robot's ``executed`` report and the rows it reported
         end with the episode, so the next one starts owing none.
 
         Raises:
             CommandError: ``invalid_episode``, when ``result`` is not one of
-                :data:`~reactor_runtime.apps.robot.episodes.RESULTS` or
-                ``detail`` is not a string, and ``no_episode``, while no
-                episode is running. Either changes nothing.
+                :data:`~reactor_runtime.apps.robot.episodes.RESULTS`,
+                ``detail`` is not a string or ``episode_id`` is not a whole
+                number of at least 1, and ``no_episode``, while no episode is
+                running or the one running is not ``episode_id``. Either
+                changes nothing.
         """
         if result is not None and result not in RESULTS:
             raise CommandError(
@@ -1453,9 +1465,21 @@ class ReactorRobotApp(ReactorApp):
             raise CommandError(
                 INVALID_EPISODE, f"end_episode: detail must be a string; got {detail!r}"
             )
+        wanted = None if episode_id is None else episode_seed(episode_id)
+        if episode_id is not None and (wanted is None or wanted < 1):
+            raise CommandError(
+                INVALID_EPISODE,
+                f"end_episode: episode_id must be a whole number of at least 1; got {episode_id!r}",
+            )
         if not self._episodes.running:
             raise CommandError(
                 NO_EPISODE, f"no episode is running; the session is {self._episodes.phase}"
+            )
+        running = self._episodes.current
+        if wanted is not None and running is not None and running.index != wanted:
+            raise CommandError(
+                NO_EPISODE,
+                f"episode {wanted} is not running; episode {running.index} is",
             )
         await self._finish_episode("end_episode", result=result or "aborted", detail=detail)
 

@@ -81,7 +81,8 @@ EPISODE_RUNNING = "episode_running"
 """The error code ``start_episode`` is refused with while an episode is running."""
 
 NO_EPISODE = "no_episode"
-"""The error code ``end_episode`` is refused with while no episode is running."""
+"""The error code ``end_episode`` is refused with while no episode is running, or
+while the one running is not the ``episode_id`` it named."""
 
 INVALID_EPISODE = "invalid_episode"
 """The error code ``start_episode`` or ``end_episode`` is refused with for a malformed field."""
