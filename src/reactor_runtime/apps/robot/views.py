@@ -13,6 +13,7 @@ schema like any other track, and a client resumes it to watch it.
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping
+from types import MappingProxyType
 from typing import Any
 
 from reactor_runtime.interface.tracks import OUTPUT_REGISTRY, Output, Video
@@ -72,7 +73,8 @@ def declare_views(
     Each view is an :class:`Output` subclass of its own holding one
     :class:`Video` track, ``<camera>_view``, so a view's frame is emitted
     without the others'. Declaring it registers it as an output of the model,
-    as declaring any :class:`Output` does.
+    as declaring any :class:`Output` does. Every view is checked before any
+    is declared, so a class whose views fail registers none of them.
 
     Args:
         owner: The robot class the views belong to.
@@ -80,16 +82,20 @@ def declare_views(
         inputs: The names of every input track the class declares.
 
     Returns:
-        Camera name to its view's output class, in the order of *cameras*.
+        Camera name to its view's output class, in the order of *cameras*, as
+        a read-only mapping.
 
     Raises:
         TypeError: A view's name is also the name of one of the class's
             inputs, so the track would be declared in both directions, or the
             view's output class, ``<Class><Camera>View``, would take the
-            registry name of an output the model already declares.
+            registry name of an output the model already declares, or two
+            cameras' views would take the same class name (``cam_1`` and
+            ``cam1`` both name ``<Class>Cam1View``).
     """
     taken = set(inputs)
-    declared: dict[str, type[Output]] = {}
+    prepared: list[tuple[str, str, str, str]] = []
+    class_names: dict[str, str] = {}
     for camera in cameras:
         name = view_name(camera)
         if name in taken:
@@ -100,6 +106,13 @@ def declare_views(
             )
         title = "".join(part.capitalize() for part in name.split("_"))
         class_name = f"{owner.__name__}{title}"
+        if class_name in class_names:
+            raise TypeError(
+                f"{owner.__qualname__} declares the views of its cameras "
+                f"{class_names[class_name]!r} and {camera!r} as the same output "
+                f"{class_name!r}; rename one of the cameras or leave it out of views"
+            )
+        class_names[class_name] = camera
         existing = OUTPUT_REGISTRY.get(class_name)
         if existing is not None and not getattr(existing, _VIEW_MARK, False):
             raise TypeError(
@@ -107,7 +120,9 @@ def declare_views(
                 f"output {class_name!r}, but an output of that name is already declared; "
                 f"rename that output or leave {camera!r} out of views"
             )
-        declared[camera] = type(
+        prepared.append((camera, name, title, class_name))
+    declared = {
+        camera: type(
             class_name,
             (Output,),
             {
@@ -118,4 +133,6 @@ def declare_views(
                 _VIEW_MARK: True,
             },
         )
-    return declared
+        for camera, name, title, class_name in prepared
+    }
+    return MappingProxyType(declared)

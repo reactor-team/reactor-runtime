@@ -31,10 +31,22 @@ class ClashingCameras(MediaInput):
     scene_view: Video
 
 
-# Its scene_view input would otherwise stay registered for every later test in
-# the process, where it clashes with the scene_view output a view declares; the
-# tests that use it register it themselves.
-INPUT_REGISTRY.pop(ClashingCameras.__name__)
+class LateClashingCameras(MediaInput):
+    top: Video
+    scene: Video
+    scene_view: Video
+
+
+class NumberedCameras(MediaInput):
+    cam_1: Video
+    cam1: Video
+
+
+# Their inputs would otherwise stay registered for every later test in the
+# process, where scene_view clashes with the scene_view output a view declares;
+# the tests that use them register them themselves.
+for _media in (ClashingCameras, LateClashingCameras, NumberedCameras):
+    INPUT_REGISTRY.pop(_media.__name__)
 
 
 @pytest.fixture(autouse=True)
@@ -142,6 +154,41 @@ def test_leaving_the_clashing_camera_out_of_views_is_accepted(
 
     assert list(Policy.view_outputs()) == ["scene_view"]
     assert "scene_view_view" in ModelContract.of(Policy).tracks
+
+
+def test_a_class_whose_views_fail_registers_none_of_them(
+    register: Callable[..., None],
+) -> None:
+    register(LateClashingCameras)
+    before = dict(OUTPUT_REGISTRY)
+    with pytest.raises(TypeError, match="declares an input named 'scene_view'"):
+
+        class Policy(ReactorRobotApp):
+            media: LateClashingCameras
+
+    assert "PolicyTopView" not in OUTPUT_REGISTRY
+    assert dict(OUTPUT_REGISTRY) == before
+
+
+def test_two_cameras_whose_views_take_one_class_name_fail(
+    register: Callable[..., None],
+) -> None:
+    register(NumberedCameras)
+    before = dict(OUTPUT_REGISTRY)
+    with pytest.raises(TypeError, match="cameras 'cam_1' and 'cam1' as the same output"):
+
+        class Policy(ReactorRobotApp):
+            media: NumberedCameras
+
+    assert dict(OUTPUT_REGISTRY) == before
+
+
+def test_the_views_cannot_be_changed_through_view_outputs() -> None:
+    class Policy(ReactorRobotApp):
+        media: Cameras
+
+    with pytest.raises(TypeError):
+        Policy.view_outputs()["mic"] = Policy.view_outputs()["scene"]  # type: ignore[ty:invalid-assignment]  # the refused write under test
 
 
 @pytest.mark.parametrize(

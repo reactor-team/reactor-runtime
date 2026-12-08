@@ -9,6 +9,7 @@ import math
 import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 import numpy as np
@@ -359,7 +360,7 @@ class ReactorRobotApp(ReactorApp):
     history: ClassVar[int] = 1
     history_fill: ClassVar[HistoryFill] = "pad_oldest"
     views: ClassVar[Collection[str] | None] = None
-    __robot_views__: ClassVar[Mapping[str, type[Output]]] = {}
+    __robot_views__: ClassVar[Mapping[str, type[Output]]] = MappingProxyType({})
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
 
     _observed: ObserveBuffer
