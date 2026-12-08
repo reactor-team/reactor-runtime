@@ -34,6 +34,20 @@ class TestHistoryWindow:
         history.push("scene", 160_000, "c")
         assert history.window("scene", 200_000, 200_000, "d") == ("a", "b", "d")
 
+    def test_of_several_items_in_the_half_period_after_the_instant_the_nearest_wins(
+        self,
+    ) -> None:
+        history = self._history(length=2)
+        for stamp, name in ((60_000, "a"), (110_000, "b"), (145_000, "c"), (200_000, "d")):
+            history.push("scene", stamp, name)
+        assert history.window("scene", 200_000, 200_000, "d") == ("b", "d")
+
+    def test_with_nothing_before_the_instant_the_first_item_after_it_wins(self) -> None:
+        history = self._history(length=2)
+        for stamp, name in ((110_000, "b"), (145_000, "c"), (200_000, "d")):
+            history.push("scene", stamp, name)
+        assert history.window("scene", 200_000, 200_000, "d") == ("b", "d")
+
     def test_an_item_up_to_half_a_period_after_the_instant_fills_it(self) -> None:
         history = self._history()
         history.push("scene", 130_000, "a")

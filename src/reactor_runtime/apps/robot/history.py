@@ -242,12 +242,14 @@ class HistoryWindow:
         Of two equally near, the older wins. ``None`` when every item is
         newer than *newest_us* or more than half a period after the instant.
         """
-        after = held.newest_at_or_before(min(instant_us + self._period_us // 2, newest_us))
-        if after is None:
-            return None
+        limit = min(instant_us + self._period_us // 2, newest_us)
         before = held.newest_at_or_before(min(instant_us, newest_us))
-        if before is None or before == after:
-            return after
+        after = 0 if before is None else before + 1
+        has_after = after < len(held.stamps) and held.stamps[after] <= limit
+        if before is None:
+            return after if has_after else None
+        if not has_after:
+            return before
         if held.stamps[after] - instant_us < instant_us - held.stamps[before]:
             return after
         return before
