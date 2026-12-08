@@ -9,11 +9,20 @@ from typing import Any
 
 import pytest
 
-# A runtime from before the robot app (runtime_ref) has nothing for this
-# scenario to test. Only a missing package skips: one that fails to import is
-# a broken runtime, and fails here.
-if importlib.util.find_spec("reactor_runtime.apps.robot") is None:
-    pytest.skip("this runtime has no robot app", allow_module_level=True)
+# A runtime from before robot observe (runtime_ref) has nothing for this
+# scenario to test. Only a missing module skips: one that fails to import is
+# a broken runtime, and fails here. Each prefix is checked in turn, because
+# find_spec imports a module's parent and raises when that parent is absent;
+# any() stops at the first absent prefix, before its child is looked up.
+if any(
+    importlib.util.find_spec(module) is None
+    for module in (
+        "reactor_runtime.apps",
+        "reactor_runtime.apps.robot",
+        "reactor_runtime.apps.robot.observe",
+    )
+):
+    pytest.skip("this runtime has no robot observe support", allow_module_level=True)
 from endurance.churn import run_churn
 from endurance.harness import SUITE_DIR, RuntimeEndpoint, RuntimeProcess, V1Client
 from endurance.report import DEFAULT_OUTPUT_DIR
@@ -40,8 +49,9 @@ _REQUEST = common_pb2.MessageKind.MESSAGE_KIND_REQUEST
 class ObserveClient(V1Client):
     """A :class:`V1Client` that also sends its robot state, stamped, with every frame.
 
-    A malformed observe it sends must come back refused with
-    ``invalid_observe``; any other answer is listed in :attr:`unanswered`.
+    A valid observe must come back with a bodyless acknowledgment, and a
+    malformed one refused with ``invalid_observe``; any other answer, or none,
+    is listed in :attr:`unanswered`.
     """
 
     def __init__(self, runtime: RuntimeEndpoint, session_id: str) -> None:
@@ -55,8 +65,12 @@ class ObserveClient(V1Client):
         super()._on_tick()
         n = self._frames
         self._frames += 1
+        request_id = f"observe-{n}"
+        with self._lock:
+            # A valid observe is answered by a bodyless ack only.
+            self._pending[request_id] = ("observe", frozenset({None}))
         self._send_observe(
-            f"observe-{n}",
+            request_id,
             {"capture_time_us": time.monotonic_ns() // 1000, "state": {"joints": [n % 7, 0.5]}},
         )
         if n % _REFUSAL_EVERY == 0:
