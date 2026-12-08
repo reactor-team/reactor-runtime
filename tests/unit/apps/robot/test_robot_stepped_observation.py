@@ -20,7 +20,7 @@ import pytest
 from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Episode, Observation, ReactorRobotApp
 from reactor_runtime.apps.robot.app import NO_OBSERVATION
-from reactor_runtime.apps.robot.observe import StampedState
+from reactor_runtime.apps.robot.observe import OBSERVE_BUFFER_SIZE, StampedState
 from reactor_runtime.apps.robot.roles import ROBOT
 from reactor_runtime.apps.robot.stepped import (
     STATE_TRACK,
@@ -64,11 +64,15 @@ class HistoryArm(SteppedArm):
     history = 2
 
 
+class WaitingHistoryArm(HistoryArm):
+    history_fill = "wait"
+
+
 @pytest.fixture(autouse=True)
 def _seed_registries(
     isolate_interface_registries: None, register_model: Callable[[type], None]
 ) -> None:
-    for cls in (SteppedArm, StateReference, HistoryArm):
+    for cls in (SteppedArm, StateReference, HistoryArm, WaitingHistoryArm):
         register_model(cls)
 
 
@@ -245,8 +249,29 @@ async def test_a_request_with_no_state_is_refused(stepped: Stepped) -> None:
     await stepped.settle()
 
     [refusal] = stepped.refusals
+    assert refusal.reason.startswith(NO_OBSERVATION)
     assert "observe" in refusal.reason
     assert stepped.app.observations == []
+
+
+async def test_a_request_with_no_state_keeps_its_frames_for_the_next_one(
+    stepped: Stepped,
+) -> None:
+    stepped.step("r1", {"scene": _frame(50_000), "wrist": _frame(51_000)})
+    await stepped.settle()
+
+    [refusal] = stepped.refusals
+    assert "observe" in refusal.reason
+    assert stepped.app._input_buffers["scene"].available == 1
+    assert stepped.app._input_buffers["wrist"].available == 1
+
+    stepped.step("r2", {}, state_us=50_000)
+    await stepped.settle()
+
+    assert len(stepped.refusals) == 1
+    [obs] = stepped.app.observations
+    assert obs.capture_time_us == 50_000
+    assert dict(obs.skew_us) == {"scene": 0, "wrist": 1_000}
 
 
 async def test_a_stale_capture_is_refused_and_a_newer_one_runs_the_next_step(
@@ -280,6 +305,39 @@ async def test_a_clock_jump_back_is_taken_as_the_first_capture_of_the_new_clock(
     [refusal] = stepped.refusals
     assert refusal.request_id == "r3"
     assert "stale" in refusal.reason
+
+
+async def test_a_clock_jump_back_after_a_refused_request_drops_the_old_clocks_state() -> None:
+    harness = await _stepped(StateReference())
+    late = CLOCK_JUMP_US + 50_000
+    try:
+        harness.step("r1", {"scene": _frame(late), "wrist": _frame(late + 6_000)}, state_us=late)
+        await harness.settle()
+        harness.step("r2", {"scene": _frame(10_000), "wrist": _frame(10_000)}, state_us=10_000)
+        await harness.settle()
+    finally:
+        await harness.stop()
+
+    [refusal] = harness.refusals
+    assert refusal.request_id == "r1"
+    [obs] = harness.app.observations
+    assert obs.capture_time_us == 10_000
+
+
+async def test_a_clock_jump_back_replaces_the_states_of_a_full_buffer(stepped: Stepped) -> None:
+    late = CLOCK_JUMP_US + 50_000
+    for n in range(OBSERVE_BUFFER_SIZE):
+        stepped._command("observe", None, capture_time_us=late + n, state={"n": n})
+    await stepped.settle()
+    assert len(stepped.app._observed) == OBSERVE_BUFFER_SIZE
+
+    stepped.step("r1", {"scene": _frame(10_000), "wrist": _frame(10_000)}, state_us=10_000)
+    await stepped.settle()
+
+    assert stepped.refusals == []
+    [obs] = stepped.app.observations
+    assert obs.capture_time_us == 10_000
+    assert dict(obs.state) == {"joints": [0.5]}
 
 
 async def test_a_request_with_no_state_of_its_own_does_not_reuse_an_earlier_steps_state(
@@ -339,6 +397,25 @@ async def test_history_stacks_the_requests_of_the_session() -> None:
     assert [int(f[0, 0, 0]) for f in first.frames["scene"]] == [1, 1]
     assert [int(f[0, 0, 0]) for f in second.frames["scene"]] == [1, 2]
     assert dict(second.state) == {"n": [1, 2]}
+
+
+async def test_a_waiting_history_fills_across_requests_after_a_clock_jump() -> None:
+    harness = await _stepped(WaitingHistoryArm())
+    late = CLOCK_JUMP_US + 50_000
+    try:
+        for request_id, stamp in (
+            ("r1", late),
+            ("r2", late + 100_000),
+            ("r3", 10_000),
+            ("r4", 110_000),
+        ):
+            harness.step(request_id, {"scene": _frame(stamp), "wrist": _frame(stamp)}, stamp)
+            await harness.settle()
+    finally:
+        await harness.stop()
+
+    assert [refusal.request_id for refusal in harness.refusals] == ["r1", "r3"]
+    assert [o.capture_time_us for o in harness.app.observations] == [late + 100_000, 110_000]
 
 
 async def test_the_observation_equals_the_streamed_one_for_the_same_capture() -> None:

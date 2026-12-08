@@ -100,6 +100,7 @@ from reactor_runtime.apps.robot.stepped import (
     requested_capture,
 )
 from reactor_runtime.apps.robot.sync import (
+    CLOCK_JUMP_US,
     ON_LATE,
     InputSynchronizer,
     OnLate,
@@ -804,9 +805,10 @@ class ReactorRobotApp(ReactorApp):
                 ``history_fill`` is ``"wait"`` and the newest capture's window
                 reaches back before what the session holds; that capture is
                 then used up. In a stepped session, :data:`NO_OBSERVATION`
-                followed by the cameras that have no frame, leaving the frames
-                held; or the reason a stamp rule refused the capture, whose
-                frames are then used up.
+                followed by the cameras that have no frame, or by the missing
+                robot state, leaving the frames and states held; or the reason
+                a stamp rule refused the capture, whose frames are then used
+                up.
         """
         if self._stepped:
             return self._requested_observation()
@@ -849,17 +851,27 @@ class ReactorRobotApp(ReactorApp):
     def _requested_observation(self) -> Observation:
         """Build the observation of a stepped step from the frames and states its request left.
 
-        The capture is kept in :attr:`_requested` until the step is accepted.
+        The capture is kept in :attr:`_requested` until the step is accepted,
+        except one a ``"wait"`` history window takes in and refuses, which is
+        committed at once.
 
         Raises:
             ApplicationError: :data:`NO_OBSERVATION` with the cameras that hold
-                no frame, or the reason the capture breaks a stamp rule.
+                no frame, with the missing robot state, or alone for a
+                ``"wait"`` window; or the reason the capture breaks a stamp
+                rule.
         """
         buffers = {name: self._input_buffers[name] for name in self._cameras}
         empty = [name for name, buffer in buffers.items() if buffer.available == 0]
         if empty:
             raise ApplicationError(
                 f"{NO_OBSERVATION}: no frame on camera {', '.join(map(repr, empty))}"
+            )
+        states = self._observed.entries()
+        if not states:
+            raise ApplicationError(
+                f"{NO_OBSERVATION}: no robot state; send the capture's state with an observe "
+                "call in the request"
             )
         frames: dict[str, InputFrame] = {}
         for name, buffer in buffers.items():
@@ -871,7 +883,7 @@ class ReactorRobotApp(ReactorApp):
         try:
             capture = requested_capture(
                 frames,
-                self._observed.entries(),
+                states,
                 reference=self._sync.reference,
                 tolerance_us=_tolerance_us(self.sync_tolerance_ms),
                 require_stamps=self.require_stamps,
@@ -899,6 +911,9 @@ class ReactorRobotApp(ReactorApp):
                 self._history.push(name, capture.capture_time_us + capture.skew_us[name], item)
             windows = _windows(self._history, capture.capture_time_us, capture.skew_us, parts)
             if windows is None:
+                # The window holds this capture now, so it is used up as a streamed one is.
+                self._requested = capture
+                self._take_requested()
                 raise ApplicationError(NO_OBSERVATION)
             observed_frames = {name: np.stack(windows[name]) for name in observed_frames}
             observed_state = _stack_states(windows[STATE_TRACK])
@@ -920,7 +935,8 @@ class ReactorRobotApp(ReactorApp):
         An accepted step also counts as one of the session's policy steps and
         one of its episode's. The capture the default ``process_input()``
         took becomes the one the next request's stamp must follow; a refused
-        step leaves the previous one in place.
+        step leaves the previous one in place, unless its capture filled a
+        ``"wait"`` history window, which uses it up.
         """
         async with self._step_lock:
             session = self._sessions_started
@@ -1043,13 +1059,21 @@ class ReactorRobotApp(ReactorApp):
 
         A state whose stamp is stale for the synchronizer is dropped there and
         not kept for the session either, so it never joins a later capture.
+        In a stepped session, a state stamped more than
+        :data:`~reactor_runtime.apps.robot.sync.CLOCK_JUMP_US` from the one
+        received before it means the robot's clock jumped: the states held
+        from the old clock are dropped before it is kept.
 
         The contract checks both fields before the handler runs, so a malformed
         message never reaches it.
         """
         entry = StampedState(capture_time_us, state, time.monotonic())
         if self._stepped:
-            # A stepped step joins its state from the buffer, not the synchronizer.
+            # A stepped step joins its state from the buffer, not the synchronizer,
+            # so a robot clock jump drops the old clock's states here.
+            newest = max(self._observed.entries(), key=lambda held: held.received_at, default=None)
+            if newest is not None and abs(stamp - newest.capture_time_us) > CLOCK_JUMP_US:
+                self._observed.clear()
             self._observed.push(entry)
         elif self._push_state(entry) != "stale":
             self._observed.push(entry)
