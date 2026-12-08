@@ -42,13 +42,10 @@ from typing import Any
 
 from reactor_runtime.core import fields as core_fields
 from reactor_runtime.core.fields import NO_DEFAULT, FieldInfo
-from reactor_runtime.interface.events.decorators import (
-    EVENT_ATTR,
-    GENERATED_SETTER_ATTR,
-    EventHandler,
-)
+from reactor_runtime.interface.events.decorators import GENERATED_SETTER_ATTR
 from reactor_runtime.interface.events.decorators import event as _base_event
 from reactor_runtime.interface.events.messages import MessageField, ModelMessage
+from reactor_runtime.interface.model.contract import ModelContract
 
 ROBOT = "robot"
 """The role of the robot itself: it sends the camera frames and the stamped state."""
@@ -258,14 +255,15 @@ def InputField(  # noqa: N802 — a capitalised factory reads as a type in field
 def command_roles(app: type, roles: Mapping[str, Role]) -> Mapping[str, frozenset[str]]:
     """Return the roles that may send each command of *app*, by command name.
 
-    Walks *app* and its bases the way its contract does: for each command
-    name, the most-derived ``@event`` handler sets the roles, an inherited
-    handler keeps those of the base that declared it, and a generated
-    ``set_<field>`` takes them from the field of the state class *app* names.
-    A command declared without roles maps to every role in *roles*.
+    Reads the commands of *app*'s contract, so each command takes its roles
+    from the handler that dispatches it: the most-derived ``@event`` for a
+    name, or the inherited handler of the base that declared it, and a
+    generated ``set_<field>`` takes them from the field of the state class
+    *app* names. A command declared without roles maps to every role in
+    *roles*.
 
     Args:
-        app: A robot policy class.
+        app: A robot policy class whose contract is built.
         roles: Its ``roles`` setting.
 
     Returns:
@@ -279,30 +277,25 @@ def command_roles(app: type, roles: Mapping[str, Role]) -> Mapping[str, frozense
     state_cls = getattr(app, "__app_state__", None)
     fields: Mapping[str, FieldInfo] = {} if state_cls is None else state_cls._public_fields
     table: dict[str, frozenset[str]] = {}
-    for klass in app.__mro__:
-        for attr_name, attr in vars(klass).items():
-            handler = getattr(attr, EVENT_ATTR, None)
-            if not isinstance(handler, EventHandler) or handler.name in table:
-                continue
-            generated_for = getattr(attr, GENERATED_SETTER_ATTR, None)
-            if generated_for is not None:
-                if generated_for not in fields:
-                    continue
-                allowed = getattr(fields[generated_for], "roles", None)
-            else:
-                _refuse_parameter_roles(app, klass, attr_name, attr)
-                allowed = getattr(attr, ROLES_ATTR, None)
-            if allowed is None:
-                table[handler.name] = every
-                continue
-            unknown = sorted(allowed - every)
-            if unknown:
-                raise TypeError(
-                    f"{app.__qualname__}: command {handler.name!r} names roles "
-                    f"{', '.join(map(repr, unknown))}, which are not in its roles "
-                    f"({', '.join(roles)})"
-                )
-            table[handler.name] = allowed
+    for name, spec in ModelContract.of(app).commands.items():
+        handler = spec.handler
+        generated_for = getattr(handler, GENERATED_SETTER_ATTR, None)
+        if generated_for is not None:
+            allowed = getattr(fields[generated_for], "roles", None)
+        else:
+            _refuse_parameter_roles(app, handler)
+            allowed = getattr(handler, ROLES_ATTR, None)
+        if allowed is None:
+            table[name] = every
+            continue
+        unknown = sorted(allowed - every)
+        if unknown:
+            raise TypeError(
+                f"{app.__qualname__}: command {name!r} names roles "
+                f"{', '.join(map(repr, unknown))}, which are not in its roles "
+                f"({', '.join(roles)})"
+            )
+        table[name] = allowed
     return MappingProxyType(table)
 
 
@@ -323,7 +316,7 @@ def _role_names(roles: Iterable[str] | None, owner: str) -> frozenset[str] | Non
     return names
 
 
-def _refuse_parameter_roles(app: type, klass: type, attr_name: str, handler: Any) -> None:
+def _refuse_parameter_roles(app: type, handler: Any) -> None:
     """Raise ``TypeError`` when a command handler's parameter declares roles."""
     try:
         parameters = inspect.signature(handler).parameters.values()
@@ -333,6 +326,6 @@ def _refuse_parameter_roles(app: type, klass: type, attr_name: str, handler: Any
         if isinstance(parameter.default, RoleFieldInfo) and parameter.default.roles is not None:
             raise TypeError(
                 f"{app.__qualname__}: parameter {parameter.name!r} of "
-                f"{klass.__qualname__}.{attr_name} declares roles; name the roles that "
+                f"{handler.__qualname__} declares roles; name the roles that "
                 "may send a command on its @event"
             )
