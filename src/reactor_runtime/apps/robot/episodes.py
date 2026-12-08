@@ -142,6 +142,21 @@ class Episode:
         """Keep a read-only copy of the metadata the caller passed, nested values included."""
         object.__setattr__(self, "metadata", freeze_json(dict(self.metadata)))
 
+    def __reduce__(self) -> tuple[type[Episode], tuple[Any, ...]]:
+        """Pickle the episode as its constructor arguments, so it crosses a process."""
+        return (
+            Episode,
+            (
+                self.index,
+                self.ended_by,
+                self.outcome,
+                self.reason,
+                self.task,
+                self.seed,
+                thaw_json(self.metadata),
+            ),
+        )
+
 
 def freeze_json(value: Any) -> Any:
     """Return a read-only copy of the JSON *value*: objects as mappings, arrays as tuples."""

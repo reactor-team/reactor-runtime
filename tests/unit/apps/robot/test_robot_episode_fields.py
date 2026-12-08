@@ -7,6 +7,7 @@ sends are recorded.
 
 from __future__ import annotations
 
+import pickle
 from collections.abc import Callable
 from typing import Any
 
@@ -217,6 +218,26 @@ async def test_nested_metadata_is_read_only_and_reaches_every_consumer_as_sent()
         nested["joints"] = []
     assert episode.metadata["arm"]["joints"] == (1, 2)
     assert wire.of(EpisodeStarted)[0].to_wire_format()["data"]["metadata"] == sent
+
+
+def test_an_episode_with_nested_metadata_survives_a_pickle_round_trip() -> None:
+    episode = Episode(
+        3,
+        ended_by="end_episode",
+        outcome="success",
+        reason="cube in the bin",
+        task="pick the cube",
+        seed=7,
+        metadata={"arm": {"joints": [1, 2]}, "tags": ["a"]},
+    )
+
+    copy = pickle.loads(pickle.dumps(episode))
+
+    assert copy == episode
+    assert copy.metadata["arm"]["joints"] == (1, 2)
+    nested: Any = copy.metadata["arm"]
+    with pytest.raises(TypeError):
+        nested["joints"] = []
 
 
 @pytest.mark.parametrize(
