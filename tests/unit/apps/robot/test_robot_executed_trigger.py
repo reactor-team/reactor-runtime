@@ -32,6 +32,8 @@ from reactor_runtime.interface.events.errors import CommandError
 from reactor_runtime.interface.events.messages import ModelMessage
 
 CONN = ConnId(1001)
+OPERATOR_CONN = ConnId(1002)
+BACK = ConnId(1003)
 
 
 class OneCamera(MediaInput):
@@ -258,6 +260,40 @@ async def test_the_last_client_leaving_drops_the_wait() -> None:
         assert app._reports.awaiting == 0
         await app._dispatch_reactor_event(ClientDisconnected(CONN, 0))
         assert app._reports.held() == 0
+
+
+async def test_a_robot_that_leaves_while_an_operator_stays_is_not_owed_its_report() -> None:
+    app = ExecutedPolicy()
+    _, steps = _ready(app)
+    await _go_live(app)
+    app._roles[CONN] = ROBOT
+    await app._dispatch_reactor_event(ClientConnected(OPERATOR_CONN, 2))
+    async with _running(app):
+        _capture(app, 0)
+        await _until(lambda: len(steps) == 1)
+        assert app._reports.awaiting == 0
+        await app._dispatch_reactor_event(ClientDisconnected(CONN, 1))
+        assert app._reports.held() == 0
+        await app._dispatch_reactor_event(ClientConnected(BACK, 2))
+        app._roles[BACK] = ROBOT
+        # The new connection never got step 0's chunk and does not answer it.
+        _capture(app, 1)
+        await _until(lambda: len(steps) == 2)
+
+    assert app.seen[1].capture_time_us == _stamp(1)
+
+
+async def test_an_operator_leaving_keeps_the_wait() -> None:
+    app = ExecutedPolicy()
+    _, steps = _ready(app)
+    await _go_live(app)
+    app._roles[CONN] = ROBOT
+    await app._dispatch_reactor_event(ClientConnected(OPERATOR_CONN, 2))
+    async with _running(app):
+        _capture(app, 0)
+        await _until(lambda: len(steps) == 1)
+        await app._dispatch_reactor_event(ClientDisconnected(OPERATOR_CONN, 1))
+        assert app._reports.awaiting == 0
 
 
 async def test_a_robot_clock_jump_drops_the_wait() -> None:

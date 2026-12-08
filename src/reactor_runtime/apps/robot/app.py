@@ -339,8 +339,9 @@ class ReactorRobotApp(ReactorApp):
             is taken once the robot has played the chunk. The first step of
             a session does not wait, nor does a step after one that sent no
             chunk, as when ``generate()`` raised; and the wait is dropped
-            when the policy loop starts, when the last client leaves, and
-            when the robot's clock jumps. Anything else fails when the
+            when the policy loop starts, when the last client leaves, when
+            the last connection whose role steps leaves, and when the
+            robot's clock jumps. Anything else fails when the
             class is defined.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
@@ -844,6 +845,14 @@ class ReactorRobotApp(ReactorApp):
         """
         return self._role_for(client.id)
 
+    def _robot_connected(self) -> bool:
+        """Return whether a connection that joined as a role that steps is still connected."""
+        return any(
+            self.roles[role].step
+            for conn_id, role in self._roles.items()
+            if conn_id in self._clients
+        )
+
     def _role_for(self, conn_id: ConnId) -> str | None:
         """Return the role the connection *conn_id* plays, ``None`` before it joined."""
         role = self._roles.get(conn_id)
@@ -953,9 +962,7 @@ class ReactorRobotApp(ReactorApp):
         if isinstance(event, ClientDisconnected):
             left = self._roles.pop(event.conn_id, None)
             robot_left = (
-                left is not None
-                and self.roles[left].step
-                and not any(self.roles[role].step for role in self._roles.values())
+                left is not None and self.roles[left].step and not self._robot_connected()
             )
         elif isinstance(event, SessionEnded):
             self._roles.clear()
