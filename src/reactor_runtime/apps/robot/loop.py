@@ -19,7 +19,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 
-from reactor_runtime.apps.robot.views import ViewPacing, view_output
+from reactor_runtime.apps.robot.views import MAX_VIEW_INTERVAL_S, ViewPacing, view_output
 from reactor_runtime.core.values import ConnId, InputFrame
 from reactor_runtime.interface.internal.input_buffer import BufferClosed, InputBuffer, ReadMode
 from reactor_runtime.interface.tracks import Output
@@ -126,6 +126,10 @@ class ViewEmitter:
             camera: deque(maxlen=VIEW_QUEUE) for camera in self._views
         }
         self._ready = asyncio.Event()
+        # Each camera's newest frame interval and when it was measured, so the
+        # tick period follows the fastest camera still sending, whichever
+        # cameras a given tick holds.
+        self._cadence: dict[str, tuple[float, float]] = {}
         self._failed = False
         self._task: asyncio.Task[None] | None = None
         self.emitted: dict[str, int] = dict.fromkeys(self._views, 0)
@@ -156,29 +160,49 @@ class ViewEmitter:
         pending = self._pending.get(camera)
         if pending is None:
             return
-        interval = self._pacing.interval_s(camera, frame.capture_time_us, time.monotonic())
+        now = time.monotonic()
+        interval = self._pacing.interval_s(camera, frame.capture_time_us, now)
+        if interval is not None:
+            self._cadence[camera] = (interval, now)
         if len(pending) == pending.maxlen:
             self.dropped[camera] += 1
         pending.append((frame, interval))
         self._ready.set()
 
-    def _take_tick(self) -> tuple[list[tuple[str, InputFrame]], float | None]:
-        """Take the newest frame queued for each view, and the shortest interval among them."""
+    def _take_tick(self) -> list[tuple[str, InputFrame]]:
+        """Take the newest frame queued for each view, counting the older ones dropped."""
         frames: list[tuple[str, InputFrame]] = []
-        period: float | None = None
         for camera, pending in self._pending.items():
             if not pending:
                 continue
             self.dropped[camera] += len(pending) - 1
-            frame, interval = pending[-1]
+            frame, _ = pending[-1]
             pending.clear()
             frames.append((camera, frame))
-            if interval is not None:
-                period = interval if period is None else min(period, interval)
-        return frames, period
+        return frames
+
+    def _period(self) -> float | None:
+        """Return the tick period: the shortest frame interval of the cameras sending.
+
+        A camera is sending while it sent a frame within
+        :data:`MAX_VIEW_INTERVAL_S`; one with a frame queued and no interval
+        measured yet, as at its first frames, makes the period ``None``, so
+        its frames go at once rather than at a slower camera's pace.
+        """
+        now = time.monotonic()
+        intervals: list[float] = []
+        for camera, pending in self._pending.items():
+            cadence = self._cadence.get(camera)
+            sending = cadence is not None and now - cadence[1] <= MAX_VIEW_INTERVAL_S
+            if pending and not sending:
+                return None
+            if cadence is not None and sending:
+                intervals.append(cadence[0])
+        return min(intervals) if intervals else None
 
     async def _run(self) -> None:
         """Emit a tick of the views' newest frames whenever one is queued, until cancelled."""
+        last_tick: float | None = None
         while True:
             await self._ready.wait()
             self._ready.clear()
@@ -186,7 +210,21 @@ class ViewEmitter:
                 # The frames of one capture reach their readers a moment
                 # apart; a short wait lets the others join the first's tick.
                 await asyncio.sleep(VIEW_GATHER_S)
-            frames, period = self._take_tick()
+            # At most one tick per period of the fastest camera sending, so a
+            # camera out of phase with it joins the next tick. The period is
+            # looked at again on every frame queued meanwhile: a faster camera
+            # that starts sending shortens the wait.
+            while True:
+                period = self._period()
+                if last_tick is None or period is None:
+                    break
+                remaining = last_tick + period - time.monotonic()
+                if remaining <= 0:
+                    break
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._ready.wait(), remaining)
+                self._ready.clear()
+            frames = self._take_tick()
             if not frames:
                 continue
             last_tick = time.monotonic()
@@ -205,10 +243,6 @@ class ViewEmitter:
                     self.emitted[camera] += 1
                     if self._on_emitted is not None:
                         self._on_emitted(camera, frame.capture_time_us)
-            if period is not None:
-                # At most one tick per period of the fastest camera, so a
-                # camera out of phase with it joins the next tick.
-                await asyncio.sleep(max(0.0, last_tick + period - time.monotonic()))
 
 
 class PolicyPacer:

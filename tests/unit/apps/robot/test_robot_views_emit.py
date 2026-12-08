@@ -249,6 +249,49 @@ async def test_two_cameras_at_one_rate_share_one_chunk_per_tick_at_that_rate() -
     assert [chunk.fps for chunk in chunks[-3:]] == [pytest.approx(30.0, rel=0.01)] * 3
 
 
+async def test_a_slow_cameras_frame_alone_in_a_tick_never_slows_a_fast_one() -> None:
+    app = ViewingPolicy()
+    chunks: list[MediaChunk] = []
+    _ready(app, chunks.append)
+    await _go_live(app)
+    async with _running(app):
+        # Wrist at about 1 fps: two frames 900 ms apart set its interval.
+        _push(app, "wrist", 0, 1_000_000)
+        await _until(lambda: len(_view_frames(chunks, "wrist_view")) == 1)
+        _push(app, "wrist", 1, 1_900_000)
+        await _until(lambda: len(_view_frames(chunks, "wrist_view")) == 2)
+        # Scene at 30 fps from then on.
+        for n in range(6):
+            _push(app, "scene", n, 2_000_000 + 33_333 * n)
+            await asyncio.sleep(0.034)
+        await _until(lambda: len(_view_frames(chunks, "scene_view")) >= 5, within=0.5)
+
+    assert [chunk.fps for chunk in chunks[-3:]] == [pytest.approx(30.0, rel=0.01)] * 3
+
+
+async def test_a_slow_cameras_late_frame_never_stalls_an_established_fast_one() -> None:
+    app = ViewingPolicy()
+    chunks: list[MediaChunk] = []
+    _ready(app, chunks.append)
+    await _go_live(app)
+    async with _running(app):
+        _push(app, "wrist", 0, 1_000_000)
+        _push(app, "wrist", 1, 1_980_000)
+        for n in range(4):
+            _push(app, "scene", n, 2_000_000 + 33_333 * n)
+            await asyncio.sleep(0.034)
+        # A 1 fps wrist frame lands alone between two scene frames.
+        _push(app, "wrist", 2, 2_980_000)
+        started = time.monotonic()
+        for n in range(4, 8):
+            _push(app, "scene", n, 2_000_000 + 33_333 * n)
+            await asyncio.sleep(0.034)
+        await _until(lambda: 7 in _view_frames(chunks, "scene_view"), within=0.5)
+        assert time.monotonic() - started < 0.5
+
+    assert 2 in _view_frames(chunks, "wrist_view")
+
+
 async def test_a_blocked_view_does_not_delay_generate() -> None:
     app = ViewingPolicy()
     release = threading.Event()
