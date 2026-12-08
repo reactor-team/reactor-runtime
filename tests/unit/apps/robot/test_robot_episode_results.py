@@ -94,7 +94,21 @@ class FilingPolicy(ResultsPolicy):
     """A process_output() that keeps its own files, one under a name the class owns."""
 
     async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
-        return StepCompleted(files={"notes.txt": b"mine", "step.json": b"{}"})
+        return StepCompleted(
+            files={
+                "notes.txt": b"mine",
+                "step.json": b"{}",
+                "inputs.mp4": b"not mine to keep",
+                "state.json": b"{}",
+            }
+        )
+
+
+class FilingNanPolicy(FilingPolicy):
+    """Returns files under the class's names from a step whose step.json cannot be written."""
+
+    def generate(self, input: Observation, /) -> Actions:
+        return Actions([[0.0, 0.5]], dt_ms=10.0, names=["j0", "j1"], extra={"score": float("inf")})
 
 
 @pytest.fixture(autouse=True)
@@ -110,6 +124,7 @@ def _seed_registries(
         EndingPolicy,
         FailingPolicy,
         FilingPolicy,
+        FilingNanPolicy,
     ):
         register_model(cls)
 
@@ -258,6 +273,20 @@ async def test_the_class_files_replace_a_returned_file_of_the_same_name() -> Non
 
     assert steps[0].files["notes.txt"] == b"mine"
     assert _json(steps[0], "step.json")["step"] == 0
+    # save_observations is off, so the class builds neither: the returned ones are dropped.
+    assert set(steps[0].files) == {"notes.txt", "step.json", "episode.json"}
+
+
+async def test_a_returned_file_under_a_class_name_is_dropped_when_the_class_cannot_build_it() -> (
+    None
+):
+    app, _, steps = _ready(FilingNanPolicy())
+    await _live(app)
+    await _send(app, "start_episode")
+
+    assert await _step(app, 1_000)
+
+    assert set(steps[0].files) == {"notes.txt", "episode.json"}
 
 
 # -- episode.json -----------------------------------------------------------------------

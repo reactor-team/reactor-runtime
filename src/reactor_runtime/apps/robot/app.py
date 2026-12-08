@@ -56,6 +56,7 @@ from reactor_runtime.apps.robot.observe import (
 from reactor_runtime.apps.robot.results import (
     EPISODE_FILE,
     INPUTS_FILE,
+    ROBOT_FILES,
     STATE_FILE,
     STEP_FILE,
     encode_inputs,
@@ -311,7 +312,9 @@ class ReactorRobotApp(ReactorApp):
     also keeps ``inputs.mp4`` and ``state.json``, what the policy observed.
     :mod:`~reactor_runtime.apps.robot.results` describes each file. These
     names are the class's: a file ``process_output()`` returns under one of
-    them is replaced. A step reported with an error keeps no file. Without
+    them is dropped, even when the class builds no file of that name, as
+    when ``save_observations`` is off or a file cannot be encoded. A step
+    reported with an error keeps no file. Without
     step results, none of these files is built and no frame is encoded,
     whatever ``save_observations`` says.
 
@@ -1546,8 +1549,13 @@ class ReactorRobotApp(ReactorApp):
         report = _step_report(returned, outcome)
         if undelivered is not None:
             report = replace(report, error=undelivered)
-        if saved is not None and report.error is None:
-            report = replace(report, files={**report.files, **await self._step_files(saved)})
+        if self._step_results.enabled and report.error is None:
+            # The class's file names are its own, whether or not it built each one.
+            returned = {
+                name: data for name, data in report.files.items() if name not in ROBOT_FILES
+            }
+            generated = {} if saved is None else await self._step_files(saved)
+            report = replace(report, files={**returned, **generated})
         rate = None
         if report.output is not None:
             pace = None if self._fps_pinned else outcome.elapsed
