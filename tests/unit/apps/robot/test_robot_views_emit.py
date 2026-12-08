@@ -19,7 +19,7 @@ from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
 from reactor_runtime.apps.robot.roles import ROBOT
 from reactor_runtime.apps.robot.views import MAX_VIEW_INTERVAL_S, ViewPacing
-from reactor_runtime.core.model import ClientConnected, SessionStarted
+from reactor_runtime.core.model import ClientConnected, EndReason, SessionEnded, SessionStarted
 from reactor_runtime.core.values import ConnId, InputFrame, MediaChunk
 from reactor_runtime.interface.client import ClientInfo
 
@@ -244,6 +244,55 @@ async def test_a_failed_emit_loses_only_its_frame() -> None:
     assert app._views is not None
     assert app._views.emitted == {"scene": 1}
     assert _view_frames(chunks, "scene_view") == [0, 1]
+
+
+class HeldScenePolicy(SceneOnly):
+    """Views the scene and holds ``generate()`` until the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = threading.Event()
+
+    def generate(self, input: Observation, /) -> Actions:
+        self.steps.append(input.step)
+        self.release.wait(5.0)
+        return Actions([[0.0]], dt_ms=10.0)
+
+
+async def test_a_view_frame_queued_when_the_session_ends_is_not_shown_in_the_next() -> None:
+    app = HeldScenePolicy()
+    sink_release = threading.Event()
+    chunks: list[MediaChunk] = []
+
+    def held(chunk: MediaChunk) -> None:
+        chunks.append(chunk)
+        sink_release.wait(5.0)
+
+    _ready(app, held)
+    await _go_live(app)
+    try:
+        async with _running(app):
+            _capture(app, 0)
+            await _until(lambda: app.steps == [0] and len(chunks) == 1)
+            # Queued behind the emit the sink holds, while generate() runs.
+            _push(app, "scene", 1, 2_000)
+            await asyncio.sleep(0.02)
+            end = SessionEnded("s", EndReason.STOPPED)
+            ended = asyncio.create_task(app._dispatch_reactor_event(end))
+            started = asyncio.create_task(app._dispatch_reactor_event(SessionStarted("t")))
+            await asyncio.sleep(0.02)
+            assert app._sessions_started == 2
+            sink_release.set()
+            await asyncio.sleep(0.05)
+            app.release.set()
+            await asyncio.wait_for(asyncio.gather(ended, started), 2.0)
+            await asyncio.sleep(0.02)
+    finally:
+        sink_release.set()
+        app.release.set()
+
+    assert _view_frames(chunks, "scene_view") == [0]
+    assert [chunk.session for chunk in chunks] == [1]
 
 
 def test_the_pacing_measures_stamps_and_falls_back_to_arrivals() -> None:

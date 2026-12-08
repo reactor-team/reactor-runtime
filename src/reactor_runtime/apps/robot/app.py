@@ -908,7 +908,9 @@ class ReactorRobotApp(ReactorApp):
         """Feed the synchronizer from a reader per camera and run the policy loop.
 
         Starts from the states the session already holds and no frame, and
-        drops everything the synchronizer holds once the gate drops.
+        drops everything the synchronizer holds once the gate drops. A view
+        frame still queued when the gate drops is not emitted, and every view
+        frame is stamped with the session the loop serves.
 
         Raises:
             Exception: Whatever :meth:`process_output` raised, which by default
@@ -926,7 +928,20 @@ class ReactorRobotApp(ReactorApp):
         self._refusing.clear()
         for entry in self._observed.entries():
             self._push_state(entry)
-        views = ViewEmitter(self.view_outputs(), self._emit_view)
+        served = self._sessions_started
+
+        async def emit_view(output: Output, interval_s: float | None) -> None:
+            # A frame queued before the gate dropped is not shown, and one in
+            # flight counts toward the session it was read in, not the next.
+            if not is_open():
+                return
+            token = STEP_SESSION.set(served)
+            try:
+                await self._emit_view(output, interval_s)
+            finally:
+                STEP_SESSION.reset(token)
+
+        views = ViewEmitter(self.view_outputs(), emit_view)
         self._views = views
         views.start()
 
