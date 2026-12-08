@@ -132,7 +132,8 @@ class ReactorRobotApp(ReactorApp):
     ``require_stamps`` is on, as it is by default: it is dropped and counted,
     and every connection is told with ``frames_refused``
     (:class:`~reactor_runtime.apps.robot.messages.FramesRefused`), once per
-    camera until a frame of that camera carries a stamp again. The stamps of
+    camera until a frame of that camera carries a stamp again, or the
+    session starts or ends, or the last client leaves. The stamps of
     each camera, and of the state, must increase: a frame or state stamped at
     or before the newest one of its track is stale, dropped and counted. A
     stamp more than :data:`~reactor_runtime.apps.robot.sync.CLOCK_JUMP_US`
@@ -670,6 +671,7 @@ class ReactorRobotApp(ReactorApp):
             async with self._step_lock:
                 self._observed.reset()
                 self._sync.reset()
+                self._refusing.clear()
                 if isinstance(event, SessionStarted):
                     self._policy_steps = 0
                     self._unstamped = 0
@@ -677,6 +679,7 @@ class ReactorRobotApp(ReactorApp):
             async with self._step_lock:
                 self._observed.clear()
                 self._sync.reset()
+                self._refusing.clear()
 
     async def _run_streamed(self) -> None:
         """Feed the synchronizer from a reader per camera and run the policy loop.

@@ -16,7 +16,14 @@ from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
 from reactor_runtime.apps.robot.messages import FramesRefused
 from reactor_runtime.apps.robot.sync import CLOCK_JUMP_US, InputSynchronizer
-from reactor_runtime.core.values import InputFrame
+from reactor_runtime.core.model import (
+    ClientDisconnected,
+    EndReason,
+    ReactorEvent,
+    SessionEnded,
+    SessionStarted,
+)
+from reactor_runtime.core.values import ConnId, InputFrame
 from reactor_runtime.interface.events.messages import ModelMessage
 
 
@@ -214,6 +221,28 @@ class TestUnstampedFrames:
 
         assert app._unstamped == 5
         assert [message.track for message in _refused(sent)] == ["scene", "wrist", "scene"]
+
+    @pytest.mark.parametrize(
+        "boundary",
+        [
+            SessionStarted("next"),
+            SessionEnded("s", EndReason.STOPPED),
+            ClientDisconnected(ConnId(1001), 0),
+        ],
+        ids=["session_started", "session_ended", "last_client_left"],
+    )
+    async def test_the_message_is_sent_again_after_a_session_boundary(
+        self, boundary: ReactorEvent
+    ) -> None:
+        app = StampedPolicy()
+        sent = _ready(app)
+
+        app._take_frame("scene", _frame(None))
+        await app._dispatch_reactor_event(boundary)
+        assert app._refusing == set()
+        app._take_frame("scene", _frame(None))
+
+        assert [message.track for message in _refused(sent)] == ["scene", "scene"]
 
     def test_without_require_stamps_an_unstamped_frame_is_stamped_on_arrival(self) -> None:
         app = LenientPolicy()
