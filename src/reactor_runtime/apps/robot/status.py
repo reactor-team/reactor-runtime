@@ -83,7 +83,7 @@ class RobotStatus(ModelMessage):
     )
     steps: int = MessageField(description="Steps the policy ran in the session.")
     connections: dict[str, int] = MessageField(
-        description="Connections playing each role, by role name, zero included."
+        description="Connections that joined as each role, by role name, zero included."
     )
     refusing: list[str] = MessageField(
         description="Cameras whose frames are refused now for carrying no capture_time_us."

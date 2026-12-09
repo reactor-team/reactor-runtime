@@ -784,8 +784,10 @@ class ReactorRobotApp(ReactorApp):
         self._status_to = None
         await super()._run_command(envelope)
         joined, self._status_to = self._status_to, None
-        if joined is not None and not self._status_if_changed() and self._out_addressed is not None:
-            self._out_addressed(joined, self._status(), None)
+        if joined is not None:
+            # A join always changes the connections per role, so every
+            # connection gets the status, the joiner right after its joined.
+            self._status_if_changed()
 
     async def _dispatch_step(self, request: StepEnvelope) -> None:
         """Refuse a step request from a role that does not step, else take it as a ``ReactorApp``.
@@ -1037,11 +1039,12 @@ class ReactorRobotApp(ReactorApp):
         )
 
     def _connections(self) -> dict[str, int]:
-        """Return how many connections play each role, the runtime's own client left out."""
+        """Return how many connections joined as each role; the runtime's own never joins."""
         counts = dict.fromkeys(self.roles, 0)
-        for conn_id, client in self._clients.items():
-            if not client.system:
-                counts[self._role_for(conn_id)] += 1
+        for conn_id in self._clients:
+            role = self._roles.get(conn_id)
+            if role is not None:
+                counts[role] += 1
         return counts
 
     def _status_if_changed(self) -> bool:

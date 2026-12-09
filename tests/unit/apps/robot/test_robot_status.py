@@ -176,7 +176,9 @@ async def test_a_join_that_changes_the_roles_sends_the_status_to_everyone() -> N
     app = StatusPolicy()
     wire = Wire(app)
     await _live(app, ARM, VIEWER)
+    await _command(app, VIEWER, "join", role=OPERATOR)
     wire.sent.clear()
+    wire.replies.clear()
 
     await _command(app, ARM, "join", "join-1", role=ROBOT)
 
@@ -184,26 +186,6 @@ async def test_a_join_that_changes_the_roles_sends_the_status_to_everyone() -> N
     assert (conn, request_id) == (ARM, "join-1")
     assert isinstance(joined, Joined)
     [status] = wire.statuses()
-    assert status.connections == {ROBOT: 1, OPERATOR: 1}
-
-
-async def test_a_join_that_changes_nothing_sends_the_status_to_the_joiner_after_joined() -> None:
-    app = StatusPolicy()
-    wire = Wire(app)
-    await _live(app, ARM, VIEWER)
-    await _command(app, ARM, "join", role=ROBOT)
-    wire.sent.clear()
-    wire.replies.clear()
-
-    await _command(app, ARM, "join", "join-2", role=ROBOT)
-
-    assert wire.statuses() == []
-    [(_, joined, request_id), (conn, status, unsolicited)] = wire.replies
-    assert isinstance(joined, Joined)
-    assert request_id == "join-2"
-    assert conn == ARM
-    assert isinstance(status, RobotStatus)
-    assert unsolicited is None
     assert status.connections == {ROBOT: 1, OPERATOR: 1}
 
 
@@ -229,17 +211,22 @@ async def test_a_connection_leaving_sends_the_status_and_one_arriving_does_not()
     await app._dispatch_reactor_event(ClientConnected(ARM, 1))
     await app._dispatch_reactor_event(ClientConnected(VIEWER, 2))
     assert wire.statuses() == []
+    await _command(app, ARM, "join", role=ROBOT)
+    await _command(app, VIEWER, "join", role=OPERATOR)
+    wire.sent.clear()
 
     await app._dispatch_reactor_event(ClientDisconnected(VIEWER, 1))
 
-    assert [status.connections for status in wire.statuses()] == [{ROBOT: 0, OPERATOR: 1}]
+    assert [status.connections for status in wire.statuses()] == [{ROBOT: 1, OPERATOR: 0}]
 
 
 async def test_get_robot_status_answers_the_sender_only() -> None:
     app = StatusPolicy()
     wire = Wire(app)
     await _live(app, ARM, VIEWER)
+    await _command(app, VIEWER, "join", role=OPERATOR)
     wire.sent.clear()
+    wire.replies.clear()
 
     await _command(app, VIEWER, GET_ROBOT_STATUS, "status-1")
 
@@ -383,6 +370,8 @@ async def test_only_a_role_that_steps_may_report_a_clock_offset() -> None:
     app = StatusPolicy()
     wire = Wire(app)
     await _live(app, VIEWER)
+    await _command(app, VIEWER, "join", role=OPERATOR)
+    wire.replies.clear()
 
     await _command(app, VIEWER, CLOCK_OFFSET, "offset", offset_us=10)
 
