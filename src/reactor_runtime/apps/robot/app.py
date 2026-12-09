@@ -961,9 +961,7 @@ class ReactorRobotApp(ReactorApp):
         robot_left = False
         if isinstance(event, ClientDisconnected):
             left = self._roles.pop(event.conn_id, None)
-            robot_left = (
-                left is not None and self.roles[left].step and not self._robot_connected()
-            )
+            robot_left = left is not None and self.roles[left].step and not self._robot_connected()
         elif isinstance(event, SessionEnded):
             self._roles.clear()
         if isinstance(event, SessionStarted | SessionEnded):

@@ -31,7 +31,6 @@ from google.protobuf import struct_pb2
 from google.protobuf.message import DecodeError
 
 from reactor_runtime.apps.robot.executed import EXECUTED
-from reactor_runtime.codes import INVALID_COMMAND
 from reactor_runtime.apps.robot.roles import ROBOT, UNKNOWN_ROLE
 from reactor_runtime.apps.robot.status import (
     CLOCK_OFFSET,
