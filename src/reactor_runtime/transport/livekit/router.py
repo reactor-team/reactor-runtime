@@ -31,7 +31,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
-from reactor_runtime.core import ConnId, Health, HealthStatus, LiveKitConfig
+from reactor_runtime.core import ConnId, Health, HealthStatus
 from reactor_runtime.log import get_logger
 from reactor_runtime.transport.livekit.version import TRANSPORT_NAME, TRANSPORT_VERSION
 from reactor_runtime.transport.router import (
@@ -304,16 +304,15 @@ class LiveKitRouter(TransportRouter):
     leave is awaited at shutdown (:meth:`settle`) and reported by
     :meth:`health` when the room stops answering.
 
-    Args:
-        config: The manifest's ``runtime.livekit`` block, which maps the
-            room's own signals onto the model's commands and messages.
+    Each room connection maps the room's own signals onto the model's
+    commands and messages as the runner's LiveKit configuration says, read
+    when the connection opens.
     """
 
     protocol = TRANSPORT_NAME
     version = TRANSPORT_VERSION
 
-    def __init__(self, config: LiveKitConfig | None = None) -> None:
-        self._config = config or LiveKitConfig()
+    def __init__(self) -> None:
         self._room: RoomSession | None = None
         self._room_epoch = 0
         # Replaced room connections that have not left their room yet.
@@ -383,7 +382,7 @@ class LiveKitRouter(TransportRouter):
                         req.url,
                         req.token.get_secret_value(),
                         runner,
-                        self._config,
+                        runner.livekit_config(),
                         on_answer=self._server_answered,
                         ice_servers=req.ice_servers or (),
                         ice_forwarder=req.ice_forwarder,

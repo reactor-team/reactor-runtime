@@ -25,7 +25,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from reactor_runtime.core import ConnectionSink, ConnId, Health, SessionState
+from reactor_runtime.core import ConnectionSink, ConnId, Health, LiveKitConfig, SessionState
 from reactor_runtime.log import get_logger
 
 logger = get_logger(__name__)
@@ -289,6 +289,14 @@ class SessionControl(ConnectionSink, Protocol):
         Call it while the transport still holds the id's claim, before any
         :meth:`release_conn_id`: a failure from a transport that does not hold
         the id is taken for one of an earlier session, and is not journalled.
+        """
+
+    def livekit_config(self) -> LiveKitConfig:
+        """Return how a LiveKit room reaches the model.
+
+        The manifest's ``runtime.livekit`` block laid over the one the model
+        class brings, resolved once the model class is imported, before the
+        session can run.
         """
 
     def session_epoch(self) -> int:

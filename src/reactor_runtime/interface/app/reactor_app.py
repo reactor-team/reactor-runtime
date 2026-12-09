@@ -52,8 +52,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Any, ClassVar, get_type_hints
 
 from reactor_runtime.codes import INTERNAL_ERROR
@@ -67,6 +68,7 @@ from reactor_runtime.core.model import (
     SessionStarted,
     StartingInputApplied,
 )
+from reactor_runtime.core.service import LiveKitBlockError, LiveKitConfig
 from reactor_runtime.core.values import (
     CommandFailure,
     ConnId,
@@ -108,6 +110,10 @@ logger = get_logger(__name__)
 # period. The same pause ReactorPipeline takes on an idle yield.
 _REFUSED_SLEEP = 0.005
 
+CLASS_MANIFEST_KEYS = frozenset({"livekit"})
+"""The ``runtime`` settings a class may bring in its ``manifest``: those that
+describe the model rather than one deployment of it."""
+
 
 class ReactorApp(ReactorCore):
     """Base class an author subclasses to define the application the runtime drives.
@@ -141,6 +147,27 @@ class ReactorApp(ReactorCore):
             ``@event`` of the same name wins over the generated one. A subclass
             that names its own state class gets setters for that class, so a
             field declared again there is set with its new constraints.
+        manifest: Optional. The settings of ``reactor.yaml``'s ``runtime``
+            section that the class brings itself, written as the manifest
+            writes them. Only settings that describe the model, and not one
+            deployment of it, may be set: today only ``livekit``, the room
+            signals. Deployment settings such as ``max_batch`` stay in
+            ``reactor.yaml``. A subclass inherits the block, and the runtime
+            lays the layers key by key when the model loads: the base
+            classes first, then each subclass, then ``reactor.yaml``, each
+            replacing the keys it names (``rpc``, ``topics``,
+            ``media_inputs``). A key the class cannot set, or a block of the
+            wrong shape, raises :class:`TypeError` when the class is defined;
+            a block that names a command, message, or input track the model
+            lacks stops the model from loading, as the manifest's does::
+
+                class Talker(ReactorApp):
+                    manifest: ClassVar[Mapping[str, Any]] = {
+                        "livekit": {
+                            "rpc": [{"method": "lk.clear_buffer", "command": "clear_buffer"}],
+                            "media_inputs": {"lk.audio_stream": "agent_audio"},
+                        },
+                    }
 
     Lifecycle:
         connected: An :class:`asyncio.Event` set while at least one client is
@@ -155,6 +182,7 @@ class ReactorApp(ReactorCore):
     __reactor_contract__: ClassVar[ModelContract]
     __app_state__: ClassVar[type[InputState] | None] = None
 
+    manifest: ClassVar[Mapping[str, Any]] = MappingProxyType({})
     state: Any = None
     connected: asyncio.Event
     _clients: dict[ConnId, ClientInfo]
@@ -175,6 +203,7 @@ class ReactorApp(ReactorCore):
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
+        _check_class_manifest(cls)
         # Stamp the state's auto-setters before the contract is built, so they
         # are discovered as ordinary commands.
         state_cls = _resolve_state_class(cls)
@@ -1085,6 +1114,33 @@ def _fps_is_author_pinned(cls: type) -> bool:
 
 
 # -- typed state: the `state:` annotation and its generated setters -----------
+
+
+def _check_class_manifest(cls: type) -> None:
+    """Refuse a ``manifest`` in *cls* or its bases that a class cannot set, or that is malformed.
+
+    Raises:
+        TypeError: Naming the class and the key, or the entry of its
+            ``livekit`` block, at fault.
+    """
+    for klass in cls.__mro__:
+        own = vars(klass).get("manifest")
+        if own is None:
+            continue
+        if not isinstance(own, Mapping):
+            raise TypeError(f"{klass.__name__}.manifest must be a mapping")
+        for key in own:
+            if key not in CLASS_MANIFEST_KEYS:
+                raise TypeError(
+                    f"{klass.__name__}.manifest sets {key!r}, which a class cannot set; it sets "
+                    f"{', '.join(sorted(CLASS_MANIFEST_KEYS))}, and deployment settings such as "
+                    "max_batch go in reactor.yaml"
+                )
+        if "livekit" in own:
+            try:
+                LiveKitConfig.parse(own["livekit"], f"{klass.__name__}.manifest.livekit")
+            except LiveKitBlockError as error:
+                raise TypeError(str(error)) from None
 
 
 def _resolve_state_class(cls: type) -> type[InputState] | None:

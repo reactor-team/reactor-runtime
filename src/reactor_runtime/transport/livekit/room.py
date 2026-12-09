@@ -22,8 +22,9 @@ sends, as data packets or byte streams on the protocol's topics, reach the
 session as that participant's. When the room connection closes, every
 participant connection closes before it.
 
-The room's own signals reach the model as the manifest's ``runtime.livekit``
-block maps them (:class:`RoomSignals`): an RPC call to a mapped method runs its
+The room's own signals reach the model as the model's LiveKit block maps them
+(:class:`RoomSignals`), the manifest's ``runtime.livekit`` laid over the one
+the model class brings: an RPC call to a mapped method runs its
 command and answers with the result, and a data packet on a mapped topic runs
 its command and answers nothing. Neither is answered on the Reactor protocol's
 topics. Participants' tracks and byte streams feed the model's input tracks
@@ -156,7 +157,8 @@ class RoomSession:
             it is used to join, never logged, and masked out of a failed
             join's :attr:`reason`.
         control: The runner's session-control surface.
-        config: The manifest's ``runtime.livekit`` block.
+        config: The model's LiveKit block: the manifest's ``runtime.livekit``
+            laid over the one the model class brings.
         room: The room to join; a fresh ``rtc.Room`` unless one is given.
         on_answer: Called each time the LiveKit server answers this room
             connection: a join or a leave that completes.

@@ -339,7 +339,7 @@ def _assemble(
         )
     ]
     if livekit_available():
-        transports.append(LiveKitRouter(cfg.livekit))
+        transports.append(LiveKitRouter())
     # Stopped after the runner, once the session has closed its connections, so
     # work a close left running (a room still leaving) ends before the loop does.
     # Half the exit budget: the runner's own stop runs inside the same deadline.

@@ -199,6 +199,34 @@ def test_main_reports_a_livekit_block_naming_what_the_model_lacks(
         main()
 
 
+def _with_class_livekit_block(model_dir: Path, rpc: str) -> None:
+    """Point the manifest at a subclass of the demo model that brings a LiveKit block."""
+    manifest = model_dir / "reactor.yaml"
+    module = manifest.read_text().split("import: ")[1].split(":")[0]
+    source = model_dir / f"{module}.py"
+    source.write_text(
+        source.read_text()
+        + f"\n\nclass Mapped(Demo):\n    manifest = {{'livekit': {{'rpc': [{rpc}]}}}}\n"
+    )
+    manifest.write_text(f"runtime:\n  import: {module}:Mapped\n")
+
+
+def test_render_refuses_a_class_livekit_block_naming_what_the_model_lacks(
+    model_dir: Path,
+) -> None:
+    _with_class_livekit_block(model_dir, "{'method': 'lk.stop', 'command': 'stop'}")
+
+    with pytest.raises(LiveKitBlockError, match=r"^Mapped\.manifest\.livekit\.rpc: .*'stop'"):
+        render(model_dir)
+
+
+def test_render_lets_the_manifest_replace_a_class_livekit_key(model_dir: Path) -> None:
+    _with_class_livekit_block(model_dir, "{'method': 'lk.stop', 'command': 'stop'}")
+    _with_livekit_block(model_dir, "    rpc:\n      - {method: lk.level, command: set_level}\n")
+
+    assert render(model_dir)["openapi"] == "3.1.0"
+
+
 def test_main_reports_a_livekit_block_of_the_wrong_shape(
     model_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
