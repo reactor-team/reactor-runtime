@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -494,6 +495,16 @@ def test_a_layer_replaces_only_the_keys_it_names() -> None:
         "topics": "runtime.livekit",
         "media_inputs": "runtime.livekit",
     }
+
+
+def test_a_field_replaced_in_code_takes_part_in_the_layering() -> None:
+    manifest = LiveKitConfig.parse({"rpc": [{"method": "m", "command": "c"}]}, "runtime.livekit")
+    base = LiveKitConfig.parse({"topics": ["class"]}, "Base.manifest.livekit")
+
+    laid = replace(manifest, topics=("override",)).over(base)
+
+    assert laid.topics == ("override",)
+    assert laid.named["topics"] == "runtime.livekit"
 
 
 class _Room(ReactorApp):

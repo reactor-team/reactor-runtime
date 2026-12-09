@@ -1,7 +1,7 @@
 """A ReactorApp class's ``manifest``: the reactor.yaml settings it brings, checked when defined."""
 
 from collections.abc import Mapping
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 import pytest
 
@@ -38,11 +38,15 @@ def test_a_class_cannot_set_a_deployment_setting(key: str) -> None:
             manifest: ClassVar[Mapping[str, Any]] = {key: 1}
 
 
-def test_a_manifest_that_is_not_a_mapping_is_refused() -> None:
+@pytest.mark.parametrize("value", [["livekit"], None])
+def test_a_manifest_that_is_not_a_mapping_is_refused(value: Any) -> None:
+    class Talker(ReactorApp):
+        manifest: ClassVar[Mapping[str, Any]] = {"livekit": {"topics": ["avatar"]}}
+
     with pytest.raises(TypeError, match=r"Listed\.manifest must be a mapping"):
 
-        class Listed(ReactorApp):
-            manifest = cast(Any, ["livekit"])
+        class Listed(Talker):
+            manifest = value
 
 
 @pytest.mark.parametrize(

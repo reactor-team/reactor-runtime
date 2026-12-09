@@ -49,7 +49,6 @@ class FakeRunner:
         self.admitted: list[ConnId] = []
         self.claims: dict[ConnId, str] = {}
         self.epoch = 1
-        self.livekit = LiveKitConfig()
 
     def require_session_running(self, sid: str) -> None:
         if not self._running:
@@ -81,9 +80,6 @@ class FakeRunner:
 
     def session_epoch(self) -> int:
         return self.epoch
-
-    def livekit_config(self) -> LiveKitConfig:
-        return self.livekit
 
     def offer_admitted(self, conn_id: ConnId) -> None:
         self.admitted.append(conn_id)
@@ -224,10 +220,8 @@ def rooms(monkeypatch: pytest.MonkeyPatch) -> list[FakeRoomSession]:
 
 
 def _client(runner: FakeRunner, config: LiveKitConfig | None = None) -> TestClient:
-    if config is not None:
-        runner.livekit = config
     app = FastAPI()
-    LiveKitRouter().mount(app, runner)
+    LiveKitRouter(config).mount(app, runner)
     return TestClient(app)
 
 
@@ -460,7 +454,7 @@ def test_a_room_connection_that_cannot_start_releases_its_id(
     assert runner.claims == {}
 
 
-def test_the_room_connection_maps_the_rooms_signals_as_the_runner_resolved_them(
+def test_the_room_connection_maps_the_rooms_signals_as_the_router_was_given_them(
     rooms: list[FakeRoomSession],
 ) -> None:
     signals = LiveKitConfig(rpc=(LiveKitRpcMethod(method="lk.stop", command="stop"),))
@@ -470,16 +464,18 @@ def test_the_room_connection_maps_the_rooms_signals_as_the_runner_resolved_them(
     assert rooms[0].config is signals
 
 
-def test_the_room_connection_reads_the_runners_signals_when_it_opens(
+def test_the_room_connection_reads_the_signals_when_it_opens(
     rooms: list[FakeRoomSession],
 ) -> None:
-    runner = FakeRunner()
-    client = _client(runner)
     # The runner resolves the signals once it imports the model, after the router is mounted.
+    signals = [LiveKitConfig()]
+    fixed = LiveKitConfig(topics=("ignored",))
+    app = FastAPI()
+    LiveKitRouter(fixed, livekit_config=lambda: signals[0]).mount(app, FakeRunner())
     resolved = LiveKitConfig(topics=("avatar",))
-    runner.livekit = resolved
+    signals[0] = resolved
 
-    client.post(_CONNECTIONS, json=_ROOM)
+    TestClient(app).post(_CONNECTIONS, json=_ROOM)
 
     assert rooms[0].config is resolved
 

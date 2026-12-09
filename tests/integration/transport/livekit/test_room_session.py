@@ -251,7 +251,9 @@ async def runner(
 async def http(runner: Runner) -> AsyncIterator[httpx.AsyncClient]:
     """The runtime's HTTP surface with the LiveKit routes, on the test's own loop."""
     metrics = RuntimeMetrics(version="0.0.0", model="tone:ToneModel")
-    app = build_app(runner, [LiveKitRouter()], runner.health, metrics)
+    app = build_app(
+        runner, [LiveKitRouter(livekit_config=runner.livekit_config)], runner.health, metrics
+    )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://runtime") as client:
         yield client

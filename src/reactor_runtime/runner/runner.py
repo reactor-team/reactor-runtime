@@ -479,11 +479,11 @@ class Runner(ServiceComponent, ConnectionSink):
         try:
             model_cls = import_model_class(self._cfg.model_ref)
             contract = ModelContract.of(model_cls)
+            livekit = resolve_livekit(model_cls, self._cfg.livekit)
         except Exception as error:
             load_failed(error)
             return
         try:
-            livekit = resolve_livekit(model_cls, self._cfg.livekit)
             check_livekit_block(livekit, contract)
         except LiveKitBlockError as mismatch:
             # A manifest mistake, not a model that failed to load: reported on

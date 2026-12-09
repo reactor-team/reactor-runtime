@@ -13,7 +13,6 @@ from reactor_runtime.core import (
     ConnId,
     DecodedStep,
     InputFrame,
-    LiveKitConfig,
     ReplyRoute,
 )
 from reactor_runtime.metrics import RuntimeMetrics
@@ -76,9 +75,6 @@ class FakeRunner:
 
     def session_epoch(self) -> int:
         return self.epoch
-
-    def livekit_config(self) -> LiveKitConfig:
-        return LiveKitConfig()
 
     def offer_admitted(self, conn_id: ConnId) -> None:
         self.admitted.append(conn_id)

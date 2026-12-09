@@ -24,7 +24,6 @@ from __future__ import annotations
 import importlib
 import re
 import sys
-from collections.abc import Mapping
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -45,6 +44,7 @@ from reactor_runtime.core import (
     StepResultsConfig,
     TrackDirection,
 )
+from reactor_runtime.interface.app.class_manifest import class_livekit_layers
 from reactor_runtime.interface.internal.reactor_core import ReactorCore
 from reactor_runtime.log import get_logger
 
@@ -550,14 +550,12 @@ def resolve_livekit(model_cls: type, manifest: LiveKitConfig) -> LiveKitConfig:
     whole, and leaves the others to the layers below.
 
     Raises:
-        LiveKitBlockError: A class's block has the wrong shape.
+        TypeError: A class's ``manifest`` is malformed, as
+            :func:`class_livekit_layers` refuses it.
     """
     resolved = LiveKitConfig()
-    for klass in reversed(model_cls.__mro__):
-        own = vars(klass).get("manifest")
-        if isinstance(own, Mapping) and "livekit" in own:
-            where = f"{klass.__name__}.manifest.livekit"
-            resolved = LiveKitConfig.parse(own["livekit"], where).over(resolved)
+    for layer in class_livekit_layers(model_cls):
+        resolved = layer.over(resolved)
     return manifest.over(resolved)
 
 

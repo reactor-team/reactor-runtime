@@ -190,9 +190,10 @@ LIVEKIT_KEYS = ("rpc", "topics", "media_inputs")
 
 @dataclass(frozen=True)
 class LiveKitConfig:
-    """How a LiveKit room reaches the model, drawn from the manifest's ``livekit:`` block.
+    """How a LiveKit room reaches the model: a LiveKit block, or several laid over one another.
 
-    A model with no ``livekit:`` block can still join a room: participants
+    The block comes from ``reactor.yaml``'s ``runtime.livekit``, from a model
+    class's ``manifest``, or from both. A model with no block can still join a room: participants
     reach it through the Reactor protocol, and remote tracks feed its input
     tracks by name. The block adds the room's own signals on top of that.
 
@@ -211,9 +212,10 @@ class LiveKitConfig:
             the hash, so the configuration stays hashable.
         named: Each key a layer set, mapped to where it was set, such as
             ``runtime.livekit`` or ``Talker.manifest.livekit``, which its
-            refusals name. When it is not given, the keys holding a value are
-            taken as set in ``runtime.livekit``. Left out of the hash and of
-            comparison.
+            refusals name. A key that holds a value and is not listed is taken
+            as set in ``runtime.livekit``, so every key with a value takes
+            part in the layering; a key listed with no value is one a layer
+            cleared. Left out of the hash and of comparison.
     """
 
     rpc: tuple[LiveKitRpcMethod, ...] = ()
@@ -224,9 +226,8 @@ class LiveKitConfig:
     def __post_init__(self) -> None:
         """Hold ``media_inputs`` and ``named`` as read-only copies of what was passed."""
         object.__setattr__(self, "media_inputs", MappingProxyType(dict(self.media_inputs)))
-        named = dict(self.named) or {
-            key: MANIFEST_LIVEKIT for key in LIVEKIT_KEYS if getattr(self, key)
-        }
+        named = {key: MANIFEST_LIVEKIT for key in LIVEKIT_KEYS if getattr(self, key)}
+        named.update(self.named)
         object.__setattr__(self, "named", MappingProxyType(named))
 
     @classmethod

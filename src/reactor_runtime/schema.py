@@ -121,8 +121,9 @@ def main() -> None:
 
     Raises:
         SystemExit: If an argument is malformed, the directory holds no
-            manifest, the manifest names no model, or its ``runtime.livekit``
-            block is malformed or names something the model does not declare.
+            manifest, the manifest names no model, its ``runtime.livekit``
+            block is malformed, or the block it lays over the model class's
+            names something the model does not declare.
         Exception: Whatever importing the model's own module raises.
     """
     parser = argparse.ArgumentParser(

@@ -68,7 +68,6 @@ from reactor_runtime.core.model import (
     SessionStarted,
     StartingInputApplied,
 )
-from reactor_runtime.core.service import LiveKitBlockError, LiveKitConfig
 from reactor_runtime.core.values import (
     CommandFailure,
     ConnId,
@@ -76,6 +75,7 @@ from reactor_runtime.core.values import (
     StepRefusal,
     StepRefusalKind,
 )
+from reactor_runtime.interface.app.class_manifest import class_livekit_layers
 from reactor_runtime.interface.app.input_state import InputState
 from reactor_runtime.interface.app.outcome import StepOutcome
 from reactor_runtime.interface.app.step_completed import StepCompleted
@@ -109,10 +109,6 @@ logger = get_logger(__name__)
 # on the model thread; with it, a change of state is noticed within a frame
 # period. The same pause ReactorPipeline takes on an idle yield.
 _REFUSED_SLEEP = 0.005
-
-CLASS_MANIFEST_KEYS = frozenset({"livekit"})
-"""The ``runtime`` settings a class may bring in its ``manifest``: those that
-describe the model rather than one deployment of it."""
 
 
 class ReactorApp(ReactorCore):
@@ -156,10 +152,15 @@ class ReactorApp(ReactorCore):
             lays the layers key by key when the model loads: the base
             classes first, then each subclass, then ``reactor.yaml``, each
             replacing the keys it names (``rpc``, ``topics``,
-            ``media_inputs``). A key the class cannot set, or a block of the
-            wrong shape, raises :class:`TypeError` when the class is defined;
-            a block that names a command, message, or input track the model
-            lacks stops the model from loading, as the manifest's does::
+            ``media_inputs``). The block takes the shapes YAML reads into:
+            the ``livekit`` block, each RPC entry, and ``media_inputs`` are
+            ``dict`` objects, and ``rpc`` and ``topics`` are ``list`` objects;
+            other mapping and sequence types are refused. A ``manifest`` that
+            is not a mapping (``None`` included), a key the class cannot set,
+            or a block of the wrong shape raises :class:`TypeError` when the
+            class is defined; a block that names a command, message, or input
+            track the model lacks stops the model from loading, as the
+            manifest's does::
 
                 class Talker(ReactorApp):
                     manifest: ClassVar[Mapping[str, Any]] = {
@@ -203,7 +204,7 @@ class ReactorApp(ReactorCore):
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
-        _check_class_manifest(cls)
+        class_livekit_layers(cls)
         # Stamp the state's auto-setters before the contract is built, so they
         # are discovered as ordinary commands.
         state_cls = _resolve_state_class(cls)
@@ -1114,33 +1115,6 @@ def _fps_is_author_pinned(cls: type) -> bool:
 
 
 # -- typed state: the `state:` annotation and its generated setters -----------
-
-
-def _check_class_manifest(cls: type) -> None:
-    """Refuse a ``manifest`` in *cls* or its bases that a class cannot set, or that is malformed.
-
-    Raises:
-        TypeError: Naming the class and the key, or the entry of its
-            ``livekit`` block, at fault.
-    """
-    for klass in cls.__mro__:
-        own = vars(klass).get("manifest")
-        if own is None:
-            continue
-        if not isinstance(own, Mapping):
-            raise TypeError(f"{klass.__name__}.manifest must be a mapping")
-        for key in own:
-            if key not in CLASS_MANIFEST_KEYS:
-                raise TypeError(
-                    f"{klass.__name__}.manifest sets {key!r}, which a class cannot set; it sets "
-                    f"{', '.join(sorted(CLASS_MANIFEST_KEYS))}, and deployment settings such as "
-                    "max_batch go in reactor.yaml"
-                )
-        if "livekit" in own:
-            try:
-                LiveKitConfig.parse(own["livekit"], f"{klass.__name__}.manifest.livekit")
-            except LiveKitBlockError as error:
-                raise TypeError(str(error)) from None
 
 
 def _resolve_state_class(cls: type) -> type[InputState] | None:
