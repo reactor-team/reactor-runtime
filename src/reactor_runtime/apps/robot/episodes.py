@@ -29,7 +29,7 @@ A policy hears each boundary with the :func:`episode_started` and
 
         @episode_ended
         def finish(self, episode: Episode) -> None:
-            logger.info("episode over", index=episode.index, by=episode.ended_by)
+            logger.info("episode over", index=episode.index, by=episode.reason)
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ NO_EPISODE = "no_episode"
 NOT_IN_EPISODE = "no episode is running"
 """The reason a step is refused while no episode is running and none starts on its own."""
 
-EpisodeEnd = Literal["end_episode", "reset", "robot_left", "session_ended"]
+EpisodeEndReason = Literal["end_episode", "reset", "robot_left", "session_ended"]
 """What ended an episode: ``end_episode``, ``reset``, the robot leaving, or the session ending."""
 
 EPISODE_STARTED_ATTR = "__reactor_robot_episode_started__"
@@ -81,12 +81,12 @@ class Episode:
 
     Attributes:
         index: The episode's number in the session, from 1 for its first.
-        ended_by: What ended it, one of :data:`EpisodeEnd`; ``None`` while it
+        reason: What ended it, one of :data:`EpisodeEndReason`; ``None`` while it
             runs, as :func:`episode_started` hooks receive it.
     """
 
     index: int
-    ended_by: EpisodeEnd | None = None
+    reason: EpisodeEndReason | None = None
 
 
 def episode_started(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -114,7 +114,7 @@ def episode_ended(func: Callable[..., Any]) -> Callable[..., Any]:
     """Mark a method as the hook run each time an episode ends.
 
     The hook takes one parameter, ``episode``, the :class:`Episode` that
-    ended, with what ended it in :attr:`Episode.ended_by`, and may be a
+    ended, with what ended it in :attr:`Episode.reason`, and may be a
     coroutine function. It runs on the event loop under the step lock, after
     the episode's last step, once for every episode that started: on
     ``end_episode``, on a ``reset`` while it runs, when the robot leaves, and

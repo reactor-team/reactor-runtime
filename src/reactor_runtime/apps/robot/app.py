@@ -20,7 +20,7 @@ from reactor_runtime.apps.robot.episodes import (
     NO_EPISODE,
     NOT_IN_EPISODE,
     Episode,
-    EpisodeEnd,
+    EpisodeEndReason,
     EpisodeLifecycle,
     EpisodeMode,
     EpisodePhase,
@@ -1248,7 +1248,7 @@ class ReactorRobotApp(ReactorApp):
             self.__robot_episode_hooks__.get("episode_started"), None, episode=Episode(index)
         )
 
-    async def _finish_episode(self, by: EpisodeEnd) -> None:
+    async def _finish_episode(self, by: EpisodeEndReason) -> None:
         """End the running episode, drop the inputs it held and run the ``episode_ended`` hook.
 
         The caller holds the step lock and has checked that an episode runs.
@@ -1262,7 +1262,7 @@ class ReactorRobotApp(ReactorApp):
         await self._call_hook(
             self.__robot_episode_hooks__.get("episode_ended"),
             None,
-            episode=Episode(index, ended_by=by),
+            episode=Episode(index, reason=by),
         )
 
     def _cut_inputs(self) -> None:
