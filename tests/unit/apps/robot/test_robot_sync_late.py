@@ -364,13 +364,13 @@ class TestAppSettings:
         app._on_loop_ready()
         # With a zero deadline only the items held when the reference frame
         # arrives join its capture, so they go in first.
-        app._take_frame("wrist", _frame(1_000))
+        app._take_frame("wrist", _frame(1_000), None)
         app._observe(capture_time_us=1_000, state={"n": 1})
-        app._take_frame("scene", _frame(1_000))
+        app._take_frame("scene", _frame(1_000), None)
         first = await app.process_input()
         assert isinstance(first, Observation)
         app._observe(capture_time_us=2_000, state={"n": 2})
-        app._take_frame("scene", _frame(2_000))
+        app._take_frame("scene", _frame(2_000), None)
         obs = await app.process_input()
         assert isinstance(obs, Observation)
         assert obs.capture_time_us == 2_000
@@ -385,7 +385,7 @@ class TestAppSettings:
 
         app = Partial()
         app._on_loop_ready()
-        app._take_frame("scene", _frame(2_000))
+        app._take_frame("scene", _frame(2_000), None)
         obs = await app.process_input()
         assert isinstance(obs, Observation)
         assert set(obs.frames) == {"scene"}
@@ -396,7 +396,7 @@ class TestAppSettings:
     async def test_drop_leaves_no_observation(self) -> None:
         app = LatePolicy()
         app._on_loop_ready()
-        app._take_frame("scene", _frame(2_000))
+        app._take_frame("scene", _frame(2_000), None)
         app._observe(capture_time_us=2_000, state={})
         with pytest.raises(ApplicationError):
             await app.process_input()
