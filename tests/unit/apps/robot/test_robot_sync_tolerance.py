@@ -191,8 +191,8 @@ class TestAppSettings:
     async def test_the_observation_carries_each_cameras_skew(self) -> None:
         app = TolerantPolicy()
         app._on_loop_ready()
-        app._take_frame("scene", _frame(50_000))
-        app._take_frame("wrist", _frame(46_000))
+        app._take_frame("scene", _frame(50_000), None)
+        app._take_frame("wrist", _frame(46_000), None)
         app._observe(capture_time_us=52_000, state={"joints": [1.0]})
         obs = await app.process_input()
         assert isinstance(obs, Observation)
@@ -203,8 +203,8 @@ class TestAppSettings:
     async def test_a_frame_beyond_the_tolerance_leaves_no_observation(self) -> None:
         app = TolerantPolicy()
         app._on_loop_ready()
-        app._take_frame("scene", _frame(50_000))
-        app._take_frame("wrist", _frame(56_000))
+        app._take_frame("scene", _frame(50_000), None)
+        app._take_frame("wrist", _frame(56_000), None)
         app._observe(capture_time_us=50_000, state={})
         with pytest.raises(ApplicationError):
             await app.process_input()
@@ -215,8 +215,8 @@ class TestAppSettings:
 
         app = StateReference()
         app._on_loop_ready()
-        app._take_frame("scene", _frame(50_000))
-        app._take_frame("wrist", _frame(51_000))
+        app._take_frame("scene", _frame(50_000), None)
+        app._take_frame("wrist", _frame(51_000), None)
         app._observe(capture_time_us=53_000, state={})
         obs = await app.process_input()
         assert isinstance(obs, Observation)
