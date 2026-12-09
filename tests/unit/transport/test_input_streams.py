@@ -82,6 +82,38 @@ def test_stream_samples_are_read_as_little_endian() -> None:
     assert frame.tolist() == [[1, 256]]
 
 
+def test_a_stream_that_ends_before_any_audio_leaves_nothing() -> None:
+    assert StreamFramer(24_000, 48_000, 1).flush() == []
+
+
+def test_a_stream_resampled_in_odd_sized_chunks_stays_continuous() -> None:
+    t = np.arange(48_000) / 48_000
+    data = pcm((8000 * np.sin(2 * np.pi * 440 * t)).astype(np.int16))
+    framer = StreamFramer(24_000, 48_000, 1)
+
+    frames = [f for i in range(0, len(data), 997) for f in framer.push(data[i : i + 997])]
+    frames += framer.flush()
+    out = np.concatenate(frames, axis=1)[0]
+
+    assert abs(out.size - 24_000) <= 240
+    spectrum = np.abs(np.fft.rfft(out.astype(np.float64)))
+    assert abs(np.fft.rfftfreq(out.size, 1 / 24_000)[spectrum.argmax()] - 440) < 3
+
+
+def test_a_stream_at_a_lower_rate_is_upsampled_to_the_tracks() -> None:
+    t = np.arange(16_000) / 16_000
+    tone = (8000 * np.sin(2 * np.pi * 440 * t)).astype(np.int16)
+    framer = StreamFramer(48_000, 16_000, 1)
+
+    frames = framer.push(pcm(tone)) + framer.flush()
+    out = np.concatenate(frames, axis=1)[0]
+
+    assert all(f.shape == (1, 480) for f in frames[:-1])
+    assert abs(out.size - 48_000) <= 480
+    spectrum = np.abs(np.fft.rfft(out.astype(np.float64)))
+    assert abs(np.fft.rfftfreq(out.size, 1 / 48_000)[spectrum.argmax()] - 440) < 3
+
+
 # --- feeding input tracks ---------------------------------------------------
 
 
@@ -205,3 +237,28 @@ def test_a_stream_past_the_open_bound_is_refused() -> None:
 
     assert refused is not None
     assert "already open" in refused
+
+
+def test_a_stream_without_an_id_is_refused() -> None:
+    sink = Sink()
+    inputs = streams(sink)
+
+    refused = inputs.open(ALICE, "", "lk.audio_stream", {})
+
+    assert refused is not None
+    assert "stream_id" in refused
+    inputs.feed(ALICE, "", pcm(np.ones(240, np.int16)))
+    assert sink.frames == []
+
+
+def test_a_second_stream_with_an_id_its_sender_has_open_is_refused() -> None:
+    sink = Sink()
+    inputs = streams(sink)
+    assert inputs.open(ALICE, "reply", "lk.audio_stream", {}) is None
+
+    refused = inputs.open(ALICE, "reply", "lk.audio_stream", {})
+
+    assert refused is not None
+    assert "already open" in refused
+    inputs.end(ALICE, "reply")
+    assert sink.metadata() == [{"stream_id": "reply", "ended": True}]

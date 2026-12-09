@@ -204,17 +204,23 @@ class InputStreams:
 
         Args:
             conn_id: The sender's connection.
-            stream_id: The stream's id, unique among its sender's open streams.
+            stream_id: The stream's id: not empty, and unique among its sender's
+                open streams.
             topic: What the stream is for; it maps to the input track it feeds.
             attributes: The stream's ``sample_rate`` and ``num_channels``, both optional.
             on_end: Called once when the stream ends, however it ends.
 
         Returns:
             ``None`` when the stream feeds the track, or why it was refused: its
+            id is empty or its sender already has a stream of that id open, its
             topic maps to no audio input track, its format is unusable,
             :data:`MAX_OPEN_INPUT_STREAMS` are open on the topic, or another
             client holds the track.
         """
+        if not stream_id:
+            return "a stream needs a stream_id"
+        if self._find(conn_id, stream_id) is not None:
+            return f"a stream with the id {stream_id!r} is already open"
         track = self._topics.get(topic)
         info = self._inputs.get(track or "")
         if track is None or info is None or info.kind is not TrackKind.AUDIO:
