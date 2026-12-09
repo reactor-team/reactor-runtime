@@ -104,7 +104,7 @@ async def _send(app: ReactorApp, conn: ConnId, name: str, **data: Any) -> None:
 
 def _capture(app: ReactorRobotApp, stamp: int) -> None:
     frame = InputFrame(data=np.zeros((2, 2, 3), dtype=np.uint8), capture_time_us=stamp)
-    app._take_frame("scene", frame)
+    app._take_frame("scene", frame, None)
     app._observe(capture_time_us=stamp, state={"t": stamp})
 
 
