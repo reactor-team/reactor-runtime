@@ -151,11 +151,17 @@ def _ready(app: ReactorApp) -> list[Reply]:
     return replies
 
 
-async def _live(app: ReactorRobotApp, *conns: ConnId, stepped: bool = False) -> None:
+async def _live(
+    app: ReactorRobotApp,
+    *conns: ConnId,
+    stepped: bool = False,
+    robots: tuple[ConnId, ...] = (ARM,),
+) -> None:
+    """Start a session and connect *conns*, joined as robots if in *robots*, else as operators."""
     await app._dispatch_reactor_event(SessionStarted("s", stepped=stepped))
     for total, conn in enumerate(conns, start=1):
         await app._dispatch_reactor_event(ClientConnected(conn, total))
-    await _send(app, ARM, "join", None, role=ROBOT)
+        await _send(app, conn, "join", None, role=ROBOT if conn in robots else OPERATOR)
 
 
 async def _send(
@@ -417,8 +423,7 @@ async def test_a_robot_leaving_while_another_stays_leaves_the_episode_running() 
     app = ExplicitPolicy()
     _ready(app)
     second = ConnId(1003)
-    await _live(app, ARM, second)
-    await _send(app, second, "join", None, role=ROBOT)
+    await _live(app, ARM, second, robots=(ARM, second))
     await _send(app, ARM, START_EPISODE)
 
     await app._dispatch_reactor_event(ClientDisconnected(ARM, 1))
@@ -432,6 +437,7 @@ async def test_the_last_connection_leaving_ends_the_episode_whatever_its_role() 
     _ready(app)
     await app._dispatch_reactor_event(SessionStarted("s"))
     await app._dispatch_reactor_event(ClientConnected(VIEWER, 1))
+    await _send(app, VIEWER, "join", None, role=OPERATOR)
     await _send(app, VIEWER, START_EPISODE)
 
     await app._dispatch_reactor_event(ClientDisconnected(VIEWER, 0))
