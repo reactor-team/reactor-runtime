@@ -29,6 +29,7 @@ from reactor_runtime.core.model import ClientConnected, SessionStarted
 from reactor_runtime.core.values import CompletedStep, ConnId, InputFrame, StepRefusal
 from reactor_runtime.interface.app.outcome import StepOutcome
 from reactor_runtime.interface.app.step_completed import StepCompleted
+from reactor_runtime.interface.client import ClientInfo
 from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.internal.reactor_core import CommandEnvelope, StepEnvelope
 from reactor_runtime.interface.model.contract import ModelContract
@@ -231,6 +232,7 @@ async def test_the_fields_are_the_streamed_ones_for_the_same_capture(stepped: St
     try:
         await streamed._dispatch_reactor_event(SessionStarted("s"))
         await streamed._dispatch_reactor_event(ClientConnected(ARM, 1))
+        streamed._join(role=ROBOT, client=ClientInfo(id=ARM, joined_at=0.0))
         await asyncio.sleep(0.02)
         streamed._input_buffers["scene"].push(_frame(50_000, 7), ARM, streamed._sessions_started)
         # The policy steps as soon as the capture is whole, so the frame is on
@@ -292,7 +294,7 @@ async def test_an_extra_that_is_not_json_fails_the_result() -> None:
 
     [step] = harness.steps
     assert step.error is not None
-    assert "Actions.extra is not JSON" in step.error
+    assert "extra must be a JSON object" in step.error
     assert step.data is None
     [notice] = harness.to(OPERATOR, ActionsFailed)
     assert notice.reason == step.error
