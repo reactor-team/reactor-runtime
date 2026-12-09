@@ -116,7 +116,7 @@ async def _send(app: ReactorApp, name: str, **data: Any) -> None:
 
 async def _step(app: ReactorRobotApp, stamp: int) -> bool:
     frame = InputFrame(data=np.zeros((2, 2, 3), dtype=np.uint8), capture_time_us=stamp)
-    app._take_frame("scene", frame)
+    app._take_frame("scene", frame, None)
     app._observe(capture_time_us=stamp, state={"t": stamp})
     return await app._policy_step(PolicyPacer(None))
 

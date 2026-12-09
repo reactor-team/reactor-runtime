@@ -317,7 +317,7 @@ async def test_no_step_runs_after_the_session_ending_ends_the_last_episode() -> 
 
     kinds = [kind for kind, _ in app.heard]
     assert kinds == ["started", "ended", "session_ended"]
-    assert app.heard[1] == ("ended", Episode(1, reason="session_ended"))
+    assert app.heard[1] == ("ended", Episode(1, ended_by="session_ended", outcome="aborted"))
     assert app.actions == app.actions_at_end
 
 
