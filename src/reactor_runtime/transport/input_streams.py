@@ -5,7 +5,8 @@ known start and end, such as one utterance, and as fast as it has it rather
 than in real time. It names a topic, which maps to the declared input track it
 feeds, and carries ``pcm_s16le`` audio. Each transport hands its streams here,
 so a model reads them the same way whichever transport they came over: the
-LiveKit transport hands over its participants' byte streams.
+LiveKit transport hands over its participants' byte streams, and the runner the
+``StreamChunk`` messages a client sends on the Reactor protocol's data channel.
 
 A stream is cut into 10 ms frames at the track's declared rate, in mono, using
 the stream's ``sample_rate`` and ``num_channels`` attributes. Each frame's
@@ -189,6 +190,11 @@ class InputStreams:
     def topics(self) -> list[str]:
         """The stream topics that feed an input track."""
         return list(self._topics)
+
+    @property
+    def open_count(self) -> int:
+        """How many streams are open, on every topic."""
+        return sum(len(streams) for streams in self._open.values())
 
     def open(
         self,

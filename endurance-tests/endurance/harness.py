@@ -538,6 +538,10 @@ _V1_INTERVAL_S = 1.1
 # How long a closing v1 client waits for the replies it is still owed.
 _REPLY_WAIT_S = 3.0
 _EFFECTS = ("none", "grayscale", "invert")
+# The stream topic the endurance model's runtime.streams maps to its mic input,
+# and the samples of 48 kHz audio in each chunk of a stream the v1 client sends.
+_MIC_TOPIC = "endurance.mic"
+_STREAM_CHUNK_SAMPLES = 480
 
 
 class V1Client(BareClient):
@@ -549,6 +553,9 @@ class V1Client(BareClient):
     keeps. Every request it sends must be answered without an error before it
     closes; :attr:`unanswered` lists the ones that were not.
     """
+
+    sends_streams = False
+    """Whether it also sends a short audio stream on the data channel once a second."""
 
     def __init__(self, runtime: RuntimeEndpoint, session_id: str) -> None:
         """Create a client for *session_id*; nothing connects until :meth:`run`."""
@@ -627,6 +634,26 @@ class V1Client(BareClient):
             ).SerializeToString(),
             binary=True,
         )
+        if self.sends_streams:
+            self._send_stream(f"mic-{n}")
+
+    def _send_stream(self, stream_id: str) -> None:
+        """Send 20 ms of silence to the mic input as one stream, in two chunks."""
+        silence = bytes(2 * _STREAM_CHUNK_SAMPLES)
+        first = data_pb2.StreamChunk(
+            stream_id=stream_id,
+            topic=_MIC_TOPIC,
+            attributes={"sample_rate": "48000", "num_channels": "1"},
+            content=silence,
+        )
+        last = data_pb2.StreamChunk(stream_id=stream_id, content=silence, end=True)
+        for chunk in (first, last):
+            self._data.send(
+                data_pb2.DataClientMessage(
+                    kind=_NOTIFICATION, stream_chunk=chunk
+                ).SerializeToString(),
+                binary=True,
+            )
 
     def _client_stats(self, n: int) -> platform_pb2.ClientStats:
         now_ms = int(time.time() * 1000)
@@ -727,8 +754,14 @@ class V1Client(BareClient):
 
     def _on_data_message(self, data: bytes, binary: bool) -> None:
         message = data_pb2.DataServerMessage()
-        if self._parse(message, data, "data") and message.kind == _RESPONSE:
+        if not self._parse(message, data, "data"):
+            return
+        if message.kind == _RESPONSE:
             self._answered(message.request_id, message.WhichOneof("payload"), message)
+        elif message.WhichOneof("payload") == "error":
+            # A refused stream is answered with a notification, not a reply.
+            with self._lock:
+                self._failed.append(f"a stream was refused: {message.error.code}")
 
     def _parse(self, message: Any, data: bytes, channel: str) -> bool:
         # Called on a libwebrtc thread: an exception here would go nowhere, so
@@ -760,6 +793,12 @@ class V1Client(BareClient):
                     break
             await asyncio.sleep(0.05)
         self.collect_unanswered()
+
+
+class StreamingV1Client(V1Client):
+    """A :class:`V1Client` that also sends a short audio stream to the mic input once a second."""
+
+    sends_streams = True
 
 
 class Viewer(V1Client):
@@ -1353,6 +1392,7 @@ class ResourceSampler:
                 live_step_encoders=reading["live"].get("step_encoders", 0),
                 live_local_files=reading["live"].get("local_files", 0),
                 live_recorder_threads=reading.get("recorder_threads", 0),
+                live_input_streams=reading.get("input_streams", 0),
             )
         self._baseline.freed_by_gc = freed
         self._baseline.holding_after_stop = holding

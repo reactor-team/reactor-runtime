@@ -11,13 +11,15 @@ model:
 
 runtime:
   import: tracked_echo:TrackedEcho
+  # Streams on endurance.mic feed the mic input over every transport: a room
+  # participant's byte streams, and a v1 client's streams on the data channel.
+  streams:
+    endurance.mic: mic
   # For the room churn: a LiveKit room reaches set_intensity through an RPC
-  # method, set_effect through a data topic, and the mic input through byte
-  # streams; the webcam input is fed by a track of its name.
+  # method and set_effect through a data topic; the webcam input is fed by a
+  # track of its name.
   livekit:
     rpc:
       - method: endurance.set_intensity
         command: set_intensity
     topics: [endurance]
-    media_inputs:
-      endurance.mic: mic

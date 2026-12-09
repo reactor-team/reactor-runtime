@@ -26,7 +26,12 @@ from collections import deque
 from collections.abc import Callable, Coroutine, Mapping
 from typing import Any
 
-from reactor_runtime.codes import INVALID_COMMAND, UNRESOLVED_UPLOAD
+from reactor_runtime.codes import (
+    INVALID_COMMAND,
+    STREAM_REFUSED,
+    UNKNOWN_STREAM_TOPIC,
+    UNRESOLVED_UPLOAD,
+)
 from reactor_runtime.core import (
     JOURNAL_EVENTS,
     ClientConnected,
@@ -44,7 +49,7 @@ from reactor_runtime.core import (
     Health,
     HealthStatus,
     InputFrame,
-    LiveKitBlockError,
+    ManifestBlockError,
     MediaChunk,
     MessageObserver,
     ReplyRoute,
@@ -70,8 +75,8 @@ from reactor_runtime.interface.internal.bridge import ModelBridge
 from reactor_runtime.interface.internal.reactor_core import CommandTimes, MediaOps
 from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.log import get_logger, set_session_id, set_state
-from reactor_runtime.manifest import check_livekit_block, import_model_class
-from reactor_runtime.message_gateway import InboundCommand, MessageGateway
+from reactor_runtime.manifest import check_manifest_blocks, import_model_class
+from reactor_runtime.message_gateway import InboundCommand, InboundStreamChunk, MessageGateway
 from reactor_runtime.metrics import (
     UNKNOWN_COMMAND,
     CommandMetrics,
@@ -101,12 +106,14 @@ from reactor_runtime.runner.system_client import SYSTEM_CONN_ID, SystemConnectio
 from reactor_runtime.runner.upload_resolution import declares_upload, resolve_uploads
 from reactor_runtime.service import ShutdownHook, no_shutdown
 from reactor_runtime.step_results import SavedStep, StepStore
+from reactor_runtime.transport.input_streams import InputStreams
 from reactor_runtime.transport.router import (
     SessionNotRunningError,
     SessionTransitionError,
     UnknownSessionError,
 )
 from reactor_runtime.upload_store import UnknownUploadError, UploadStore
+from reactor_wire.v1 import common_pb2, data_pb2
 
 _RUNNING_STATES = frozenset({SessionState.WAITING, SessionState.STREAMING, SessionState.ORPHANED})
 
@@ -379,8 +386,12 @@ class Runner(ServiceComponent, ConnectionSink):
             on_command=self._submit_client_command,
             on_step=self._steps.submit_client_step,
             on_push=self._steps.submit_client_push,
+            on_stream_chunk=self._receive_stream_chunk,
         )
         self._bridge: ModelBridge | None = None
+        # The streams clients send on the data channel, once the model's input
+        # tracks are known.
+        self._input_streams: InputStreams | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._inbound: set[asyncio.Task[None]] = set()
         self._teardown: set[asyncio.Task[None]] = set()
@@ -478,13 +489,12 @@ class Runner(ServiceComponent, ConnectionSink):
             load_failed(error)
             return
         try:
-            check_livekit_block(self._cfg.livekit, contract)
-        except LiveKitBlockError as mismatch:
+            check_manifest_blocks(self._cfg, contract)
+        except ManifestBlockError as mismatch:
             # A manifest mistake, not a model that failed to load: reported on
             # its own and kept out of the load-failure count.
             logger.error(
-                "the manifest's runtime.livekit block does not match the model; "
-                "terminating the session",
+                "a block of the manifest does not match the model; terminating the session",
                 reason=str(mismatch),
             )
             self._fail_initialization(mismatch)
@@ -528,6 +538,16 @@ class Runner(ServiceComponent, ConnectionSink):
             if info.direction is TrackDirection.IN
         }
         self._model_input.declare(self._input_kinds.keys())
+        self._input_streams = InputStreams(
+            {
+                name: info
+                for name, info in contract.tracks.items()
+                if info.direction is TrackDirection.IN
+            },
+            self._cfg.streams,
+            self.media_received,
+            self._claim_streamed_input,
+        )
         self._sm.send(SessionEvent.INITIALIZATION_SUCCESS)
         logger.info(
             "model loaded; session ready",
@@ -643,7 +663,9 @@ class Runner(ServiceComponent, ConnectionSink):
         return True
 
     def connection_closed(self, conn_id: ConnId) -> None:
-        """Drop a previously opened connection that has gone away."""
+        """Drop a previously opened connection that has gone away, ending the streams it sent."""
+        if self._input_streams is not None:
+            self._input_streams.end_from(conn_id)
         self._connections.drop(conn_id)
         self._client_stats.forget(conn_id)
         self._steps.connection_closed(conn_id)
@@ -766,6 +788,59 @@ class Runner(ServiceComponent, ConnectionSink):
             )
             if track in self._input_kinds:
                 self._model_input.received(track, dropped)
+
+    async def _receive_stream_chunk(self, chunk: InboundStreamChunk) -> None:
+        """Open, feed, and end a stream a client sends on the data channel.
+
+        A chunk that names a topic opens its stream. A stepped session takes no
+        streams; a topic no input track takes, or a stream
+        :class:`InputStreams` refuses, is answered with one notification, and
+        the stream's later chunks are dropped, as are the chunks of a stream
+        that is not open.
+        """
+        streams = self._input_streams
+        if streams is None:
+            return
+        if chunk.topic:
+            refusal = self._stream_refusal(streams, chunk)
+            if refusal is not None:
+                self._notify_stream_refused(chunk, *refusal)
+                return
+        streams.feed(chunk.conn_id, chunk.stream_id, chunk.content)
+        if chunk.end:
+            streams.end(chunk.conn_id, chunk.stream_id)
+
+    def _claim_streamed_input(self, conn_id: ConnId, track: str) -> bool:
+        """Claim an input track for a stream; a client that already holds the track keeps it."""
+        if self._connections.track_publisher(track) == conn_id:
+            return True
+        return self.claim_input_track(conn_id, track)
+
+    def _stream_refusal(
+        self, streams: InputStreams, chunk: InboundStreamChunk
+    ) -> tuple[str, str, str | None] | None:
+        """Open the stream *chunk* starts, or return why not: its code, reason, and track."""
+        track = self._cfg.streams.get(chunk.topic)
+        if track is None:
+            return UNKNOWN_STREAM_TOPIC, f"no input track takes the topic {chunk.topic!r}", None
+        if self._session_start.generation is Generation.STEPPED:
+            reason = "a stepped session takes audio in its step requests, not as streams"
+            return STREAM_REFUSED, reason, track
+        reason = streams.open(chunk.conn_id, chunk.stream_id, chunk.topic, chunk.attributes)
+        return None if reason is None else (STREAM_REFUSED, reason, track)
+
+    def _notify_stream_refused(
+        self, chunk: InboundStreamChunk, code: str, reason: str, track: str | None
+    ) -> None:
+        """Tell the client that sent *chunk* its stream was refused, on the data channel."""
+        logger.debug("refused a client's stream", code=code, reason=reason, conn_id=chunk.conn_id)
+        message = data_pb2.DataServerMessage(
+            kind=common_pb2.MessageKind.MESSAGE_KIND_NOTIFICATION,
+            error=common_pb2.Error(code=code, message=reason, track=track),
+        )
+        self._connections.send_response(
+            chunk.conn_id, lambda version: self._codec_for(version).encode(message)
+        )
 
     def keepalive(self, conn_id: ConnId) -> None:
         """Note liveness for a connection."""

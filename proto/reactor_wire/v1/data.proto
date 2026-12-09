@@ -6,9 +6,10 @@ import "reactor_wire/v1/common.proto";
 import "reactor_wire/v1/model.proto";
 import "reactor_wire/v1/step.proto";
 
-// Data channel, client to runtime. Carries the model's own command traffic and,
-// in a stepped session, the step requests and pushed input frames; all
-// platform and track messages travel on the control channel.
+// Data channel, client to runtime. Carries the model's own command traffic,
+// the streams that feed its input tracks and, in a stepped session, the step
+// requests and pushed input frames; all platform and track messages travel on
+// the control channel.
 message DataClientMessage {
   string request_id = 1;
   MessageKind kind = 2;
@@ -16,8 +17,36 @@ message DataClientMessage {
     Command command = 10;
     RequestStep request_step = 11;
     PushFrames push_frames = 12;
+    StreamChunk stream_chunk = 13;
     Error error = 40;
   }
+}
+
+// One piece of a stream: audio a client sends to an input track with a start
+// and an end, such as one utterance, as fast as it has it rather than in real
+// time. The chunks of a stream share its stream_id. The first names the topic,
+// which the manifest's runtime.streams maps to the input track it feeds, and
+// may carry the stream's attributes; the last sets end. A stream sent whole is
+// one chunk that does both. A streamed session takes streams; a stepped one
+// does not.
+//
+// A stream the runtime refuses is answered with one Error notification on the
+// data channel: unknown_stream_topic for a topic no input track takes, and
+// stream_refused for any other reason, naming the track. Its later chunks are
+// dropped. A stream still open when its client disconnects ends then.
+message StreamChunk {
+  // Names the stream among the streams its client has open.
+  string stream_id = 1;
+  // The stream's first chunk only: what the stream is for.
+  string topic = 2;
+  // The stream's first chunk only: sample_rate and num_channels, each
+  // optional. Without them the audio is taken to be at the track's rate, in
+  // mono.
+  map<string, string> attributes = 3;
+  // The stream's next bytes of pcm_s16le audio.
+  bytes content = 4;
+  // Set on the stream's last chunk.
+  bool end = 5;
 }
 
 // Data channel, runtime to client. Carries the model's own emitted messages

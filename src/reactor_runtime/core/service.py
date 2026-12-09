@@ -172,12 +172,20 @@ class LiveKitRpcMethod:
     message: str | None = None
 
 
-class LiveKitBlockError(ValueError):
-    """Raised for a manifest ``runtime.livekit`` block that is malformed or does not fit the model.
+class ManifestBlockError(ValueError):
+    """Raised for a manifest block that is malformed or does not fit the model.
 
     A manifest mistake, told apart from a model that fails to load, so it can
     be reported as one.
     """
+
+
+class LiveKitBlockError(ManifestBlockError):
+    """Raised for a ``runtime.livekit`` block that is malformed or does not fit the model."""
+
+
+class StreamsBlockError(ManifestBlockError):
+    """Raised for a ``runtime.streams`` block that is malformed or does not fit the model."""
 
 
 @dataclass(frozen=True)
@@ -433,6 +441,10 @@ class RuntimeConfig:
             recorded by default.
         step_results: How each finished step is saved; disabled by default.
         livekit: How a LiveKit room reaches the model; empty by default.
+        streams: Each stream topic, from ``runtime.streams``, and the audio
+            input track it feeds, over every transport; empty by default. Held
+            read-only, and left out of the hash, so the configuration stays
+            hashable.
         model_server: The model half of a model split in two, from
             ``runtime.model_server``; ``None`` for a model that does not split.
         shared_memory: Each session's shared-memory blocks for a split model,
@@ -455,6 +467,11 @@ class RuntimeConfig:
     recording: RecordingConfig = field(default_factory=RecordingConfig)
     step_results: StepResultsConfig = field(default_factory=StepResultsConfig)
     livekit: LiveKitConfig = field(default_factory=LiveKitConfig)
+    streams: Mapping[str, str] = field(default_factory=dict, hash=False)
     model_server: ModelServerConfig | None = None
     shared_memory: SharedMemoryConfig = field(default_factory=SharedMemoryConfig)
     webrtc_max_message_size: int = DEFAULT_MAX_MESSAGE_BYTES
+
+    def __post_init__(self) -> None:
+        """Hold ``streams`` as a read-only copy of what was passed."""
+        object.__setattr__(self, "streams", MappingProxyType(dict(self.streams)))

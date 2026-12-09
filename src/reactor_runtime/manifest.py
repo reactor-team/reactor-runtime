@@ -6,8 +6,10 @@ The ``reactor.yaml`` manifest is the runtime's one configuration file:
 ``runtime.recording`` block configures the recorder, the
 ``runtime.step_results`` block says how each finished step is saved, the
 ``runtime.livekit`` block says how a LiveKit room reaches the model, the
-``runtime.webrtc`` block sizes the largest message a WebRTC connection carries,
-the ``runtime.model_server`` block names the model half of a model split in two,
+``runtime.streams`` block maps the topics of streams clients send over any
+transport to the audio input tracks they feed, the ``runtime.webrtc`` block
+sizes the largest message a WebRTC connection carries, the
+``runtime.model_server`` block names the model half of a model split in two,
 and ``model.resources.sessions.shared_memory`` sizes the shared memory each of
 that model's sessions exchanges with its model server. This module turns that
 file into a :class:`~reactor_runtime.core.RuntimeConfig` and the reference into
@@ -24,6 +26,7 @@ from __future__ import annotations
 import importlib
 import re
 import sys
+from collections.abc import Mapping
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -43,7 +46,9 @@ from reactor_runtime.core import (
     RuntimeConfig,
     SharedMemoryConfig,
     StepResultsConfig,
+    StreamsBlockError,
     TrackDirection,
+    TrackKind,
 )
 from reactor_runtime.interface.internal.reactor_core import ReactorCore
 from reactor_runtime.log import get_logger
@@ -110,13 +115,15 @@ def load_config(manifest: Path) -> RuntimeConfig:
     model_ref = runtime.get("import")
     if not isinstance(model_ref, str) or not model_ref:
         raise SystemExit(f"{manifest}: missing runtime.import (the model reference)")
+    livekit = _livekit_from_manifest(runtime)
     return RuntimeConfig(
         model_ref=model_ref,
         model_name=_model_name(document.get("model")),
         config_path=_resolve_config_path(runtime, manifest),
         recording=_recording_from_manifest(runtime, document),
         step_results=_step_results_from_manifest(runtime),
-        livekit=_livekit_from_manifest(runtime),
+        livekit=livekit,
+        streams=_streams_from_manifest(runtime, livekit),
         model_server=_model_server_from_manifest(runtime),
         shared_memory=_shared_memory_from_manifest(document.get("model")),
         webrtc_max_message_size=_webrtc_max_message_size_from_manifest(runtime),
@@ -560,6 +567,41 @@ def _livekit_from_manifest(runtime: dict[str, Any]) -> LiveKitConfig:
     )
 
 
+def check_manifest_blocks(config: RuntimeConfig, contract: ModelContract) -> None:
+    """Refuse a manifest whose blocks name something *contract* does not declare.
+
+    The runtime runs this when the model loads, so a wrong block stops the
+    model from loading instead of failing in a session.
+
+    Raises:
+        ManifestBlockError: A :class:`LiveKitBlockError` or a
+            :class:`StreamsBlockError`, naming the first entry that refers to
+            something the model lacks.
+    """
+    check_livekit_block(config.livekit, contract)
+    check_streams_block(config.streams, contract)
+
+
+def check_streams_block(streams: Mapping[str, str], contract: ModelContract) -> None:
+    """Refuse a ``runtime.streams`` block that maps a topic to anything but an audio input track.
+
+    Raises:
+        StreamsBlockError: Naming the first topic whose track the model does
+            not declare as an audio input track.
+    """
+    for topic, track in streams.items():
+        info = contract.tracks.get(track)
+        if (
+            info is None
+            or info.direction is not TrackDirection.IN
+            or info.kind is not TrackKind.AUDIO
+        ):
+            raise StreamsBlockError(
+                f"runtime.streams: topic {topic!r} feeds input track {track!r}, "
+                "which the model does not declare as an audio input track"
+            )
+
+
 def check_livekit_block(config: LiveKitConfig, contract: ModelContract) -> None:
     """Refuse a ``runtime.livekit`` block that names something *contract* does not declare.
 
@@ -612,6 +654,37 @@ def _livekit_topics(raw: Any) -> tuple[str, ...]:
     if not isinstance(raw, list) or not all(isinstance(t, str) and t for t in raw):
         raise LiveKitBlockError("runtime.livekit.topics must be a list of non-empty strings")
     return tuple(raw)
+
+
+def _streams_from_manifest(runtime: dict[str, Any], livekit: LiveKitConfig) -> dict[str, str]:
+    """Parse the manifest's ``runtime.streams`` block: each stream topic and the track it feeds.
+
+    A missing block maps no topic. A topic listed here and also in
+    ``runtime.livekit.media_inputs`` is refused: it belongs in one place, and
+    a topic here already reaches the model over LiveKit too.
+
+    Raises:
+        StreamsBlockError: The block is not a mapping of non-empty topics to
+            non-empty track names, or lists a topic ``media_inputs`` lists too.
+    """
+    if "streams" not in runtime:
+        return {}
+    raw = runtime["streams"]
+    if (
+        not isinstance(raw, dict)
+        or not raw
+        or not all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in raw.items())
+    ):
+        raise StreamsBlockError(
+            "runtime.streams must map non-empty stream topics to input track names"
+        )
+    for topic in raw:
+        if topic in livekit.media_inputs:
+            raise StreamsBlockError(
+                f"runtime.streams: topic {topic!r} is also in runtime.livekit.media_inputs; "
+                "list it in runtime.streams alone"
+            )
+    return dict(raw)
 
 
 def _livekit_media_inputs(raw: Any) -> dict[str, str]:

@@ -102,7 +102,7 @@ A step's tracks are saved as one `output.mp4`, with a `result.json` that lists t
 
 A session can also be stepped: `POST /start_session` with `"generation": "stepped"` runs one step per `RequestStep` a client sends on the data channel instead of streaming, and answers each request with a `StepResult` that carries the step's media, so a stepped client must negotiate data-channel chunking. The model code is the same in both modes; a model that overrides `run()` or `submit_command()` cannot be stepped. Every example serves both; the [echo example](./examples/echo/README.md#stepped-session) shows a stepped session end to end.
 
-A session can join a LiveKit room. The room connection publishes the model's output tracks, and every other participant in the room is a client of the session. The model's `reactor.yaml` says which RPC methods, data topics, and byte streams reach which of its commands, messages, and input tracks:
+A session can join a LiveKit room. The room connection publishes the model's output tracks, and every other participant in the room is a client of the session. The model's `reactor.yaml` says which RPC methods, data topics, and streams reach which of its commands, messages, and input tracks:
 
 ```yaml
 runtime:
@@ -113,9 +113,11 @@ runtime:
       - method: lk.playback_finished   # sending playback_finished calls this method
         message: playback_finished
     topics: [avatar]                   # a data packet on avatar.<command> runs <command>
-    media_inputs:
-      lk.audio_stream: agent_audio     # byte streams on this topic feed agent_audio
+  streams:
+    lk.audio_stream: agent_audio       # streams on this topic feed agent_audio
 ```
+
+A stream is audio with a start and an end, such as one utterance, sent as fast as the client has it. A topic under `streams` feeds its track over every transport: as a room participant's byte stream, and as the `StreamChunk` messages a WebRTC client sends on the data channel.
 
 The LiveKit SDK is an optional part of the runtime, so a model that joins rooms lists `reactor-runtime[livekit]` in its `requirements.txt`. A running session joins a room through a connection of its own:
 

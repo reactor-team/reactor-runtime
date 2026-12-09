@@ -260,5 +260,17 @@ def test_a_second_stream_with_an_id_its_sender_has_open_is_refused() -> None:
 
     assert refused is not None
     assert "already open" in refused
+    assert inputs.open_count == 1
     inputs.end(ALICE, "reply")
     assert sink.metadata() == [{"stream_id": "reply", "ended": True}]
+
+
+def test_open_count_counts_the_streams_still_open() -> None:
+    inputs = streams(Sink())
+    inputs.open(ALICE, "a", "lk.audio_stream", {})
+    inputs.open(BOB, "b", "lk.audio_stream", {})
+    assert inputs.open_count == 2
+
+    inputs.end(ALICE, "a")
+
+    assert inputs.open_count == 1

@@ -4,7 +4,7 @@ from typing import Any, cast
 
 import pytest
 
-from reactor_runtime import ReactorApp
+from reactor_runtime import Audio, MediaInput, Output, ReactorApp, Video
 from reactor_runtime.core import (
     DEFAULT_MAX_MESSAGE_BYTES,
     DEFAULT_SHM_INPUT_BYTES,
@@ -12,13 +12,21 @@ from reactor_runtime.core import (
     LiveKitBlockError,
     LiveKitConfig,
     LiveKitRpcMethod,
+    ManifestBlockError,
     ModelServerConfig,
     RecordingConfig,
     RuntimeConfig,
     SharedMemoryConfig,
     StepResultsConfig,
+    StreamsBlockError,
 )
-from reactor_runtime.manifest import import_model_class, load_config
+from reactor_runtime.interface.model.contract import ModelContract
+from reactor_runtime.manifest import (
+    check_manifest_blocks,
+    check_streams_block,
+    import_model_class,
+    load_config,
+)
 
 _MANIFEST = """\
 model:
@@ -461,6 +469,89 @@ def test_livekit_check_refuses_a_name_the_model_does_not_declare(
 ) -> None:
     with pytest.raises(LiveKitBlockError, match=reason):
         config.check(commands={"c"}, messages={"d"}, input_tracks={"t"})
+
+
+def test_load_config_maps_no_stream_topic_when_the_streams_block_is_absent(
+    tmp_path: Path,
+) -> None:
+    manifest = tmp_path / "reactor.yaml"
+    manifest.write_text(_MANIFEST)
+
+    assert dict(load_config(manifest).streams) == {}
+
+
+def test_load_config_reads_the_streams_block(tmp_path: Path) -> None:
+    manifest = tmp_path / "reactor.yaml"
+    manifest.write_text(_MANIFEST + "  streams:\n    lk.audio_stream: agent_audio\n")
+
+    assert dict(load_config(manifest).streams) == {"lk.audio_stream": "agent_audio"}
+
+
+@pytest.mark.parametrize(
+    ("block", "reason"),
+    [
+        ("  streams: [lk.audio_stream]\n", "must map non-empty stream topics"),
+        ("  streams: {lk.audio_stream: 3}\n", "must map non-empty stream topics"),
+        ("  streams:\n", "must map non-empty stream topics"),
+        (
+            "  streams:\n    lk.audio_stream: agent_audio\n"
+            "  livekit:\n    media_inputs:\n      lk.audio_stream: agent_audio\n",
+            "also in runtime.livekit.media_inputs",
+        ),
+    ],
+)
+def test_load_config_refuses_a_streams_block_of_the_wrong_shape(
+    tmp_path: Path, block: str, reason: str
+) -> None:
+    manifest = tmp_path / "reactor.yaml"
+    manifest.write_text("runtime:\n  import: pipeline:Demo\n" + block)
+
+    with pytest.raises(StreamsBlockError, match=reason):
+        load_config(manifest)
+
+
+def test_a_streams_block_keeps_the_runtime_config_hashable_and_read_only() -> None:
+    topics = {"lk.audio_stream": "agent_audio"}
+    config = RuntimeConfig(model_ref="pipeline:Demo", streams=topics)
+    topics["lk.other"] = "other"
+
+    assert dict(config.streams) == {"lk.audio_stream": "agent_audio"}
+    assert hash(config) == hash(RuntimeConfig(model_ref="pipeline:Demo", streams=topics))
+    with pytest.raises(TypeError):
+        cast(Any, config.streams)["lk.other"] = "other"
+
+
+def _talker_contract() -> ModelContract:
+    class Inputs(MediaInput):
+        agent_audio: Audio
+        camera: Video
+
+    class Outputs(Output):
+        main_audio: Audio
+
+    class Talker(ReactorApp):
+        input: Inputs
+
+    return ModelContract.of(Talker)
+
+
+def test_streams_check_accepts_topics_that_feed_audio_input_tracks() -> None:
+    check_streams_block({"lk.audio_stream": "agent_audio"}, _talker_contract())
+
+
+@pytest.mark.parametrize("track", ["missing", "camera", "main_audio"])
+def test_streams_check_refuses_a_topic_for_anything_but_an_audio_input_track(
+    track: str,
+) -> None:
+    with pytest.raises(StreamsBlockError, match=f"input track '{track}'"):
+        check_streams_block({"lk.audio_stream": track}, _talker_contract())
+
+
+def test_the_manifest_check_covers_the_streams_block() -> None:
+    config = RuntimeConfig(model_ref="pipeline:Demo", streams={"lk.audio_stream": "camera"})
+
+    with pytest.raises(ManifestBlockError, match=r"runtime\.streams"):
+        check_manifest_blocks(config, _talker_contract())
 
 
 _SPLIT_MANIFEST = """\

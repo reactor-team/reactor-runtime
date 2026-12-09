@@ -17,6 +17,7 @@ from reactor_runtime.message_gateway import (
     InboundCommand,
     InboundPush,
     InboundStep,
+    InboundStreamChunk,
     MessageGateway,
     StepCommand,
 )
@@ -470,3 +471,40 @@ async def test_pushed_frames_are_handed_to_the_push_handler_with_their_pictures(
     assert push.conn_id == ConnId(4)
     assert [entry.track for entry in push.tracks] == ["webcam"]
     assert push.pictures is pictures
+
+
+async def test_a_stream_chunk_is_handed_to_the_stream_handler() -> None:
+    chunks: list[InboundStreamChunk] = []
+
+    async def on_stream_chunk(chunk: InboundStreamChunk) -> None:
+        chunks.append(chunk)
+
+    async def on_command(command: InboundCommand) -> None:
+        raise AssertionError("a stream chunk is not a command")
+
+    gateway = MessageGateway(
+        sink=FakeSink(), on_command=on_command, on_stream_chunk=on_stream_chunk
+    )
+    _, frame = V1Codec().encode(
+        data_pb2.DataClientMessage(
+            stream_chunk=data_pb2.StreamChunk(
+                stream_id="reply-1",
+                topic="lk.audio_stream",
+                attributes={"sample_rate": "24000"},
+                content=b"\x01\x00",
+                end=True,
+            )
+        )
+    )
+    await gateway.handle(ConnId(4), frame, Channel.DATA, ProtocolVersion.V1, received_at=_ARRIVED)
+
+    assert chunks == [
+        InboundStreamChunk(
+            stream_id="reply-1",
+            topic="lk.audio_stream",
+            attributes={"sample_rate": "24000"},
+            content=b"\x01\x00",
+            end=True,
+            conn_id=ConnId(4),
+        )
+    ]

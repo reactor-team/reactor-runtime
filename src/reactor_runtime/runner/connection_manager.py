@@ -456,6 +456,10 @@ class ConnectionManager:
         conn.resume_track(name)
         return True
 
+    def track_publisher(self, name: str) -> ConnId | None:
+        """Return the connection that holds the publisher slot for *name*, or ``None``."""
+        return self._publishers.get(name)
+
     def unpublish_track(self, cid: ConnId, name: str) -> None:
         """Release a track previously claimed by this connection.
 

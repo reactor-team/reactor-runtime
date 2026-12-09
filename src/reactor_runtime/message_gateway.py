@@ -5,8 +5,8 @@ on any connection is decoded here through the wire :class:`~reactor_runtime.prot
 — the single seam the JSON-to-protobuf swap touches — and routed by what it is:
 a ping marks liveness, a command is handed onward as a decoded
 :class:`InboundCommand` whose ``request_id`` is guaranteed present, a step
-request as a decoded :class:`InboundStep`, and frames pushed outside a step as
-an :class:`InboundPush`.
+request as a decoded :class:`InboundStep`, frames pushed outside a step as an
+:class:`InboundPush`, and a piece of a stream as an :class:`InboundStreamChunk`.
 
 The gateway is transport-neutral: a WebSocket frame and a WebRTC data-channel
 frame decode the same way. It does no validation — that belongs to the model
@@ -132,12 +132,42 @@ PushHandler = Callable[[InboundPush], Awaitable[None]]
 """Receives each decoded push of input frames. Owns checking and submission."""
 
 
+@dataclass(frozen=True)
+class InboundStreamChunk:
+    """One piece of a stream a client sends to an input track.
+
+    Attributes:
+        stream_id: The stream, among the streams its client has open.
+        topic: What the stream is for; set on its first chunk only.
+        attributes: The stream's ``sample_rate`` and ``num_channels``; on its
+            first chunk only.
+        content: The stream's next bytes of ``pcm_s16le`` audio.
+        end: Whether this is the stream's last chunk.
+        conn_id: The connection that sent it.
+    """
+
+    stream_id: str
+    topic: str
+    attributes: Mapping[str, str]
+    content: bytes
+    end: bool
+    conn_id: ConnId
+
+
+StreamHandler = Callable[[InboundStreamChunk], Awaitable[None]]
+"""Receives each decoded piece of a stream. Owns opening, feeding and ending it."""
+
+
 async def _ignore_step(step: InboundStep) -> None:
     logger.debug("MessageGateway dropped a step request: no step handler is bound")
 
 
 async def _ignore_push(push: InboundPush) -> None:
     logger.debug("MessageGateway dropped pushed frames: no push handler is bound")
+
+
+async def _ignore_stream_chunk(chunk: InboundStreamChunk) -> None:
+    logger.debug("MessageGateway dropped a stream chunk: no stream handler is bound")
 
 
 class MessageGateway:
@@ -158,6 +188,7 @@ class MessageGateway:
         on_command: CommandHandler,
         on_step: StepHandler = _ignore_step,
         on_push: PushHandler = _ignore_push,
+        on_stream_chunk: StreamHandler = _ignore_stream_chunk,
     ) -> None:
         """Bind the gateway to its upward sink and command handler.
 
@@ -169,6 +200,7 @@ class MessageGateway:
         self._on_command = on_command
         self._on_step = on_step
         self._on_push = on_push
+        self._on_stream_chunk = on_stream_chunk
         self._codecs: dict[ProtocolVersion, Codec] = {}
 
     def _codec_for(self, version: ProtocolVersion) -> Codec:
@@ -271,6 +303,23 @@ class MessageGateway:
                     tracks=tuple(message.push_frames.tracks),
                     conn_id=conn_id,
                     pictures=pictures or {},
+                )
+            )
+            return
+
+        if (
+            isinstance(message, data_pb2.DataClientMessage)
+            and message.WhichOneof("payload") == "stream_chunk"
+        ):
+            chunk = message.stream_chunk
+            await self._on_stream_chunk(
+                InboundStreamChunk(
+                    stream_id=chunk.stream_id,
+                    topic=chunk.topic,
+                    attributes=dict(chunk.attributes),
+                    content=chunk.content,
+                    end=chunk.end,
+                    conn_id=conn_id,
                 )
             )
             return

@@ -564,6 +564,8 @@ def test_every_payload_variant_is_covered() -> None:
         ("DataClientMessage", "request_step"),
         ("DataClientMessage", "push_frames"),
         ("DataServerMessage", "step_result"),
+        # Streams on the data channel are v1-only: no legacy client sent one.
+        ("DataClientMessage", "stream_chunk"),
     }
     message_types: list[Any] = [
         data_pb2.DataClientMessage,

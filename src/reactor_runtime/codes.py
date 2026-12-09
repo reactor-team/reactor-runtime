@@ -33,3 +33,17 @@ frames at a keyframe. For a step request, the code of its refused
 with the track named, not a reply: the push was taken, and the runtime drops
 the track's frames up to its next keyframe.
 """
+
+UNKNOWN_STREAM_TOPIC = "unknown_stream_topic"
+"""A client opened a stream on a topic that no input track takes.
+
+A notification, not a reply: the runtime drops the stream's chunks.
+"""
+
+STREAM_REFUSED = "stream_refused"
+"""The runtime refused a client's stream, with the track it was for named.
+
+A stepped session takes no streams, the stream's format is out of range, too
+many streams are open on its topic, or another client holds the track. A
+notification, not a reply: the runtime drops the stream's chunks.
+"""

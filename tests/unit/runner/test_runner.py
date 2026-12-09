@@ -366,20 +366,38 @@ async def test_start_loads_a_model_whose_livekit_block_names_what_it_declares(
 
 
 @pytest.mark.parametrize(
-    "livekit",
+    ("blocks", "block"),
     [
-        LiveKitConfig(rpc=(LiveKitRpcMethod(method="lk.clear_buffer", command="clear_buffer"),)),
-        LiveKitConfig(rpc=(LiveKitRpcMethod(method="lk.done", message="playback_finished"),)),
+        (
+            {
+                "livekit": LiveKitConfig(
+                    rpc=(LiveKitRpcMethod(method="lk.clear_buffer", command="clear_buffer"),)
+                )
+            },
+            "runtime.livekit.",
+        ),
+        (
+            {
+                "livekit": LiveKitConfig(
+                    rpc=(LiveKitRpcMethod(method="lk.done", message="playback_finished"),)
+                )
+            },
+            "runtime.livekit.",
+        ),
         # `main` is an output track, so nothing can feed it.
-        LiveKitConfig(media_inputs={"lk.audio_stream": "main"}),
+        ({"livekit": LiveKitConfig(media_inputs={"lk.audio_stream": "main"})}, "runtime.livekit."),
+        ({"streams": {"lk.audio_stream": "main"}}, "runtime.streams:"),
     ],
 )
-async def test_start_refuses_a_livekit_block_naming_what_the_model_lacks(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, livekit: LiveKitConfig
+async def test_start_refuses_a_manifest_block_naming_what_the_model_lacks(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    blocks: dict[str, Any],
+    block: str,
 ) -> None:
     created_models.clear()
     monkeypatch.setattr("reactor_runtime.runner.runner.import_model_class", lambda ref: FakeModel)
-    runner = Runner(RuntimeConfig(model_ref="fake:Model", livekit=livekit))
+    runner = Runner(RuntimeConfig(model_ref="fake:Model", **blocks))
 
     load_failures: list[float] = []
     monkeypatch.setattr(
@@ -394,12 +412,14 @@ async def test_start_refuses_a_livekit_block_naming_what_the_model_lacks(
     assert created_models == []
     # A manifest mistake is reported as one, not as a model that failed to load.
     assert load_failures == []
-    assert any("runtime.livekit block does not match" in r.getMessage() for r in caplog.records)
+    assert any(
+        "a block of the manifest does not match the model" in r.getMessage() for r in caplog.records
+    )
     assert not any("model failed to load" in r.getMessage() for r in caplog.records)
     # The journal names the mismatch, so a consumer sees it without the log.
     (failed,) = _moves(runner, SessionEvent.INITIALIZATION_FAIL)
     assert set(failed.detail) == {"error"}
-    assert failed.detail["error"].startswith("runtime.livekit.")
+    assert failed.detail["error"].startswith(block)
 
 
 async def test_a_livekit_block_error_from_the_model_itself_is_a_load_failure(

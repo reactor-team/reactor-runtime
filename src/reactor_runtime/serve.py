@@ -339,7 +339,11 @@ def _assemble(
         )
     ]
     if livekit_available():
-        transports.append(LiveKitRouter(cfg.livekit))
+        # A stream topic reaches the model over every transport, LiveKit's
+        # byte streams included.
+        media_inputs = {**cfg.livekit.media_inputs, **cfg.streams}
+        livekit = dataclasses.replace(cfg.livekit, media_inputs=media_inputs)
+        transports.append(LiveKitRouter(livekit))
     # Stopped after the runner, once the session has closed its connections, so
     # work a close left running (a room still leaving) ends before the loop does.
     # Half the exit budget: the runner's own stop runs inside the same deadline.
