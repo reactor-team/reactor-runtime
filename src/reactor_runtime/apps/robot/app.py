@@ -17,7 +17,9 @@ from reactor_runtime.apps.robot.observe import (
     StampedState,
 )
 from reactor_runtime.apps.robot.roles import (
+    ALREADY_JOINED,
     DEFAULT_ROLES,
+    NOT_JOINED,
     OPERATOR,
     UNKNOWN_ROLE,
     Joined,
@@ -34,14 +36,14 @@ from reactor_runtime.core.model import (
     SessionEnded,
     SessionStarted,
 )
-from reactor_runtime.core.values import ConnId, InputFrame, TrackKind
+from reactor_runtime.core.values import CommandFailure, ConnId, InputFrame, TrackKind
 from reactor_runtime.interface.app import ReactorApp
 from reactor_runtime.interface.app.outcome import StepOutcome
 from reactor_runtime.interface.app.reactor_app import _REFUSED_SLEEP, _step_report
 from reactor_runtime.interface.app.step_completed import StepCompleted
 from reactor_runtime.interface.client import ClientInfo
 from reactor_runtime.interface.events.decorators import event
-from reactor_runtime.interface.events.errors import ApplicationError
+from reactor_runtime.interface.events.errors import ApplicationError, CommandError
 from reactor_runtime.interface.internal.reactor_core import (
     STEP_SESSION,
     CommandEnvelope,
@@ -125,14 +127,19 @@ class ReactorRobotApp(ReactorApp):
     its role with the built-in ``join`` command, ``{role}``, and is answered,
     on that connection only, with ``joined``
     (:class:`~reactor_runtime.apps.robot.roles.Joined`): the role and whether
-    it steps. A later ``join`` replaces the role. A role that is missing or
-    not one of the class's is refused with the
+    it steps. ``join`` is the connection's first command and it is sent once:
+    any other command before it is refused with the
+    :data:`~reactor_runtime.apps.robot.roles.NOT_JOINED` code, and a second
+    ``join`` with :data:`~reactor_runtime.apps.robot.roles.ALREADY_JOINED`,
+    the connection keeping its role. A role that is missing or not one of the
+    class's is refused with the
     :data:`~reactor_runtime.apps.robot.roles.UNKNOWN_ROLE` code, and the
-    connection keeps the role it had. A connection that never joins plays
-    ``default_role``. Any number of connections may play the same role. A
-    connection's role is dropped when it leaves or the session ends; read it
-    with :meth:`role_of`. A subclass that declares its own ``join`` command
-    fails when the class is defined.
+    connection may join again. The runtime's own connection, which sends a
+    session's starting input and relays a LiveKit room's signals, never joins
+    and plays ``default_role``. Any number of connections may play the same
+    role. A connection's role is dropped when it leaves or the session ends;
+    read it with :meth:`role_of`. A subclass that declares its own ``join``
+    command fails when the class is defined.
 
     Class attributes:
         roles: The roles a connection may play, by name. Defaults to
@@ -141,9 +148,9 @@ class ReactorRobotApp(ReactorApp):
             a non-empty mapping of names to
             :class:`~reactor_runtime.apps.robot.roles.Role` fails when it is
             defined.
-        default_role: The role of a connection that has not joined. Defaults
-            to ``operator``. One that is not a name in ``roles`` fails when
-            the class is defined.
+        default_role: The role of the runtime's own connection, which never
+            joins. Defaults to ``operator``. One that is not a name in
+            ``roles`` fails when the class is defined.
         fps: The rate the policy loop runs at, in steps per second, when the
             class declares it: steps start on a fixed grid of ``1 / fps``
             seconds and a step that overruns its slot skips the slots it
@@ -399,7 +406,7 @@ class ReactorRobotApp(ReactorApp):
 
         Raises:
             CommandError: ``unknown_role``, when the role is missing or not one
-                of the class's ``roles``. The connection keeps its role.
+                of the class's ``roles``. The connection may join again.
         """
         refused = unknown_role_reason(role, self.roles)
         if refused is not None:
@@ -410,17 +417,60 @@ class ReactorRobotApp(ReactorApp):
             self._roles[client.id] = name
         return Joined(role=name, step=self.roles[name].step)
 
-    def role_of(self, client: ClientInfo) -> str:
-        """Return the role *client* plays: the one it joined, else ``default_role``.
+    def role_of(self, client: ClientInfo) -> str | None:
+        """Return the role *client* plays.
 
         Args:
             client: The connection, as a handler's reserved ``client``
                 parameter or a lifecycle hook receives it.
 
         Returns:
-            A name in :attr:`roles`.
+            The name in :attr:`roles` it joined as, ``default_role`` for the
+            runtime's own connection, or ``None`` for a connection that has
+            not joined yet.
         """
-        return self._roles.get(client.id, self.default_role)
+        return self._role_for(client.id)
+
+    def _role_for(self, conn_id: ConnId) -> str | None:
+        """Return the role the connection *conn_id* plays, ``None`` before it joined."""
+        role = self._roles.get(conn_id)
+        if role is not None:
+            return role
+        client = self._clients.get(conn_id)
+        return self.default_role if client is not None and client.system else None
+
+    async def _run_command(self, envelope: CommandEnvelope) -> None:
+        """Refuse a command out of the join order, else run it as a ``ReactorApp`` does.
+
+        A connection's first command is ``join``, sent once: any other command
+        before it is answered with ``not_joined``, a second ``join`` with
+        ``already_joined``, and the handler is not called. The runtime's own
+        connection never joins, and a command with no connection, such as one
+        of the session's starting input, is not checked.
+        """
+        conn_id = envelope.conn_id
+        client = self._clients.get(conn_id) if conn_id is not None else None
+        if conn_id is not None and not (client is not None and client.system):
+            name = type(envelope.command).name
+            joined = conn_id in self._roles
+            if name == "join" and joined:
+                logger.debug("join refused: the connection already joined")
+                self._fail(
+                    envelope,
+                    CommandFailure(
+                        ALREADY_JOINED,
+                        f"the connection already joined as {self._roles[conn_id]!r}",
+                    ),
+                )
+                return
+            if name != "join" and not joined:
+                logger.debug("command refused: the connection has not joined", command=name)
+                self._fail(
+                    envelope,
+                    CommandFailure(NOT_JOINED, f"{name} needs a join first"),
+                )
+                return
+        await super()._run_command(envelope)
 
     async def _dispatch_reactor_event(self, event: ReactorEvent) -> None:
         """Run the lifecycle as a ``ReactorApp`` does, then drop the inputs and roles it ends."""

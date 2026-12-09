@@ -14,7 +14,9 @@ import pytest
 from reactor_runtime import ApplicationError, ReactorApp
 from reactor_runtime.apps.robot import ReactorRobotApp
 from reactor_runtime.apps.robot.roles import (
+    ALREADY_JOINED,
     DEFAULT_ROLES,
+    NOT_JOINED,
     OPERATOR,
     ROBOT,
     UNKNOWN_ROLE,
@@ -81,7 +83,11 @@ async def _live(app: ReactorApp, *conns: ConnId) -> None:
 
 
 async def _join(app: ReactorApp, conn: ConnId, request_id: str = "j", **data: Any) -> None:
-    command = ModelContract.of(type(app)).validate("join", data)
+    await _send(app, conn, "join", request_id, **data)
+
+
+async def _send(app: ReactorApp, conn: ConnId, name: str, request_id: str, **data: Any) -> None:
+    command = ModelContract.of(type(app)).validate(name, data)
     await app._dispatch_command(CommandEnvelope(command, conn, request_id))
 
 
@@ -115,7 +121,7 @@ async def test_join_in_an_existing_role_answers_joined_to_that_connection() -> N
     assert isinstance(message, Joined)
     assert message.to_wire_format()["data"] == {"role": ROBOT, "step": True}
     assert app.role_of(_client(ARM)) == ROBOT
-    assert app.role_of(_client(VIEWER)) == OPERATOR
+    assert app.role_of(_client(VIEWER)) is None
 
 
 async def test_join_as_operator_answers_a_role_that_does_not_step() -> None:
@@ -151,37 +157,65 @@ async def test_a_role_that_does_not_exist_is_refused(data: dict[str, Any], said:
     assert failure.code == UNKNOWN_ROLE
     assert said in failure.message
     assert "robot, operator" in failure.message
-    assert app.role_of(_client(ARM)) == OPERATOR
+    assert app.role_of(_client(ARM)) is None
 
 
-async def test_a_refused_join_keeps_the_role_already_taken() -> None:
+async def test_a_connection_whose_join_was_refused_may_join_again() -> None:
     app = Policy()
-    _ready(app)
+    replies = _ready(app)
     await _live(app, ARM)
-    await _join(app, ARM, role=ROBOT)
+    await _join(app, ARM, "bad", role="pilot")
 
-    await _join(app, ARM, role="pilot")
+    await _join(app, ARM, "good", role=ROBOT)
 
+    assert isinstance(replies[1][1], Joined)
     assert app.role_of(_client(ARM)) == ROBOT
 
 
-async def test_a_later_join_replaces_the_role() -> None:
+@pytest.mark.parametrize("role", [OPERATOR, ROBOT, "pilot"])
+async def test_a_second_join_is_refused_and_keeps_the_role(role: str) -> None:
     app = Policy()
-    _ready(app)
+    replies = _ready(app)
     await _live(app, ARM)
     await _join(app, ARM, role=ROBOT)
 
-    await _join(app, ARM, role=OPERATOR)
+    await _join(app, ARM, "again", role=role)
 
-    assert app.role_of(_client(ARM)) == OPERATOR
+    (conn, failure, request_id) = replies[1]
+    assert (conn, request_id) == (ARM, "again")
+    assert isinstance(failure, CommandFailure)
+    assert failure.code == ALREADY_JOINED
+    assert "'robot'" in failure.message
+    assert app.role_of(_client(ARM)) == ROBOT
 
 
-async def test_a_connection_that_never_joins_plays_the_default_role() -> None:
+async def test_a_command_before_join_is_refused_and_not_run() -> None:
     app = Policy()
-    _ready(app)
+    replies = _ready(app)
     await _live(app, ARM)
 
-    assert app.role_of(_client(ARM)) == OPERATOR
+    await _send(app, ARM, "observe", "early", capture_time_us=1, state={})
+
+    [(conn, failure, request_id)] = replies
+    assert (conn, request_id) == (ARM, "early")
+    assert isinstance(failure, CommandFailure)
+    assert failure.code == NOT_JOINED
+    assert "observe" in failure.message
+    assert len(app._observed) == 0
+    assert app.role_of(_client(ARM)) is None
+
+
+async def test_the_runtimes_own_connection_plays_the_default_role_without_joining() -> None:
+    app = Arena()
+    replies = _ready(app)
+    await app._dispatch_reactor_event(SessionStarted("s"))
+    await app._dispatch_reactor_event(ClientConnected(ARM, 1, system=True))
+
+    await _send(app, ARM, "observe", "starting", capture_time_us=1, state={})
+
+    assert replies == [(ARM, None, "starting")]
+    assert len(app._observed) == 1
+    assert app.role_of(ClientInfo(id=ARM, joined_at=0.0, system=True)) == "judge"
 
 
 async def test_any_number_of_connections_play_the_same_role() -> None:
@@ -211,7 +245,7 @@ async def test_a_class_declares_its_own_roles_and_default() -> None:
     assert failure.code == UNKNOWN_ROLE
     assert "pilot, judge" in failure.message
     assert app.role_of(_client(ARM)) == "pilot"
-    assert app.role_of(_client(VIEWER)) == "judge"
+    assert app.role_of(_client(VIEWER)) is None
 
 
 async def test_a_connection_that_leaves_drops_its_role() -> None:
@@ -224,13 +258,13 @@ async def test_a_connection_that_leaves_drops_its_role() -> None:
     await app._dispatch_reactor_event(ClientDisconnected(ARM, 1))
 
     assert app._roles == {VIEWER: ROBOT}
-    assert app.role_of(_client(ARM)) == OPERATOR
+    assert app.role_of(_client(ARM)) is None
 
 
 async def test_the_disconnected_hook_still_reads_the_role() -> None:
     from reactor_runtime import disconnected
 
-    seen: list[str] = []
+    seen: list[str | None] = []
 
     class Watching(Policy):
         @disconnected

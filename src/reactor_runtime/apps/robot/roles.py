@@ -7,7 +7,11 @@ command and is answered with ``joined``, sent to that connection only::
     {"type": "join", "data": {"role": "robot"}}
     {"type": "joined", "data": {"role": "robot", "step": true}}
 
-A connection that never joins plays the class's ``default_role``.
+``join`` is a connection's first command, sent once: any other command
+before it is refused with :data:`NOT_JOINED`, and a second ``join`` with
+:data:`ALREADY_JOINED`. The runtime's own connection, which sends a
+session's starting input and relays a LiveKit room's signals, never joins and
+plays the class's ``default_role``.
 """
 
 from __future__ import annotations
@@ -27,6 +31,12 @@ OPERATOR = "operator"
 
 UNKNOWN_ROLE = "unknown_role"
 """The error code a ``join`` is refused with when its role is missing or not one of the class's."""
+
+NOT_JOINED = "not_joined"
+"""The error code a command other than ``join`` is refused with before its connection joined."""
+
+ALREADY_JOINED = "already_joined"
+"""The error code a ``join`` is refused with when its connection already joined."""
 
 
 @dataclass(frozen=True, slots=True)

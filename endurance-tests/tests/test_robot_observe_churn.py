@@ -29,8 +29,8 @@ from endurance.harness import _FPS, SUITE_DIR, RuntimeEndpoint, RuntimeProcess, 
 from endurance.report import DEFAULT_OUTPUT_DIR
 from google.protobuf import struct_pb2
 
-from reactor_runtime.codes import INVALID_COMMAND
 from reactor_runtime.apps.robot.roles import ROBOT, UNKNOWN_ROLE
+from reactor_runtime.codes import INVALID_COMMAND
 from reactor_wire.v1 import common_pb2, data_pb2, model_pb2
 
 DESCRIPTION = (
@@ -41,9 +41,9 @@ DESCRIPTION = (
     "and evicts. The model echoes a frame only once its state has joined it by stamp, so "
     "every frame back went through the robot app's camera reader and synchronizer. Every "
     "tenth frame the client also sends a malformed observe, which must be refused with "
-    "invalid_command. Before its first frame the client joins as robot, which must be "
-    "answered with joined in that role, and asks for a role the model does not have, which "
-    "must be refused with unknown_role. Once the client has left, the model must hold no "
+    "invalid_command. Before its first frame the client asks for a role the model does not "
+    "have, which must be refused with unknown_role, then joins as robot, which must be "
+    "answered with joined in that role. Once the client has left, the model must hold no "
     "stamped state and no input waiting to be joined (live_observed_states), and no role "
     "(live_connection_roles)."
 )
@@ -86,8 +86,9 @@ class ObserveClient(V1Client):
                 self._joins.add("join")
                 self._pending["join-refused"] = ("join", frozenset())
                 self._refusals["join-refused"] = UNKNOWN_ROLE
-            self._send_command("join", "join", {"role": ROBOT})
+            # A refused join leaves the connection free to join, so it goes first.
             self._send_command("join", "join-refused", {"role": "pilot"})
+            self._send_command("join", "join", {"role": ROBOT})
         request_id = f"observe-{n}"
         with self._lock:
             # A valid observe is answered by a bodyless ack only.

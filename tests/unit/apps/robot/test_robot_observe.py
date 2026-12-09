@@ -27,6 +27,7 @@ from reactor_runtime.core.model import (
     SessionStarted,
 )
 from reactor_runtime.core.values import ConnId
+from reactor_runtime.interface.client import ClientInfo
 from reactor_runtime.interface.internal.reactor_core import CommandEnvelope
 from reactor_runtime.interface.model.contract import ContractError, ModelContract
 
@@ -63,9 +64,10 @@ def _ready(app: ReactorApp) -> list[Reply]:
     return replies
 
 
-async def _live(app: ReactorApp) -> None:
+async def _live(app: ReactorRobotApp) -> None:
     await app._dispatch_reactor_event(SessionStarted("s"))
     await app._dispatch_reactor_event(ClientConnected(ROBOT, 1))
+    app._join(role="robot", client=ClientInfo(id=ROBOT, joined_at=0.0))
 
 
 async def _observe(app: ReactorApp, request_id: str | None = None, **data: Any) -> None:
