@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast, get_type_hints
 
 import numpy.typing as npt
 
-from reactor_runtime.core.fields import own_annotations
 from reactor_runtime.core.local_file import LocalFile, OwnedLocalFile, adopt_files, discard_files
 from reactor_runtime.core.model import Command, ReactorEvent
 from reactor_runtime.core.values import (
@@ -43,6 +42,7 @@ from reactor_runtime.core.values import (
 )
 from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.internal.input_buffer import InputBuffer
+from reactor_runtime.interface.internal.subclass_guard import refuse_replaced_private_names
 from reactor_runtime.interface.tracks import MediaInput, Metadata, Output
 from reactor_runtime.interface.tracks.output import encode_metadata
 
@@ -427,7 +427,7 @@ class ReactorCore:
                 'the method another name, and use @event(name="crash") if clients send a '
                 "command called crash"
             )
-        _refuse_replaced_private_names(cls)
+        refuse_replaced_private_names(cls)
 
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
@@ -996,47 +996,6 @@ class ReactorCore:
             if isinstance(hint, type) and issubclass(hint, base) and hint is not base:
                 return attr_name, hint
         return None
-
-
-def _is_runtime_class(cls: type) -> bool:
-    """Return whether *cls* is defined inside the ``reactor_runtime`` package."""
-    module = cls.__module__
-    return module == "reactor_runtime" or module.startswith("reactor_runtime.")
-
-
-def _private_names(cls: type) -> set[str]:
-    """The private names *cls* defines or annotates in its own body, dunders excluded."""
-    names = set(vars(cls)) | set(own_annotations(cls, evaluated=False))
-    return {
-        name
-        for name in names
-        if name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
-    }
-
-
-def _refuse_replaced_private_names(cls: type) -> None:
-    """Raise when a class outside the runtime takes the place of a runtime private name.
-
-    For each private name a runtime class in the bases of *cls* defines, the
-    class that supplies it to *cls* (the first in its MRO to define it) must be
-    a runtime class. Classes inside the runtime package are not checked.
-    """
-    if _is_runtime_class(cls):
-        return
-    mro = cls.__mro__
-    defined = {klass: _private_names(klass) for klass in mro}
-    checked: set[str] = set()
-    for base in mro:
-        if not _is_runtime_class(base):
-            continue
-        for name in sorted(defined[base] - checked):
-            checked.add(name)
-            owner = next(klass for klass in mro if name in defined[klass])
-            if not _is_runtime_class(owner):
-                raise TypeError(
-                    f"{owner.__name__}.{name} replaces {base.__name__}.{name}, which "
-                    "the runtime uses internally; give it another name"
-                )
 
 
 def _discard_taken_files(copying: asyncio.Future[dict[str, bytes | OwnedLocalFile]]) -> None:
