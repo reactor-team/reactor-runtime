@@ -186,6 +186,7 @@ async def test_a_command_that_names_no_roles_is_open_to_every_role() -> None:
     _ready(app)
     await _live(app, ARM, VIEWER)
     await _send(app, ARM, "join", role=ROBOT)
+    await _send(app, VIEWER, "join", role=OPERATOR)
 
     await _send(app, ARM, "ping")
     await _send(app, VIEWER, "ping")
@@ -193,10 +194,11 @@ async def test_a_command_that_names_no_roles_is_open_to_every_role() -> None:
     assert app.calls == ["ping", "ping"]
 
 
-async def test_a_connection_that_never_joined_is_checked_as_the_default_role() -> None:
+async def test_the_runtimes_own_connection_is_checked_as_the_default_role() -> None:
     app = Arm()
     replies = _ready(app)
-    await _live(app, VIEWER)
+    await app._dispatch_reactor_event(SessionStarted("s"))
+    await app._dispatch_reactor_event(ClientConnected(VIEWER, 1, system=True))
 
     await _send(app, VIEWER, "home")
     assert _failure(replies).code == COMMAND_NOT_ALLOWED
@@ -205,7 +207,7 @@ async def test_a_connection_that_never_joined_is_checked_as_the_default_role() -
     assert app.calls == ["stop"]
 
 
-async def test_join_is_open_to_every_role_so_a_connection_can_change_role() -> None:
+async def test_join_is_open_to_every_role() -> None:
     app = Arm()
     replies = _ready(app)
     await _live(app, VIEWER)
@@ -237,6 +239,7 @@ async def test_observe_is_refused_from_a_role_that_does_not_step() -> None:
     replies = _ready(app)
     await _live(app, ARM, VIEWER)
     await _send(app, ARM, "join", role=ROBOT)
+    await _send(app, VIEWER, "join", role=OPERATOR)
 
     await _send(app, VIEWER, "observe", capture_time_us=10, state={"joints": [0.0]})
 
@@ -267,6 +270,7 @@ async def test_a_class_with_its_own_roles_checks_them() -> None:
     replies = _ready(app)
     await _live(app, ARM, VIEWER)
     await _send(app, ARM, "join", role="pilot")
+    await _send(app, VIEWER, "join", role="judge")
 
     await _send(app, VIEWER, "home", "judge-home")
     await _send(app, ARM, "home")
@@ -335,6 +339,7 @@ async def stepped() -> Any:
     harness = Stepped(Arm())
     await harness.start(ARM, VIEWER)
     harness.command(ARM, "join", role=ROBOT)
+    harness.command(VIEWER, "join", role=OPERATOR)
     await harness.settle()
     yield harness
     await harness.stop()
@@ -350,6 +355,24 @@ async def test_a_step_request_from_a_role_that_does_not_step_is_refused(stepped:
     assert "'operator'" in refusal.reason
     assert "may not request a step" in refusal.reason
     assert stepped.app.generated == 0
+
+
+async def test_a_connection_that_has_not_joined_neither_steps_nor_pushes() -> None:
+    harness = Stepped(Arm())
+    await harness.start(ARM)
+    scene = cast(InputBuffer, harness.app.media.scene)
+
+    harness.step(ARM, "early-1")
+    harness.push(ARM, 1)
+    await harness.settle()
+
+    [refusal] = harness.refusals
+    assert (refusal.conn_id, refusal.request_id) == (ARM, "early-1")
+    assert refusal.kind is StepRefusalKind.REFUSED
+    assert "has not joined" in refusal.reason
+    assert scene.try_read(1) is None
+    assert harness.app.generated == 0
+    await harness.stop()
 
 
 async def test_a_step_request_from_the_robot_reaches_the_policy(stepped: Stepped) -> None:

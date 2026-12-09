@@ -732,10 +732,13 @@ class ReactorRobotApp(ReactorApp):
     def _take_frame(self, camera: str, frame: InputFrame, source: ConnId | None) -> None:
         """Hand one camera frame to the synchronizer, or count it when it has no stamp.
 
-        A frame sent by a connection whose role does not step is dropped.
+        A frame sent by a connection that has not joined, or whose role does
+        not step, is dropped.
         """
-        if source is not None and not self.roles[self._role_for(source)].step:
-            return
+        if source is not None:
+            role = self._role_for(source)
+            if role is None or not self.roles[role].step:
+                return
         if frame.capture_time_us is None:
             if self._unstamped == 0:
                 logger.warning(

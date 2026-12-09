@@ -24,7 +24,7 @@ from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
 from reactor_runtime.apps.robot import app as robot_app
 from reactor_runtime.apps.robot.app import NO_OBSERVATION
 from reactor_runtime.apps.robot.loop import PolicyPacer
-from reactor_runtime.apps.robot.roles import ROBOT
+from reactor_runtime.apps.robot.roles import OPERATOR, ROBOT
 from reactor_runtime.core.model import (
     ClientConnected,
     ClientDisconnected,
@@ -236,14 +236,18 @@ async def test_a_frame_without_a_capture_stamp_is_dropped_and_counted() -> None:
     assert app._sync.stats().pushed == 0
 
 
-async def test_streamed_frames_from_a_role_that_does_not_step_are_dropped() -> None:
+async def test_streamed_frames_from_a_role_that_does_not_step_or_no_role_are_dropped() -> None:
     app = RecordingPolicy()
     _ready(app)
     await _go_live(app)
     await app._dispatch_reactor_event(ClientConnected(VIEWER, 2))
+    app._join(role=OPERATOR, client=ClientInfo(id=VIEWER, joined_at=0.0))
+    stranger = ConnId(VIEWER + 1)
+    await app._dispatch_reactor_event(ClientConnected(stranger, 3))
     async with _running(app):
-        for camera in ("scene", "wrist"):
-            app._input_buffers[camera].push(_frame(7, 1_000), VIEWER, app._sessions_started)
+        for source in (VIEWER, stranger):
+            for camera in ("scene", "wrist"):
+                app._input_buffers[camera].push(_frame(7, 1_000), source, app._sessions_started)
         await _until(lambda: app._input_buffers["wrist"].available == 0)
         assert app._sync.stats().pushed == 0
         app._observe(capture_time_us=1_000, state={"n": 0})

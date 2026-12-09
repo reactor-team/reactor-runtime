@@ -269,8 +269,11 @@ async def test_the_runtimes_own_connection_plays_the_default_role_without_joinin
 
     await _send(app, ARM, "observe", "starting", capture_time_us=1, state={})
 
-    assert replies == [(ARM, None, "starting")]
-    assert len(app._observed) == 1
+    [(conn, failure, request_id)] = replies
+    assert (conn, request_id) == (ARM, "starting")
+    assert isinstance(failure, CommandFailure)
+    assert failure.code == COMMAND_NOT_ALLOWED
+    assert "'judge'" in failure.message
     assert app.role_of(ClientInfo(id=ARM, joined_at=0.0, system=True)) == "judge"
 
 
