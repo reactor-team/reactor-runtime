@@ -424,7 +424,7 @@ async def test_the_observation_equals_the_streamed_one_for_the_same_capture() ->
     streamed = SteppedArm()
     streamed._on_loop_ready()
     for name, frame in frames.items():
-        streamed._take_frame(name, frame)
+        streamed._take_frame(name, frame, None)
     streamed._observe(capture_time_us=49_000, state={"joints": [0.25]})
     from_sync = await streamed.process_input()
 

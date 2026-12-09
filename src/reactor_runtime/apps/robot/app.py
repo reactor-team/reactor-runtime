@@ -1072,7 +1072,7 @@ class ReactorRobotApp(ReactorApp):
             # A stepped step joins its state from the buffer, not the synchronizer,
             # so a robot clock jump drops the old clock's states here.
             newest = max(self._observed.entries(), key=lambda held: held.received_at, default=None)
-            if newest is not None and abs(stamp - newest.capture_time_us) > CLOCK_JUMP_US:
+            if newest is not None and abs(capture_time_us - newest.capture_time_us) > CLOCK_JUMP_US:
                 self._observed.clear()
             self._observed.push(entry)
         elif self._push_state(entry) != "stale":
