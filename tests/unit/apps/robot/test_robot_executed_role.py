@@ -18,7 +18,7 @@ import pytest
 
 from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
-from reactor_runtime.apps.robot.roles import COMMAND_NOT_ALLOWED, OPERATOR, ROBOT, Role
+from reactor_runtime.apps.robot.roles import COMMAND_NOT_ALLOWED, NOT_JOINED, OPERATOR, ROBOT, Role
 from reactor_runtime.core.model import ClientConnected, SessionStarted
 from reactor_runtime.core.values import CommandFailure, CompletedStep, ConnId, InputFrame
 from reactor_runtime.interface.internal.reactor_core import CommandEnvelope
@@ -190,7 +190,7 @@ async def test_an_operators_report_never_reaches_the_observation_under_tick() ->
     assert [failure.code for failure, _ in _failures(replies, VIEWER)] == [COMMAND_NOT_ALLOWED]
 
 
-async def test_a_connection_that_never_joined_plays_the_default_role_and_is_refused() -> None:
+async def test_a_connection_that_never_joined_is_refused() -> None:
     app = Policy()
     replies, _ = _ready(app)
     await app._dispatch_reactor_event(SessionStarted("s"))
@@ -199,7 +199,7 @@ async def test_a_connection_that_never_joined_plays_the_default_role_and_is_refu
 
     await _send(app, VIEWER, "executed", step=0, rows=2)
 
-    assert [failure.code for failure, _ in _failures(replies, VIEWER)] == [COMMAND_NOT_ALLOWED]
+    assert [failure.code for failure, _ in _failures(replies, VIEWER)] == [NOT_JOINED]
     assert app._reports.awaiting == 0
 
 
