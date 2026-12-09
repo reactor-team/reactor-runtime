@@ -288,7 +288,7 @@ class ReactorRobotApp(ReactorApp):
     ``episode_started`` hook returned and before the episode's first
     ``actions``, and ``episode_ended``
     (:class:`~reactor_runtime.apps.robot.messages.EpisodeEnded`) once the
-    ``episode_ended`` hook returned, with what ended it as its ``outcome``,
+    ``episode_ended`` hook returned, with what ended it as its ``reason``,
     the steps it ran and how long it lasted. Each observation names its
     episode in :attr:`Observation.episode`, and each ``actions`` names it
     in ``episode_id``, with the step's number in it as ``episode_step``.
@@ -1304,7 +1304,7 @@ class ReactorRobotApp(ReactorApp):
         await self.send(
             EpisodeEnded(
                 episode_id=index,
-                outcome=by,
+                reason=by,
                 steps=self._episodes.steps,
                 duration_ms=self._episodes.duration_ms,
             )

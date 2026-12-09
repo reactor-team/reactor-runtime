@@ -18,7 +18,7 @@ it, so a robot can drop a chunk that does not belong to the episode it is in::
 to every connection::
 
     {"type": "episode_started", "data": {"episode_id": 2}}
-    {"type": "episode_ended", "data": {"episode_id": 2, "outcome": "end_episode",
+    {"type": "episode_ended", "data": {"episode_id": 2, "reason": "end_episode",
      "steps": 41, "duration_ms": 2050.4}}
 
 ``frames_refused`` says a camera's frames are being dropped and why::
@@ -143,7 +143,7 @@ class EpisodeEnded(ModelMessage):
     """
 
     episode_id: int = MessageField(description="The episode that ended.")
-    outcome: str = MessageField(
+    reason: str = MessageField(
         description=(
             "What ended it: end_episode, reset, robot_left (the robot left the session) or "
             "session_ended."

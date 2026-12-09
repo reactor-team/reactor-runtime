@@ -206,7 +206,7 @@ async def test_a_chunk_whose_episode_ends_before_it_leaves_is_never_sent() -> No
 # -- the boundaries every client hears ---------------------------------------------------
 
 
-async def test_every_boundary_is_broadcast_with_its_outcome_steps_and_duration() -> None:
+async def test_every_boundary_is_broadcast_with_its_reason_steps_and_duration() -> None:
     app, sent = _ready(EpisodePolicy())
     await _live(app, ARM)
 
@@ -224,15 +224,15 @@ async def test_every_boundary_is_broadcast_with_its_outcome_steps_and_duration()
         ("episode_ended", 2),
     ]
     first, second = _of(sent, EpisodeEnded)
-    assert (first.outcome, first.steps) == ("end_episode", 3)
-    assert (second.outcome, second.steps) == ("reset", 0)
+    assert (first.reason, first.steps) == ("end_episode", 3)
+    assert (second.reason, second.steps) == ("reset", 0)
     assert first.duration_ms >= 0.0
     assert second.duration_ms >= 0.0
     assert first.to_wire_format() == {
         "type": "episode_ended",
         "data": {
             "episode_id": 1,
-            "outcome": "end_episode",
+            "reason": "end_episode",
             "steps": 3,
             "duration_ms": first.duration_ms,
         },
@@ -271,7 +271,7 @@ async def test_the_robot_leaving_broadcasts_robot_left_to_who_stays() -> None:
     await app._dispatch_reactor_event(ClientDisconnected(ARM, 1))
 
     ended = _of(sent, EpisodeEnded)
-    assert [(e.episode_id, e.outcome, e.steps) for e in ended] == [(1, "robot_left", 1)]
+    assert [(e.episode_id, e.reason, e.steps) for e in ended] == [(1, "robot_left", 1)]
 
 
 async def test_the_session_ending_broadcasts_the_end_of_its_running_episode() -> None:
@@ -281,7 +281,7 @@ async def test_the_session_ending_broadcasts_the_end_of_its_running_episode() ->
 
     await app._dispatch_reactor_event(SessionEnded("s", EndReason.STOPPED))
 
-    assert [(e.episode_id, e.outcome) for e in _of(sent, EpisodeEnded)] == [(1, "session_ended")]
+    assert [(e.episode_id, e.reason) for e in _of(sent, EpisodeEnded)] == [(1, "session_ended")]
 
 
 async def test_a_new_session_numbers_its_episodes_from_one_again() -> None:
