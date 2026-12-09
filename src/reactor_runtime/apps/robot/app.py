@@ -164,9 +164,9 @@ class ReactorRobotApp(ReactorApp):
     command as one of a step request's calls, push frames to a stepped
     session, or stream camera frames into a streamed one; a step request from
     any other role is refused, and its pushed or streamed frames are dropped
-    before they reach the synchronizer. ``join`` is open to every role, so a connection
-    checked against its default role can still take another. Commands with
-    no connection, such as a session's starting input, are not checked.
+    before they reach the synchronizer; so are those of a connection that has
+    not joined. Commands with no connection, such as a session's starting
+    input, are not checked.
 
     Class attributes:
         roles: The roles a connection may play, by name. Defaults to

@@ -33,8 +33,8 @@ from reactor_runtime.core.model import (
     SessionStarted,
 )
 from reactor_runtime.core.values import CompletedStep, ConnId, InputFrame
-from reactor_runtime.interface.events.decorators import event
 from reactor_runtime.interface.client import ClientInfo
+from reactor_runtime.interface.events.decorators import event
 from reactor_runtime.interface.events.errors import ApplicationError
 from reactor_runtime.interface.internal.reactor_core import CommandEnvelope, Inbound
 from reactor_runtime.interface.model.contract import ModelContract

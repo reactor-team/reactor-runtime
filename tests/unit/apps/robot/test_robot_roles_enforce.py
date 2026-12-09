@@ -16,8 +16,8 @@ from typing import Any, ClassVar, cast
 import numpy as np
 import pytest
 
-from reactor_runtime import InputState, MediaInput, ReactorApp, Video
-from reactor_runtime.apps.robot import InputField, Observation, ReactorRobotApp, event
+from reactor_runtime import MediaInput, ReactorApp, Video
+from reactor_runtime.apps.robot import InputField, Observation, ReactorRobotApp, RobotState, event
 from reactor_runtime.apps.robot.app import NO_OBSERVATION
 from reactor_runtime.apps.robot.roles import COMMAND_NOT_ALLOWED, OPERATOR, ROBOT, Joined, Role
 from reactor_runtime.core.model import ClientConnected, SessionStarted
@@ -44,7 +44,7 @@ class Camera(MediaInput):
     scene: Video
 
 
-class ArmState(InputState):
+class ArmState(RobotState):
     task: str = InputField(default="", roles=(OPERATOR,))
     speed: float = InputField(default=1.0)
 
@@ -76,7 +76,7 @@ class Arm(ReactorRobotApp):
         self.generated += 1
 
 
-class ArenaState(InputState):
+class ArenaState(RobotState):
     task: str = InputField(default="", roles=("judge",))
     speed: float = InputField(default=1.0)
 
