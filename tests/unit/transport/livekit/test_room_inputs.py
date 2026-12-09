@@ -268,7 +268,7 @@ async def test_a_stream_still_queued_when_the_next_opens_is_read_to_its_end() ->
     ]
 
 
-async def test_a_stream_past_the_open_bound_is_refused_and_the_open_ones_go_on() -> None:
+async def test_a_stream_past_the_open_bound_is_refused_until_an_open_one_ends() -> None:
     sink = Sink()
     room = inputs(sink)
     readers = [LiveReader(f"AUDIO_{i}") for i in range(MAX_OPEN_INPUT_STREAMS + 1)]
@@ -281,6 +281,17 @@ async def test_a_stream_past_the_open_bound_is_refused_and_the_open_ones_go_on()
     refused = readers[-1]
     assert refused.closed
     assert frames_by_stream(sink) == [(f"AUDIO_{i}", i) for i in range(MAX_OPEN_INPUT_STREAMS)]
+
+    readers[0].finish()
+    await _settle()
+    replacement = LiveReader("AUDIO_REPLACEMENT")
+    room.on_byte_stream(cast(Any, replacement), "agent", ConnId(5120))
+    replacement.send(pcm(np.full(240, 99, np.int16)))
+    await _settle()
+
+    assert not replacement.closed
+    assert ("AUDIO_REPLACEMENT", 99) in frames_by_stream(sink)
+    room.close()
 
 
 async def test_a_stream_ends_once_however_many_ways_it_is_ended() -> None:
