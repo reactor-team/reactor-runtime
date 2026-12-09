@@ -213,7 +213,7 @@ async def test_every_boundary_is_broadcast_with_its_reason_steps_and_duration() 
     await _send(app, ARM, "start_episode")
     for n in range(3):
         assert await _step(app, 1_000 * (n + 1))
-    await _send(app, ARM, "end_episode", outcome="success", reason="in the bin")
+    await _send(app, ARM, "end_episode", result="success", detail="in the bin")
     await _send(app, ARM, "start_episode")
     await _send(app, ARM, "reset")
 
@@ -224,17 +224,17 @@ async def test_every_boundary_is_broadcast_with_its_reason_steps_and_duration() 
         ("episode_ended", 2),
     ]
     first, second = _of(sent, EpisodeEnded)
-    assert (first.outcome, first.ended_by, first.steps) == ("success", "end_episode", 3)
-    assert (second.outcome, second.ended_by, second.steps) == ("aborted", "reset", 0)
+    assert (first.result, first.reason, first.steps) == ("success", None, 3)
+    assert (second.result, second.reason, second.steps) == ("aborted", "reset", 0)
     assert first.duration_ms >= 0.0
     assert second.duration_ms >= 0.0
     assert first.to_wire_format() == {
         "type": "episode_ended",
         "data": {
             "episode_id": 1,
-            "outcome": "success",
-            "ended_by": "end_episode",
-            "reason": "in the bin",
+            "result": "success",
+            "reason": None,
+            "detail": "in the bin",
             "steps": 3,
             "duration_ms": first.duration_ms,
         },
@@ -273,7 +273,7 @@ async def test_the_robot_leaving_broadcasts_robot_left_to_who_stays() -> None:
     await app._dispatch_reactor_event(ClientDisconnected(ARM, 1))
 
     ended = _of(sent, EpisodeEnded)
-    assert [(e.episode_id, e.outcome, e.ended_by, e.steps) for e in ended] == [
+    assert [(e.episode_id, e.result, e.reason, e.steps) for e in ended] == [
         (1, "aborted", "robot_left", 1)
     ]
 
@@ -285,7 +285,7 @@ async def test_the_session_ending_broadcasts_the_end_of_its_running_episode() ->
 
     await app._dispatch_reactor_event(SessionEnded("s", EndReason.STOPPED))
 
-    assert [(e.episode_id, e.outcome, e.ended_by) for e in _of(sent, EpisodeEnded)] == [
+    assert [(e.episode_id, e.result, e.reason) for e in _of(sent, EpisodeEnded)] == [
         (1, "aborted", "session_ended")
     ]
 

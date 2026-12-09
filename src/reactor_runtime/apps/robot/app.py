@@ -20,12 +20,13 @@ from reactor_runtime.apps.robot.episodes import (
     INVALID_EPISODE,
     NO_EPISODE,
     NOT_IN_EPISODE,
-    OUTCOMES,
+    RESULTS,
     Episode,
+    EpisodeEndReason,
     EpisodeLifecycle,
     EpisodeMode,
-    EpisodeOutcome,
     EpisodePhase,
+    EpisodeResult,
     episode_hooks,
     episode_seed,
     parse_episode_start,
@@ -306,9 +307,9 @@ class ReactorRobotApp(ReactorApp):
     reply, and ``episode_ended``
     (:class:`~reactor_runtime.apps.robot.messages.EpisodeEnded`) once the
     ``episode_ended`` hook returned, with how it turned out as its
-    ``outcome`` (``success``, ``failure`` or ``aborted``), what ended it as
-    ``ended_by``, the reason ``end_episode`` gave, the steps it ran and how
-    long it lasted. Each observation names its
+    ``result`` (``success``, ``failure`` or ``aborted``), what ended it as
+    its ``reason`` unless it succeeded, the ``detail`` ``end_episode`` gave,
+    the steps it ran and how long it lasted. Each observation names its
     episode in :attr:`Observation.episode`, and each ``actions`` names it
     in ``episode_id``, with the step's number in it as ``episode_step``.
 
@@ -1093,42 +1094,43 @@ class ReactorRobotApp(ReactorApp):
     @event(name="end_episode", description="End the running episode: the policy stops.")
     async def _end_episode(
         self,
-        outcome: Any = InputField(
+        result: Any = InputField(
             default=None,
             description="How the episode turned out: success, failure or aborted (the default).",
         ),
-        reason: Any = InputField(
+        detail: Any = InputField(
             default=None,
-            description="Why, for a person to read, if any.",
+            description="Free text about the result, for a person to read, if any.",
         ),
     ) -> None:
-        """End the running episode with its outcome; the session is ``ended`` until the next one.
+        """End the running episode with its result; the session is ``ended`` until the next one.
 
-        An ``outcome`` left out is ``aborted``.
+        A ``result`` left out is ``aborted``. Unless the result is
+        ``success``, the episode's reason is ``end_episode``.
 
         The wait for the robot's ``executed`` report and the rows it reported
         end with the episode, so the next one starts owing none.
 
         Raises:
-            CommandError: ``invalid_episode``, when ``outcome`` is not one of
-                :data:`~reactor_runtime.apps.robot.episodes.OUTCOMES` or
-                ``reason`` is not a string, and ``no_episode``, while no
+            CommandError: ``invalid_episode``, when ``result`` is not one of
+                :data:`~reactor_runtime.apps.robot.episodes.RESULTS` or
+                ``detail`` is not a string, and ``no_episode``, while no
                 episode is running. Either changes nothing.
         """
-        if outcome is not None and outcome not in OUTCOMES:
+        if result is not None and result not in RESULTS:
             raise CommandError(
                 INVALID_EPISODE,
-                f"end_episode: outcome must be one of {', '.join(OUTCOMES)}; got {outcome!r}",
+                f"end_episode: result must be one of {', '.join(RESULTS)}; got {result!r}",
             )
-        if reason is not None and not isinstance(reason, str):
+        if detail is not None and not isinstance(detail, str):
             raise CommandError(
-                INVALID_EPISODE, f"end_episode: reason must be a string; got {reason!r}"
+                INVALID_EPISODE, f"end_episode: detail must be a string; got {detail!r}"
             )
         if not self._episodes.running:
             raise CommandError(
                 NO_EPISODE, f"no episode is running; the session is {self._episodes.phase}"
             )
-        await self._finish_episode("end_episode", outcome=outcome or "aborted", reason=reason)
+        await self._finish_episode("end_episode", result=result or "aborted", detail=detail)
 
     @event(
         name="reset",
@@ -1400,13 +1402,11 @@ class ReactorRobotApp(ReactorApp):
         await self._call_hook(
             self.__robot_episode_hooks__.get("episode_started"), None, episode=episode
         )
-        await self.send(
-            EpisodeStarted(
-                episode_id=episode.index,
-                task=episode.task,
-                seed=episode.seed,
-                metadata=thaw_json(episode.metadata),
-            )
+        started = EpisodeStarted(
+            episode_id=episode.index,
+            task=episode.task,
+            seed=episode.seed,
+            metadata=thaw_json(episode.metadata),
         )
         await self.send(started)
         self._status_if_changed()
@@ -1414,23 +1414,24 @@ class ReactorRobotApp(ReactorApp):
 
     async def _finish_episode(
         self,
-        by: EpisodeEnd,
+        by: EpisodeEndReason,
         *,
-        outcome: EpisodeOutcome = "aborted",
-        reason: str | None = None,
+        result: EpisodeResult = "aborted",
+        detail: str | None = None,
     ) -> None:
         """End the running episode, drop its inputs, run ``episode_ended`` and tell every client.
 
-        The episode ends *by* what, with *outcome*, ``aborted`` unless
-        ``end_episode`` declared another, and *reason*. The caller holds the
+        The episode ends with *result*, ``aborted`` unless ``end_episode``
+        declared another, and *detail*; *by* what is its reason unless the
+        result is ``success``. The caller holds the
         step lock and has checked that an episode runs. The ``executed`` wait
         and rows of the episode are dropped with it.
         """
-        self._episodes.end(by, outcome=outcome, reason=reason)
+        self._episodes.end(by, result=result, detail=detail)
         self._reports.reset()
         self._cut_inputs()
         index = self._episodes.started
-        logger.info("episode ended", episode=index, by=by, outcome=outcome)
+        logger.info("episode ended", episode=index, by=by, result=result)
         await self._call_hook(
             self.__robot_episode_hooks__.get("episode_ended"),
             None,
@@ -1439,9 +1440,9 @@ class ReactorRobotApp(ReactorApp):
         await self.send(
             EpisodeEnded(
                 episode_id=index,
-                outcome=outcome,
-                ended_by=by,
-                reason=reason,
+                result=result,
+                reason=self._episodes.reason,
+                detail=detail,
                 steps=self._episodes.steps,
                 duration_ms=self._episodes.duration_ms,
             )
@@ -1759,9 +1760,9 @@ class ReactorRobotApp(ReactorApp):
                     metadata=thaw_json(episode.metadata),
                     steps=self._episodes.steps,
                     duration_ms=self._episodes.duration_ms,
-                    outcome=episode.outcome,
-                    ended_by=episode.ended_by,
+                    result=episode.result,
                     reason=episode.reason,
+                    detail=episode.detail,
                 ),
                 capture.step,
             )

@@ -19,20 +19,20 @@ is built, and no frame is encoded:
     The episode the step ran in, as it stood once the step was over::
 
         {"episode_id": 2, "task": "pick the cube", "seed": 7, "metadata": {},
-         "steps": 4, "duration_ms": 150.2, "outcome": null, "ended_by": null,
-         "reason": null}
+         "steps": 4, "duration_ms": 150.2, "result": null, "reason": null,
+         "detail": null}
 
     ``task``, ``seed`` and ``metadata`` are what ``start_episode`` gave;
     ``null``, ``null`` and ``{}`` when it gave none.
 
-    ``outcome``, ``ended_by`` and ``reason`` are ``null`` while the episode
+    ``result``, ``reason`` and ``detail`` are ``null`` while the episode
     runs. The step that ends it, by ``max_episode_steps`` or from
     ``process_output()``, carries how it turned out (``success``,
-    ``failure`` or ``aborted``), what ended it, the reason ``end_episode``
-    gave, and its final steps and duration. An episode ended between two steps
-    (``end_episode``, ``reset``, the robot leaving, the session ending) keeps
-    ``null`` on its last step; the ``episode_ended`` message carries its
-    final figures.
+    ``failure`` or ``aborted``), what ended it unless it succeeded, the
+    detail ``end_episode`` gave, and its final steps and duration. An
+    episode ended between two steps (``end_episode``, ``reset``, the robot
+    leaving, the session ending) keeps ``null`` on its last step; the
+    ``episode_ended`` message carries its final figures.
 
 With the class's ``save_observations`` on, the step also keeps what the
 policy observed:
@@ -131,9 +131,9 @@ def episode_record(
     metadata: Mapping[str, Any] | None = None,
     steps: int,
     duration_ms: float,
-    outcome: str | None,
-    ended_by: str | None = None,
+    result: str | None,
     reason: str | None = None,
+    detail: str | None = None,
 ) -> dict[str, Any]:
     """Return the contents of a step's ``episode.json``."""
     return {
@@ -143,9 +143,9 @@ def episode_record(
         "metadata": dict(metadata or {}),
         "steps": steps,
         "duration_ms": duration_ms,
-        "outcome": outcome,
-        "ended_by": ended_by,
+        "result": result,
         "reason": reason,
+        "detail": detail,
     }
 
 

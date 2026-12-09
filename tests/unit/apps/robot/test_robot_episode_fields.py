@@ -26,8 +26,8 @@ from reactor_runtime.apps.robot import (
 from reactor_runtime.apps.robot.episodes import (
     INVALID_EPISODE,
     NO_EPISODE,
-    OUTCOMES,
-    EpisodeOutcome,
+    RESULTS,
+    EpisodeResult,
 )
 from reactor_runtime.apps.robot.loop import PolicyPacer
 from reactor_runtime.apps.robot.messages import EpisodeEnded, EpisodeStarted
@@ -133,8 +133,8 @@ async def test_the_episode_keeps_what_start_episode_gave_and_its_hooks_hear_it()
     started = Episode(1, task="pick the cube", seed=7, metadata={"operator": "ana"})
     ended = Episode(
         1,
-        ended_by="end_episode",
-        outcome="aborted",
+        result="aborted",
+        reason="end_episode",
         task="pick the cube",
         seed=7,
         metadata={"operator": "ana"},
@@ -223,9 +223,9 @@ async def test_nested_metadata_is_read_only_and_reaches_every_consumer_as_sent()
 def test_an_episode_with_nested_metadata_survives_a_pickle_round_trip() -> None:
     episode = Episode(
         3,
-        ended_by="end_episode",
-        outcome="success",
-        reason="cube in the bin",
+        result="failure",
+        reason="end_episode",
+        detail="dropped the cube",
         task="pick the cube",
         seed=7,
         metadata={"arm": {"joints": [1, 2]}, "tags": ["a"]},
@@ -265,32 +265,34 @@ async def test_a_malformed_field_is_refused_and_no_episode_starts(fields: dict[s
 # -- end_episode -----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("outcome", OUTCOMES)
-async def test_end_episode_ends_with_the_outcome_and_reason_it_declares(
-    outcome: EpisodeOutcome,
+@pytest.mark.parametrize("result", RESULTS)
+async def test_end_episode_ends_with_the_result_and_detail_it_declares(
+    result: EpisodeResult,
 ) -> None:
     app, wire = await _live(FieldsPolicy())
     await _send(app, "start_episode", task="stack")
 
-    await _send(app, "end_episode", outcome=outcome, reason="looked at it")
+    await _send(app, "end_episode", result=result, detail="looked at it")
 
+    # A success has no reason; any other result names what ended the episode.
+    reason = None if result == "success" else "end_episode"
     [ended] = wire.of(EpisodeEnded)
-    assert (ended.outcome, ended.ended_by, ended.reason) == (outcome, "end_episode", "looked at it")
+    assert (ended.result, ended.reason, ended.detail) == (result, reason, "looked at it")
     assert app.heard[-1] == (
         "ended",
-        Episode(1, ended_by="end_episode", outcome=outcome, reason="looked at it", task="stack"),
+        Episode(1, result=result, reason=reason, detail="looked at it", task="stack"),
     )
     assert app.episode_phase() == "ended"
 
 
-async def test_end_episode_with_no_outcome_is_aborted() -> None:
+async def test_end_episode_with_no_result_is_aborted() -> None:
     app, wire = await _live(FieldsPolicy())
     await _send(app, "start_episode")
 
     await _send(app, "end_episode")
 
     [ended] = wire.of(EpisodeEnded)
-    assert (ended.outcome, ended.ended_by, ended.reason) == ("aborted", "end_episode", None)
+    assert (ended.result, ended.reason, ended.detail) == ("aborted", "end_episode", None)
 
 
 async def test_every_other_end_is_aborted_with_what_ended_it() -> None:
@@ -299,12 +301,12 @@ async def test_every_other_end_is_aborted_with_what_ended_it() -> None:
     await _send(app, "reset")
 
     [ended] = wire.of(EpisodeEnded)
-    assert (ended.outcome, ended.ended_by) == ("aborted", "reset")
+    assert (ended.result, ended.reason) == ("aborted", "reset")
 
 
 @pytest.mark.parametrize(
     "fields",
-    [{"outcome": "won"}, {"outcome": True}, {"reason": 5}, {"reason": ["a"]}],
+    [{"result": "won"}, {"result": True}, {"detail": 5}, {"detail": ["a"]}],
 )
 async def test_a_malformed_end_is_refused_and_the_episode_goes_on(fields: dict[str, Any]) -> None:
     app, wire = await _live(FieldsPolicy())
@@ -320,6 +322,6 @@ async def test_a_malformed_end_is_refused_and_the_episode_goes_on(fields: dict[s
 async def test_ending_with_no_episode_running_is_refused_as_no_episode() -> None:
     app, wire = await _live(FieldsPolicy())
 
-    await _send(app, "end_episode", outcome="failure")
+    await _send(app, "end_episode", result="failure")
 
     assert wire.failures() == [NO_EPISODE]

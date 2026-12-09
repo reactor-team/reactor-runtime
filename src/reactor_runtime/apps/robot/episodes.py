@@ -18,19 +18,19 @@ one once the policy ran that many steps in it::
 
     {"type": "start_episode", "data": {"task": "pick the cube", "seed": 7,
                                        "metadata": {"operator": "ana"}}}
-    {"type": "end_episode", "data": {"outcome": "success", "reason": "cube in the bin"}}
+    {"type": "end_episode", "data": {"result": "success", "detail": "cube in the bin"}}
     {"type": "reset", "data": {}}
 
 Every field of ``start_episode`` may be left out. The episode keeps them on
 its :class:`Episode`, and its task is the :attr:`Observation.task` of every
 step in it.
 
-An episode ends with an outcome, one of :data:`OUTCOMES`: ``success``,
+An episode ends with a result, one of :data:`RESULTS`: ``success``,
 ``failure`` or ``aborted``. ``end_episode`` declares it, with an optional
-reason, and is ``aborted`` when it declares none. Every other end, ``reset``,
-the robot leaving, the session ending and ``max_episode_steps``, is
-``aborted``. What ended the episode is kept apart, as
-:attr:`Episode.ended_by`.
+free-text detail, and is ``aborted`` when it declares none. Every other end,
+``reset``, the robot leaving, the session ending and ``max_episode_steps``,
+is ``aborted``. An episode whose result is not ``success`` also has a
+reason, one of :data:`EpisodeEndReason`: what ended it.
 
 A policy hears each boundary with the :func:`episode_started` and
 :func:`episode_ended` hooks, each handed the :class:`Episode`::
@@ -42,7 +42,7 @@ A policy hears each boundary with the :func:`episode_started` and
 
         @episode_ended
         def finish(self, episode: Episode) -> None:
-            logger.info("episode over", index=episode.index, outcome=episode.outcome)
+            logger.info("episode over", index=episode.index, result=episode.result)
 
 Every connection hears them too, as ``episode_started`` and ``episode_ended``
 (:mod:`~reactor_runtime.apps.robot.messages`), and each ``actions`` names the
@@ -98,11 +98,11 @@ EpisodeEndReason = Literal[
 policy reaching the class's ``max_episode_steps`` in it.
 """
 
-EpisodeOutcome = Literal["success", "failure", "aborted"]
+EpisodeResult = Literal["success", "failure", "aborted"]
 """How an episode turned out: what ``end_episode`` declared, else ``aborted``."""
 
-OUTCOMES: tuple[EpisodeOutcome, ...] = ("success", "failure", "aborted")
-"""Every outcome an episode ends with."""
+RESULTS: tuple[EpisodeResult, ...] = ("success", "failure", "aborted")
+"""Every result an episode ends with."""
 
 EPISODE_STARTED_ATTR = "__reactor_robot_episode_started__"
 EPISODE_ENDED_ATTR = "__reactor_robot_episode_ended__"
@@ -116,12 +116,12 @@ class Episode:
 
     Attributes:
         index: The episode's number in the session, from 1 for its first.
-        reason: What ended it, one of :data:`EpisodeEndReason`; ``None`` while it
+        result: How it turned out, one of :data:`RESULTS`; ``None`` while it
             runs, as :func:`episode_started` hooks receive it.
-        outcome: How it turned out, one of :data:`OUTCOMES`; ``None`` while it
-            runs.
-        reason: Why, as ``end_episode`` gave it; ``None`` when it gave none
-            or something else ended the episode.
+        reason: What ended it, one of :data:`EpisodeEndReason`, when its
+            result is not ``success``; ``None`` otherwise and while it runs.
+        detail: The free text ``end_episode`` gave with it; ``None`` when it
+            gave none or something else ended the episode.
         task: The task ``start_episode`` gave, or ``None`` when it gave none
             or the episode started on its own.
         seed: The seed ``start_episode`` gave, or ``None``.
@@ -131,9 +131,9 @@ class Episode:
     """
 
     index: int
-    ended_by: EpisodeEnd | None = None
-    outcome: EpisodeOutcome | None = None
-    reason: str | None = None
+    result: EpisodeResult | None = None
+    reason: EpisodeEndReason | None = None
+    detail: str | None = None
     task: str | None = None
     seed: int | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict, hash=False)
@@ -148,9 +148,9 @@ class Episode:
             Episode,
             (
                 self.index,
-                self.ended_by,
-                self.outcome,
+                self.result,
                 self.reason,
+                self.detail,
                 self.task,
                 self.seed,
                 thaw_json(self.metadata),
@@ -232,7 +232,8 @@ def episode_ended(func: Callable[..., Any]) -> Callable[..., Any]:
     """Mark a method as the hook run each time an episode ends.
 
     The hook takes one parameter, ``episode``, the :class:`Episode` that
-    ended, with what ended it in :attr:`Episode.reason`, and may be a
+    ended, with how it turned out in :attr:`Episode.result` and, unless it
+    succeeded, what ended it in :attr:`Episode.reason`, and may be a
     coroutine function. It runs on the event loop under the step lock, after
     the episode's last step, once for every episode that started: on
     ``end_episode``, on a ``reset`` while it runs, when the robot leaves, and
@@ -321,9 +322,9 @@ class EpisodeLifecycle:
         self._steps = 0
         self._started_at = 0.0
         self._ended_at = 0.0
-        self._ended_by: EpisodeEnd | None = None
-        self._outcome: EpisodeOutcome | None = None
-        self._reason: str | None = None
+        self._result: EpisodeResult | None = None
+        self._reason: EpisodeEndReason | None = None
+        self._detail: str | None = None
         self._episode: Episode | None = None
 
     @property
@@ -358,28 +359,26 @@ class EpisodeLifecycle:
         return (end - self._started_at) * 1000.0
 
     @property
-    def reason(self) -> EpisodeEndReason | None:
-        """What ended the last episode; ``None`` while one runs, before any, or if not given."""
-        return self._reason
-
-    @property
-    def outcome(self) -> EpisodeOutcome | None:
+    def result(self) -> EpisodeResult | None:
         """How the last episode turned out; ``None`` while one runs or before any."""
-        return self._outcome
+        return self._result
 
     @property
-    def reason(self) -> str | None:
-        """Why the last episode ended, as ``end_episode`` gave it; ``None`` otherwise."""
+    def reason(self) -> EpisodeEndReason | None:
+        """What ended the last episode, unless it succeeded; ``None`` while one runs."""
         return self._reason
+
+    @property
+    def detail(self) -> str | None:
+        """The free text ``end_episode`` gave with the last episode's end; ``None`` otherwise."""
+        return self._detail
 
     @property
     def current(self) -> Episode | None:
         """The running episode, or the last one with how it ended; ``None`` before any."""
         if self._episode is None:
             return None
-        return replace(
-            self._episode, ended_by=self._ended_by, outcome=self._outcome, reason=self._reason
-        )
+        return replace(self._episode, result=self._result, reason=self._reason, detail=self._detail)
 
     def count_step(self) -> int:
         """Count one step of the running episode; return its number in it, from 0."""
@@ -404,31 +403,32 @@ class EpisodeLifecycle:
         self._started += 1
         self._steps = 0
         self._started_at = time.monotonic()
-        self._ended_by = None
-        self._outcome = None
+        self._result = None
         self._reason = None
+        self._detail = None
         self._episode = Episode(self._started, task=task, seed=seed, metadata=metadata or {})
         return True
 
     def end(
         self,
-        by: EpisodeEnd | None = None,
+        by: EpisodeEndReason | None = None,
         *,
-        outcome: EpisodeOutcome = "aborted",
-        reason: str | None = None,
+        result: EpisodeResult = "aborted",
+        detail: str | None = None,
     ) -> bool:
         """End the running episode; return ``False`` if none runs.
 
-        It ends *by* what, if given, with *outcome* and *reason*. A refused
-        end changes nothing.
+        It ends with *result* and *detail*; *by* what, if given, is kept as
+        its reason unless the result is ``success``. A refused end changes
+        nothing.
         """
         if self._phase != "running":
             return False
         self._phase = "ended"
         self._ended_at = time.monotonic()
-        self._ended_by = by
-        self._outcome = outcome
-        self._reason = reason
+        self._result = result
+        self._reason = None if result == "success" else by
+        self._detail = detail
         return True
 
     def reset(self) -> bool:
@@ -442,7 +442,7 @@ class EpisodeLifecycle:
         self._phase = "idle"
         self._started = 0
         self._steps = 0
-        self._ended_by = None
-        self._outcome = None
+        self._result = None
         self._reason = None
+        self._detail = None
         self._episode = None

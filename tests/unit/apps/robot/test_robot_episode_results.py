@@ -84,7 +84,7 @@ class SucceedingPolicy(ResultsPolicy):
     """A process_output() that ends the episode its step ran in as a success."""
 
     async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
-        await self._finish_episode("end_episode", outcome="success", reason="in the bin")
+        await self._finish_episode("end_episode", result="success", detail="in the bin")
         return await super().process_output(outcome)
 
 
@@ -352,9 +352,9 @@ async def test_the_step_that_ends_its_episode_keeps_the_reason() -> None:
         "metadata": {},
         "steps": 1,
         "duration_ms": ended[0].duration_ms,
-        "outcome": "aborted",
-        "ended_by": "end_episode",
-        "reason": None,
+        "result": "aborted",
+        "reason": "end_episode",
+        "detail": None,
     }
 
 
@@ -370,7 +370,7 @@ async def test_each_step_keeps_the_task_seed_and_metadata_start_episode_gave() -
     assert _json(steps[0], "step.json")["task"] == "stack"
 
 
-async def test_the_step_that_ends_its_episode_keeps_its_outcome_and_reason() -> None:
+async def test_the_step_that_ends_its_episode_keeps_its_result_reason_and_detail() -> None:
     app, _, steps = _ready(SucceedingPolicy())
     await _live(app)
     await _send(app, "start_episode")
@@ -378,9 +378,9 @@ async def test_the_step_that_ends_its_episode_keeps_its_outcome_and_reason() -> 
     assert await _step(app, 1_000)
 
     episode = _json(steps[0], "episode.json")
-    assert (episode["outcome"], episode["ended_by"], episode["reason"]) == (
+    assert (episode["result"], episode["reason"], episode["detail"]) == (
         "success",
-        "end_episode",
+        None,
         "in the bin",
     )
 
@@ -403,14 +403,14 @@ async def test_max_episode_steps_ends_the_episode_after_its_last_actions() -> No
     assert [m.name for m in tail] == ["actions", "actions", "episode_ended"]
     ended = tail[-1]
     assert isinstance(ended, EpisodeEnded)
-    assert (ended.episode_id, ended.outcome, ended.ended_by, ended.steps) == (
+    assert (ended.episode_id, ended.result, ended.reason, ended.steps) == (
         1,
         "aborted",
         "max_episode_steps",
         2,
     )
     assert [
-        (_json(step, "episode.json")["outcome"], _json(step, "episode.json")["ended_by"])
+        (_json(step, "episode.json")["result"], _json(step, "episode.json")["reason"])
         for step in steps
     ] == [(None, None), ("aborted", "max_episode_steps")]
     assert _json(steps[1], "episode.json")["duration_ms"] == ended.duration_ms
@@ -431,13 +431,12 @@ async def test_in_implicit_mode_the_next_observation_starts_the_next_episode() -
         (2, 1),
         (3, 0),
     ]
-    assert [(e.episode_id, e.ended_by) for e in sent if isinstance(e, EpisodeEnded)] == [
+    assert [(e.episode_id, e.reason) for e in sent if isinstance(e, EpisodeEnded)] == [
         (1, "max_episode_steps"),
         (2, "max_episode_steps"),
     ]
     assert [
-        (_json(s, "episode.json")["episode_id"], _json(s, "episode.json")["ended_by"])
-        for s in steps
+        (_json(s, "episode.json")["episode_id"], _json(s, "episode.json")["reason"]) for s in steps
     ] == [
         (1, None),
         (1, "max_episode_steps"),
@@ -545,13 +544,13 @@ def test_the_life_cycle_keeps_what_ended_the_last_episode() -> None:
 
     episodes.start()
     episodes.end("max_episode_steps")
-    assert episodes.ended_by == "max_episode_steps"
-    assert episodes.outcome == "aborted"
+    assert episodes.reason == "max_episode_steps"
+    assert episodes.result == "aborted"
 
     episodes.start()
-    assert episodes.outcome is None
-    episodes.end("end_episode", outcome="success", reason="in the bin")
-    assert (episodes.outcome, episodes.reason) == ("success", "in the bin")
+    assert episodes.result is None
+    episodes.end("end_episode", result="success", detail="in the bin")
+    assert (episodes.result, episodes.reason, episodes.detail) == ("success", None, "in the bin")
 
     episodes.start()
     assert episodes.reason is None
