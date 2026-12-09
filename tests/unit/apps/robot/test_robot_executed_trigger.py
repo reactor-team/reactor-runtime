@@ -106,10 +106,10 @@ def _stamp(n: int) -> int:
     return 1_000 * (n + 1)
 
 
-def _capture(app: TickPolicy, n: int) -> None:
-    """Send capture *n* as a robot does: the camera frame and the state, one stamp."""
+def _capture(app: TickPolicy, n: int, conn: ConnId = CONN) -> None:
+    """Send capture *n* as the robot on *conn* does: the camera frame and the state, one stamp."""
     frame = InputFrame(data=np.full((2, 2, 3), n % 256, dtype=np.uint8), capture_time_us=_stamp(n))
-    app._input_buffers["scene"].push(frame, CONN, app._sessions_started)
+    app._input_buffers["scene"].push(frame, conn, app._sessions_started)
     app._observe(capture_time_us=_stamp(n), state={"n": n})
 
 
@@ -277,7 +277,7 @@ async def test_a_robot_that_leaves_while_an_operator_stays_is_not_owed_its_repor
         await app._dispatch_reactor_event(ClientConnected(BACK, 2))
         app._roles[BACK] = ROBOT
         # The new connection never got step 0's chunk and does not answer it.
-        _capture(app, 1)
+        _capture(app, 1, BACK)
         await _until(lambda: len(steps) == 2)
 
     assert app.seen[1].capture_time_us == _stamp(1)
