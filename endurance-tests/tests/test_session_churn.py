@@ -6,11 +6,12 @@ import urllib.error
 from collections.abc import Mapping
 
 from endurance.churn import CycleOutcome, Released, run_cycles
-from endurance.harness import CLOSE_TIMEOUT_S, RuntimeProcess, V1Client, gray_frame
+from endurance.harness import CLOSE_TIMEOUT_S, RuntimeProcess, StreamingV1Client, gray_frame
 
 DESCRIPTION = (
     "Each cycle starts a session under a fresh id, a v1 client joins and streams a "
-    "webcam both ways until 60 frames come back, and the session is stopped. The stop "
+    "webcam both ways until 60 frames come back, sending a short audio stream on the "
+    "data channel once a second, and the session is stopped. The stop "
     "rotates: a plain stop, the client leaving first and the orphaned session stopped "
     "after, a stop with a close reason, and a moderated stop, each of the last two "
     "owing the client its notice before the connection closes. The runtime is read "
@@ -36,7 +37,7 @@ async def test_session_churn(runtime: RuntimeProcess) -> None:
     async def cycle(n: int) -> CycleOutcome:
         stop = STOPS[n % len(STOPS)]
         session = runtime.request("POST", "/start_session", {"session_id": f"endurance-{n}"})[1]
-        client = V1Client(runtime, session["session_id"])
+        client = StreamingV1Client(runtime, session["session_id"])
         failures: list[str] = []
         released: Released | None = None
         try:

@@ -202,6 +202,7 @@ async def test_a_stream_on_a_topic_no_track_takes_is_refused_once(
     (error,) = conn.errors()
     assert error.code == UNKNOWN_STREAM_TOPIC
     assert "elsewhere" in error.message
+    assert error.stream_id == "s"
     assert not error.HasField("track")
     assert pushed == []
 
@@ -275,4 +276,118 @@ async def test_a_client_that_disconnects_ends_its_open_stream(
 
     assert _metadata(pushed[-1][1]) == {"stream_id": "open", "ended": True}
     assert runner._input_streams is not None
+    assert runner._input_streams.open_count == 0
+
+
+@pytest.mark.parametrize(
+    ("attributes", "reason"),
+    [
+        ({"sample_rate": "1000"}, "out of range"),
+        ({"num_channels": "9"}, "out of range"),
+        ({"sample_rate": "fast"}, "out of range"),
+    ],
+)
+async def test_a_stream_in_an_unusable_format_is_refused(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch, attributes: dict[str, str], reason: str
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    runner.start_session({})
+    conn = V1Connection(1001)
+    runner.connection_opened(conn)
+
+    await _send(runner, conn, _chunk("bad", 240, topic=TOPIC, attributes=attributes, end=True))
+
+    (error,) = conn.errors()
+    assert (error.code, error.track, error.stream_id) == (STREAM_REFUSED, "agent_audio", "bad")
+    assert reason in error.message
+    assert pushed == []
+
+
+async def test_a_second_stream_with_an_open_id_is_refused_and_the_first_goes_on(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    runner.start_session({})
+    conn = V1Connection(1001)
+    runner.connection_opened(conn)
+
+    await _send(
+        runner,
+        conn,
+        _chunk("reply", 240, topic=TOPIC),
+        _chunk("reply", 240, topic=TOPIC),
+        _chunk("reply", 240, end=True),
+    )
+
+    (error,) = conn.errors()
+    assert (error.code, error.stream_id) == (STREAM_REFUSED, "reply")
+    assert "already open" in error.message
+    assert [frame.data.shape for _, frame in pushed] == [(1, 240), (1, 240), (1, 0)]
+
+
+async def test_a_stream_past_the_open_bound_is_refused(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    runner.start_session({})
+    conn = V1Connection(1001)
+    runner.connection_opened(conn)
+
+    await _send(runner, conn, *(_chunk(f"s{i}", 0, topic=TOPIC) for i in range(5)))
+
+    (error,) = conn.errors()
+    assert (error.code, error.stream_id) == (STREAM_REFUSED, "s4")
+    assert "already open on the topic" in error.message
+    assert pushed == []
+
+
+async def test_a_new_handle_on_the_same_connection_id_ends_the_old_wires_streams(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    runner.start_session({})
+    first = V1Connection(1001)
+    runner.connection_opened(first)
+    await _send(runner, first, _chunk("reply", 240, topic=TOPIC))
+
+    again = V1Connection(1001)
+    runner.connection_opened(again)
+    await _send(runner, again, _chunk("reply", 240, topic=TOPIC, end=True))
+
+    assert again.errors() == []
+    ended = [_metadata(frame) for _, frame in pushed if frame.data.size == 0]
+    assert ended == [{"stream_id": "reply", "ended": True}] * 2
+
+
+async def test_giving_up_the_track_ends_the_streams_sent_to_it(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    runner.start_session({})
+    holder, other = V1Connection(1001), V1Connection(1002)
+    runner.connection_opened(holder)
+    runner.connection_opened(other)
+    await _send(runner, holder, _chunk("a", 240, topic=TOPIC))
+
+    runner.unpublish_track(holder.id, "agent_audio")
+    await _send(runner, other, _chunk("b", 240, topic=TOPIC, end=True))
+
+    assert _metadata(pushed[1][1]) == {"stream_id": "a", "ended": True}
+    assert other.errors() == []
+    assert _metadata(pushed[-1][1]) == {"stream_id": "b", "ended": True}
+
+
+async def test_the_end_of_the_session_ends_every_open_stream(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner.start_session({})
+    conn = V1Connection(1001)
+    runner.connection_opened(conn)
+    await _send(runner, conn, _chunk("open", 240, topic=TOPIC))
+    assert runner._input_streams is not None
+    assert runner._input_streams.open_count == 1
+
+    runner.stop_session()
+    await runner._drain_teardown()
+
     assert runner._input_streams.open_count == 0

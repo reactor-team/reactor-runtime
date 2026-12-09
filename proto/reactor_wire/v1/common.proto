@@ -19,4 +19,7 @@ message Error {
   // The track the failure is about, for a failure that has one, such as
   // input_decode_failed. Unset otherwise.
   optional string track = 3;
+  // The stream the failure is about, for a refused stream: the stream_id of
+  // its StreamChunk messages. Unset otherwise.
+  optional string stream_id = 4;
 }

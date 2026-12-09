@@ -323,3 +323,25 @@ def test_main_rejects_the_version_before_it_reads_the_model(
     # produce the version error rather than the missing-manifest one.
     with pytest.raises(SystemExit, match="is not a release tag"):
         main()
+
+
+def _with_streams_block(model_dir: Path, block: str) -> None:
+    manifest = model_dir / "reactor.yaml"
+    manifest.write_text(manifest.read_text() + "  streams:" + block)
+
+
+@pytest.mark.parametrize(
+    ("block", "reason"),
+    [
+        ("\n    lk.audio_stream: nothing\n", "input track 'nothing'"),
+        (" [lk.audio_stream]\n", "must map non-empty stream topics"),
+    ],
+)
+def test_main_reports_a_streams_block_that_does_not_fit_the_model(
+    model_dir: Path, monkeypatch: pytest.MonkeyPatch, block: str, reason: str
+) -> None:
+    _with_streams_block(model_dir, block)
+    monkeypatch.setattr(sys, "argv", ["schema", "--path", str(model_dir)])
+
+    with pytest.raises(SystemExit, match=reason):
+        main()

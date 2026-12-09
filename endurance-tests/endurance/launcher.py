@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import dataclasses
 import gc
 import sys
 import threading
@@ -21,11 +22,12 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import yaml
 from fastapi import FastAPI
 
 import reactor_runtime.http.server as http_server
 from reactor_runtime import serve
-from reactor_runtime.core import ConnId, Health
+from reactor_runtime.core import ConnId, Health, RuntimeConfig
 from reactor_runtime.core.local_file import OwnedLocalFile
 from reactor_runtime.metrics import RuntimeMetrics
 from reactor_runtime.runner import Runner
@@ -252,7 +254,7 @@ def _step_requests(runner: Runner) -> int:
 
 def _input_streams(runner: Runner) -> int:
     """Count the streams clients sent on the data channel that the runner still holds open."""
-    streams = runner._input_streams
+    streams = getattr(runner, "_input_streams", None)
     return streams.open_count if streams is not None else 0
 
 
@@ -379,6 +381,30 @@ def build_app(
     return app
 
 
+def _install_streams_for_older_runtimes() -> None:
+    """Map the manifest's ``runtime.streams`` topics for LiveKit on a runtime that predates them.
+
+    A runtime from before the block ignores it, so the room churn's mic stream
+    would reach a topic nothing maps. On such a runtime the topics are added to
+    ``runtime.livekit.media_inputs``, where it reads byte stream topics.
+    """
+    if any(field.name == "streams" for field in dataclasses.fields(RuntimeConfig)):
+        return
+    apply_env = serve._apply_env
+
+    def with_streams(cfg: RuntimeConfig) -> RuntimeConfig:
+        cfg = apply_env(cfg)
+        document = yaml.safe_load((Path.cwd() / "reactor.yaml").read_text()) or {}
+        streams = (document.get("runtime") or {}).get("streams") or {}
+        media_inputs = {**cfg.livekit.media_inputs, **streams}
+        return dataclasses.replace(
+            cfg, livekit=dataclasses.replace(cfg.livekit, media_inputs=media_inputs)
+        )
+
+    # Swapping in the wrapper is the point; ty refuses any assignment to a module function.
+    serve._apply_env = with_streams  # ty: ignore[invalid-assignment]
+
+
 def main() -> None:
     """Install the probe and the pacer check, then run the runtime."""
     # examples/echo, which the tracked model subclasses, and the tracked model,
@@ -390,6 +416,7 @@ def main() -> None:
     _install_pacer_check()
     _install_command_count()
     _install_local_file_count()
+    _install_streams_for_older_runtimes()
     serve.main()
 
 

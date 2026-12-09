@@ -286,6 +286,12 @@ class InputStreams:
             if stream.conn_id == conn_id:
                 self._end(topic, stream)
 
+    def end_track(self, conn_id: ConnId, track: str) -> None:
+        """End every stream a client has open on *track*, when it gives the track up."""
+        for topic, stream in self._streams():
+            if stream.conn_id == conn_id and stream.track == track:
+                self._end(topic, stream)
+
     def close(self) -> None:
         """End every open stream."""
         for topic, stream in self._streams():

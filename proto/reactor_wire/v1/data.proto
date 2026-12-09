@@ -31,9 +31,10 @@ message DataClientMessage {
 // does not.
 //
 // A stream the runtime refuses is answered with one Error notification on the
-// data channel: unknown_stream_topic for a topic no input track takes, and
-// stream_refused for any other reason, naming the track. Its later chunks are
-// dropped. A stream still open when its client disconnects ends then.
+// data channel, naming the stream: unknown_stream_topic for a topic no input
+// track takes, and stream_refused for any other reason, naming the track too.
+// Its later chunks are dropped. A stream still open ends when its client
+// disconnects or gives up the track, and when the session ends.
 message StreamChunk {
   // Names the stream among the streams its client has open.
   string stream_id = 1;
@@ -49,9 +50,10 @@ message StreamChunk {
   bool end = 5;
 }
 
-// Data channel, runtime to client. Carries the model's own emitted messages
-// and, in a stepped session, the step results and the input_decode_failed
-// notifications of pushed frames.
+// Data channel, runtime to client. Carries the model's own emitted messages,
+// the unknown_stream_topic and stream_refused notifications of refused
+// streams and, in a stepped session, the step results and the
+// input_decode_failed notifications of pushed frames.
 message DataServerMessage {
   string request_id = 1;
   MessageKind kind = 2;

@@ -5,7 +5,7 @@ from typing import cast
 import pytest
 from fastapi.testclient import TestClient
 
-from reactor_runtime.core import ConnId, RuntimeConfig
+from reactor_runtime.core import ConnId, LiveKitConfig, RuntimeConfig
 from reactor_runtime.environment import log_level_from_env
 from reactor_runtime.http import HttpServer
 from reactor_runtime.metrics import RuntimeMetrics
@@ -124,6 +124,22 @@ def test_assemble_serves_livekit_beside_webrtc_when_the_extra_is_installed() -> 
         {"protocol": "livekit", "version": "1.0"},
     ]
     assert "/sessions/{sid}/transport/livekit/connections" in paths
+
+
+def test_assemble_hands_livekit_the_stream_topics_beside_its_own_media_inputs() -> None:
+    from reactor_runtime.transport.livekit.router import LiveKitRouter
+
+    cfg = RuntimeConfig(
+        model_ref="fake:Model",
+        livekit=LiveKitConfig(media_inputs={"lk.legacy": "mic"}),
+        streams={"speech.in": "agent_audio"},
+    )
+
+    transports = _assemble(cfg, peer_factory=_UNUSED)._components["transports"]
+
+    assert isinstance(transports, Transports)
+    [livekit] = [r for r in transports._routers if isinstance(r, LiveKitRouter)]
+    assert dict(livekit._config.media_inputs) == {"lk.legacy": "mic", "speech.in": "agent_audio"}
 
 
 def test_assemble_serves_webrtc_alone_without_the_livekit_extra(

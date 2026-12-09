@@ -75,8 +75,9 @@ def load_config(manifest: Path) -> RuntimeConfig:
     model, ``model.name`` is the name it is published under, the
     ``runtime.recording`` block configures the recorder, the
     ``runtime.step_results`` block configures step results, the
-    ``runtime.livekit`` block configures room sessions, the ``runtime.webrtc``
-    block sizes WebRTC messages, and the
+    ``runtime.livekit`` block configures room sessions, the ``runtime.streams``
+    block maps stream topics to the audio input tracks they feed over every
+    transport, the ``runtime.webrtc`` block sizes WebRTC messages, and the
     ``runtime.model_server`` block with ``model.resources.sessions.shared_memory``
     configures a model split in two; the rest of the manifest, the rest of
     ``model.resources`` included, describes the model to the platform and is
@@ -90,15 +91,18 @@ def load_config(manifest: Path) -> RuntimeConfig:
         A configuration naming the model the manifest points at, the name it
         publishes under, the path to its config file when present, the
         recorder's settings, the step-results settings, the room settings, the
-        largest WebRTC message, and a split model's model server and
-        shared-memory settings.
+        stream topics and the tracks they feed, the largest WebRTC message, and
+        a split model's model server and shared-memory settings.
 
     Raises:
         SystemExit: If the manifest is not valid YAML, is not a mapping, or
             carries no ``runtime.import``.
         ValueError: If a block the runtime refuses to guess about has the
             wrong shape: a ``step_results.queue`` below 1, a malformed
-            ``livekit`` block, a malformed ``webrtc`` block, a malformed
+            ``livekit`` block, a malformed ``streams`` block or one that lists a
+            topic ``livekit.media_inputs`` lists too (a
+            :class:`~reactor_runtime.core.StreamsBlockError`), a malformed
+            ``webrtc`` block, a malformed
             ``model_server`` block, or a malformed
             ``model.resources.sessions.shared_memory`` block, or a
             ``model.resources`` that sets both ``sessions`` and its former

@@ -655,6 +655,8 @@ class Runner(ServiceComponent, ConnectionSink):
             return False
         # A new handle on a known id is a new wire: its streams start over.
         self._steps.connection_closed(conn.id)
+        if self._input_streams is not None:
+            self._input_streams.end_from(conn.id)
         self._connections.register(conn)
         if self._media_depth is not None:
             conn.set_media_depth(self._media_depth)
@@ -836,7 +838,9 @@ class Runner(ServiceComponent, ConnectionSink):
         logger.debug("refused a client's stream", code=code, reason=reason, conn_id=chunk.conn_id)
         message = data_pb2.DataServerMessage(
             kind=common_pb2.MessageKind.MESSAGE_KIND_NOTIFICATION,
-            error=common_pb2.Error(code=code, message=reason, track=track),
+            error=common_pb2.Error(
+                code=code, message=reason, track=track, stream_id=chunk.stream_id
+            ),
         )
         self._connections.send_response(
             chunk.conn_id, lambda version: self._codec_for(version).encode(message)
@@ -882,7 +886,9 @@ class Runner(ServiceComponent, ConnectionSink):
         return self._connections.publish_track(conn_id, name)
 
     def unpublish_track(self, conn_id: ConnId, name: str) -> None:
-        """Release an inbound track a connection had claimed."""
+        """Release an inbound track a connection had claimed, ending the streams it sent to it."""
+        if self._input_streams is not None:
+            self._input_streams.end_track(conn_id, name)
         self._connections.unpublish_track(conn_id, name)
 
     def file_uploaded(self, conn_id: ConnId, upload_id: str) -> None:
@@ -2300,6 +2306,7 @@ class Runner(ServiceComponent, ConnectionSink):
                 self._spawn_teardown(asyncio.to_thread(self._recorder.stop))
                 self._spawn_teardown(self._connections.close_all())
                 self._steps.connections_closed()
+                self._close_input_streams()
             # The event decides the exit status, so a move's detail only says
             # what happened. An eviction for an error is a model loop that
             # crashed, and the process exits as a failure. Any other end exits
@@ -2627,6 +2634,12 @@ class Runner(ServiceComponent, ConnectionSink):
             )
         finally:
             self._steps.connections_closed()
+            self._close_input_streams()
+
+    def _close_input_streams(self) -> None:
+        """End every stream the session's clients still have open, as its connections close."""
+        if self._input_streams is not None:
+            self._input_streams.close()
 
     async def _finish_recording(self) -> None:
         """Stop the recorder off the loop, logging a failure instead of raising it.
