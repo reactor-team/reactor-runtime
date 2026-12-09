@@ -136,6 +136,7 @@ def test_exact_metrics_cover_every_count() -> None:
         "live_step_encoders",
         "live_local_files",
         "live_recorder_threads",
+        "live_input_streams",
         "tasks",
         "child_processes",
     ]

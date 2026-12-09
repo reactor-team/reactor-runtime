@@ -116,7 +116,8 @@ class InboundPush:
     """Frames a client pushed to the model's input tracks outside any step.
 
     Attributes:
-        tracks: The frames for each input track, still encoded.
+        tracks: The frames for each input track, still encoded. An entry that
+            sets ``stream_id`` belongs to a stream.
         conn_id: The connection that pushed them.
         pictures: The picture the transport decoded each encoded frame to, by
             ``(entry, position)`` in *tracks*. An encoded frame with no picture

@@ -110,6 +110,40 @@ message TrackFrames {
   // second for audio. A step's video rate is that step's own and can differ
   // between steps. Zero when the sender does not say.
   double rate = 4;
+  // Experimental: may change in a minor release. Client to runtime, in a
+  // PushFrames only; the runtime sets neither field on its own frames.
+  //
+  // Marks these frames as part of a stream: a run of frames to one input
+  // track with a start and an end, such as one utterance of speech, sent as
+  // fast as the client has it. Every input track takes streams, in a
+  // streamed session and in a stepped one, and the session descriptor marks
+  // each input track with "streams": true to say so. A stream starts with
+  // the first push that names its id, which a client keeps unique among its
+  // open streams, and its format is set by that push: the rate above, or the
+  // track's when it is zero. A stream ends with the push that sets
+  // stream_end, which may carry no frames, or when its client disconnects.
+  // Up to four streams can be open on a track at once, each to its own end.
+  //
+  // The model reads a stream as it reads a LiveKit byte stream. Audio is
+  // mixed to mono, resampled to the track's rate and cut into 10 ms frames;
+  // each frame's metadata is the JSON {"stream_id": ..., "attributes":
+  // {"sample_rate": ..., "num_channels": ...}}, and after the last one comes
+  // a frame with no samples, shaped (1, 0), whose metadata is {"stream_id":
+  // ..., "ended": true}. Video frames keep their own capture time, take the
+  // stream's metadata in place of their own, and end with an empty
+  // (0, 0, 3) frame carrying the same end metadata. In a stepped session the
+  // frames take their place in the connection's order like any pushed frame,
+  // so a step reads exactly the part of a stream pushed before it.
+  //
+  // A stream the runtime cannot take is refused with one Error notification,
+  // code stream_refused, naming the track and the stream_id, and its later
+  // frames are dropped: a track the model does not take, frames of another
+  // kind than the track's, a rate out of range, a fifth open stream on the
+  // track, or a track another client holds. A RequestStep refuses
+  // media_input that names a stream.
+  optional string stream_id = 5;
+  // These are the stream's last frames. Ignored without stream_id.
+  bool stream_end = 6;
 }
 
 // Request to run one step of a stepped session. Every field is optional: an
@@ -145,18 +179,23 @@ message RequestStep {
   // request (see FrameEncoding). The runtime decodes them before it checks
   // anything else, so a request it refuses for another reason still moves the
   // stream on. A frame it cannot decode refuses the request with the code
-  // input_decode_failed (see FrameEncoding).
+  // input_decode_failed (see FrameEncoding). An entry that sets stream_id is
+  // refused: a stream's frames travel in PushFrames.
   repeated TrackFrames media_input = 3;
 }
 
 // Frames for the model's input tracks, sent as the client has them, apart from
-// any step. A client sends one only on a connection whose answer repeats the
-// a=x-reactor-encoded-step-frames attribute (see FrameEncoding): a runtime
-// that does not repeat it need not handle PushFrames, and may drop them
-// without a word. Fire-and-forget: the runtime sends no response and never
-// refuses one. It handles a PushFrames in the channel's order with the commands and
-// the step requests, so its frames are written before any RequestStep sent
-// after it runs.
+// any step. Frames that are not part of a stream (see TrackFrames.stream_id)
+// are taken in a stepped session only, and a client sends them only on a
+// connection whose answer repeats the a=x-reactor-encoded-step-frames
+// attribute (see FrameEncoding): a runtime that does not repeat it need not
+// handle them, and may drop them without a word. A stream's frames are taken
+// in any session by a runtime whose session descriptor marks the track with
+// "streams": true, whatever the answer says. Fire-and-forget: the runtime
+// sends no response and never refuses one, except a stream it cannot take. It
+// handles a PushFrames in the channel's order with the commands and the step
+// requests, so its frames are written before any RequestStep sent after it
+// runs.
 //
 // The runtime decodes every encoded frame as it arrives, even one the model
 // does not read, so the track's stream stays whole (see FrameEncoding). A
