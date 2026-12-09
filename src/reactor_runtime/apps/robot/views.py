@@ -11,6 +11,12 @@ schema like any other track, and a client resumes it to watch it.
 
 Each view plays out at its camera's own rate, as :class:`ViewPacing`
 measures it from the interval between the camera's frames.
+
+Each frame a view emits carries the ``capture_time_us`` the robot stamped it
+with in its frame metadata, ``{"capture_time_us": 1712345678901}``, so a
+client watching the view reads which capture each frame shows from the frame
+itself, whatever frames were dropped before it arrived. A frame that reached
+the view without a stamp carries no metadata.
 """
 
 from __future__ import annotations
@@ -19,13 +25,16 @@ from collections.abc import Collection, Iterable, Mapping
 from types import MappingProxyType
 from typing import Any
 
-from reactor_runtime.interface.tracks import OUTPUT_REGISTRY, Output, Video
+from reactor_runtime.interface.tracks import OUTPUT_REGISTRY, Output, TrackPayload, Video
 
 VIEW_SUFFIX = "_view"
 """What a camera's name ends with to name its view."""
 
 MAX_VIEW_INTERVAL_S = 1.0
 """The longest interval between two frames of a camera that sets its view's rate, in seconds."""
+
+VIEW_STAMP_KEY = "capture_time_us"
+"""The key of the capture stamp in the metadata of each view frame."""
 
 _VIEW_MARK = "__robot_view__"
 """Set on each generated view class, so a class redefined later may replace its own views."""
@@ -36,15 +45,23 @@ def view_name(camera: str) -> str:
     return f"{camera}{VIEW_SUFFIX}"
 
 
-def view_output(view: type[Output], camera: str, frame: Any) -> Output:
+def view_output(
+    view: type[Output], camera: str, frame: Any, capture_time_us: int | None = None
+) -> Output:
     """Return *frame* of *camera* as an instance of its view's output class.
 
     Args:
         view: The view's output class, as :func:`declare_views` returned it.
         camera: The camera the frame came from.
         frame: The frame, an ``(H, W, 3)`` ``uint8`` RGB array.
+        capture_time_us: The frame's capture stamp, sent in its metadata as
+            ``{"capture_time_us": ...}``; ``None`` sends the frame without
+            metadata.
     """
-    return view(**{view_name(camera): frame})
+    if capture_time_us is None:
+        return view(**{view_name(camera): frame})
+    payload = TrackPayload(frame, metadata={VIEW_STAMP_KEY: capture_time_us})
+    return view(**{view_name(camera): payload})
 
 
 class ViewPacing:

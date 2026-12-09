@@ -12,7 +12,7 @@ import pytest
 
 from reactor_runtime import Audio, MediaInput, Output, Video
 from reactor_runtime.apps.robot import ReactorRobotApp
-from reactor_runtime.apps.robot.views import view_name
+from reactor_runtime.apps.robot.views import view_name, view_output
 from reactor_runtime.core.values import TrackDirection, TrackKind
 from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.interface.model.schema import track_schema
@@ -260,3 +260,18 @@ def test_a_view_output_carries_one_frame_of_its_camera() -> None:
     assert vars(view(wrist_view=frame))["wrist_view"] is frame
     with pytest.raises(TypeError, match="expects payloads for"):
         view(scene_view=frame)
+
+
+def test_a_view_output_sends_the_capture_stamp_in_the_frame_metadata() -> None:
+    class Policy(ReactorRobotApp):
+        media: Cameras
+
+    view = Policy.view_outputs()["wrist"]
+    frame = object()
+
+    stamped = view_output(view, "wrist", frame, 1_712_345_678_901)
+    assert vars(stamped)["wrist_view"] is frame
+    assert stamped.__metadata__ == {"wrist_view": {"capture_time_us": 1_712_345_678_901}}
+    unstamped = view_output(view, "wrist", frame)
+    assert vars(unstamped)["wrist_view"] is frame
+    assert unstamped.__metadata__ == {}
