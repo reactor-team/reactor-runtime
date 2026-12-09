@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast, get_type_hints
 
 import numpy.typing as npt
 
+from reactor_runtime.core.fields import own_annotations
 from reactor_runtime.core.local_file import LocalFile, OwnedLocalFile, adopt_files, discard_files
 from reactor_runtime.core.model import Command, ReactorEvent
 from reactor_runtime.core.values import (
@@ -378,12 +379,46 @@ class ReactorCore:
     output: OutputStream
     """The model's handle onto its outbound media stream."""
 
+    # Set in __init__, and declared here so that a subclass naming one of them
+    # in its class body is refused like any other private name of the runtime.
+    _loop: asyncio.AbstractEventLoop
+    _thread: threading.Thread | None
+    _loop_task: asyncio.Task[None] | None
+    _inbound_q: asyncio.Queue[Inbound] | None
+    _queued_push: tuple[PushEnvelope, dict[str, deque[FrameSource]]] | None
+    _out_broadcast: BroadcastSink | None
+    _out_addressed: AddressedSink | None
+    _out_media: MediaSink | None
+    _out_step: StepSink | None
+    _out_command_timing: CommandTimingSink | None
+    _out_frame_timing: FrameTimingSink | None
+    _out_step_refusal: StepRefusalSink | None
+    _sessions_started: int
+    _last_emit_fps: float | None
+    _media_ops: MediaOps | None
+    _on_failure: FailureSink | None
+    _crash: BaseException | None
+    _crash_closed: bool
+    _crash_lock: threading.Lock
+    _input_buffers: dict[str, InputBuffer]
+
     def __init_subclass__(cls, **kwargs: object) -> None:
-        """Refuse a subclass that overrides a method the runtime owns.
+        """Refuse a subclass that replaces a method or a private name the runtime owns.
+
+        The runtime calls its private methods and reads its private attributes
+        by name, so a subclass that defines one of them, even as an unrelated
+        helper, breaks the runtime with no error of its own: a ``_fail`` helper,
+        for example, stops command dispatch at the first refused command. A
+        private name is one with a single leading underscore, defined or
+        annotated in the body of a runtime class. Classes inside the
+        ``reactor_runtime`` package, such as the applications built on
+        :class:`ReactorApp`, may override the hooks meant for them.
 
         Raises:
             TypeError: The subclass defines ``crash``, or inherits one other than the
-                runtime's (from a mixin before the runtime's base).
+                runtime's (from a mixin before the runtime's base); or the subclass,
+                or a class before the runtime's in its bases, defines a private
+                name a runtime class defines.
         """
         super().__init_subclass__(**kwargs)
         if getattr(cls, "crash", None) is not ReactorCore.crash:
@@ -392,42 +427,43 @@ class ReactorCore:
                 'the method another name, and use @event(name="crash") if clients send a '
                 "command called crash"
             )
+        _refuse_replaced_private_names(cls)
 
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
-        self._thread: threading.Thread | None = None
-        self._loop_task: asyncio.Task[None] | None = None
+        self._thread = None
+        self._loop_task = None
 
-        self._inbound_q: asyncio.Queue[Inbound] | None = None
+        self._inbound_q = None
         # The push last put on the inbound queue, and its frames by track, until
         # the queue takes it or anything else is put behind it. Kept on the
         # model loop only.
-        self._queued_push: tuple[PushEnvelope, dict[str, deque[FrameSource]]] | None = None
+        self._queued_push = None
 
-        self._out_broadcast: BroadcastSink | None = None
-        self._out_addressed: AddressedSink | None = None
-        self._out_media: MediaSink | None = None
-        self._out_step: StepSink | None = None
-        self._out_command_timing: CommandTimingSink | None = None
-        self._out_frame_timing: FrameTimingSink | None = None
-        self._out_step_refusal: StepRefusalSink | None = None
+        self._out_broadcast = None
+        self._out_addressed = None
+        self._out_media = None
+        self._out_step = None
+        self._out_command_timing = None
+        self._out_frame_timing = None
+        self._out_step_refusal = None
         # How many session starts the model has received, kept by the
         # subclass's dispatcher. A step report carries it, so the runtime can
         # set apart a late report from a session that has ended.
         self._sessions_started = 0
         # The rate the last emission played at, which a step reported through
         # complete_step() is saved at.
-        self._last_emit_fps: float | None = None
-        self._media_ops: MediaOps | None = None
-        self._on_failure: FailureSink | None = None
-        self._crash: BaseException | None = None
+        self._last_emit_fps = None
+        self._media_ops = None
+        self._on_failure = None
+        self._crash = None
         # Set with the lifecycle's last read of _crash: a crash() after it
         # changes nothing, as its docstring says.
         self._crash_closed = False
         self._crash_lock = threading.Lock()
         self.output = OutputStream(self)
 
-        self._input_buffers: dict[str, InputBuffer] = {}
+        self._input_buffers = {}
         self._wire_input_buffers()
 
     # -- author hooks ---------------------------------------------------------
@@ -960,6 +996,47 @@ class ReactorCore:
             if isinstance(hint, type) and issubclass(hint, base) and hint is not base:
                 return attr_name, hint
         return None
+
+
+def _is_runtime_class(cls: type) -> bool:
+    """Return whether *cls* is defined inside the ``reactor_runtime`` package."""
+    module = cls.__module__
+    return module == "reactor_runtime" or module.startswith("reactor_runtime.")
+
+
+def _private_names(cls: type) -> set[str]:
+    """The private names *cls* defines or annotates in its own body, dunders excluded."""
+    names = set(vars(cls)) | set(own_annotations(cls))
+    return {
+        name
+        for name in names
+        if name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+    }
+
+
+def _refuse_replaced_private_names(cls: type) -> None:
+    """Raise when a class outside the runtime takes the place of a runtime private name.
+
+    For each private name a runtime class in the bases of *cls* defines, the
+    class that supplies it to *cls* (the first in its MRO to define it) must be
+    a runtime class. Classes inside the runtime package are not checked.
+    """
+    if _is_runtime_class(cls):
+        return
+    mro = cls.__mro__
+    defined = {klass: _private_names(klass) for klass in mro}
+    checked: set[str] = set()
+    for base in mro:
+        if not _is_runtime_class(base):
+            continue
+        for name in sorted(defined[base] - checked):
+            checked.add(name)
+            owner = next(klass for klass in mro if name in defined[klass])
+            if not _is_runtime_class(owner):
+                raise TypeError(
+                    f"{owner.__name__}.{name} replaces {base.__name__}.{name}, which "
+                    "the runtime uses internally; give it another name"
+                )
 
 
 def _discard_taken_files(copying: asyncio.Future[dict[str, bytes | OwnedLocalFile]]) -> None:

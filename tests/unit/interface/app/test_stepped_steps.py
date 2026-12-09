@@ -378,6 +378,9 @@ async def test_a_model_failure_in_a_requested_step_ends_the_loop() -> None:
 class OwnStreamedLoop(Stepper):
     """Replaces the streamed half of the loop and keeps the step on request."""
 
+    # Only a class inside the runtime package may override _run_streamed.
+    __module__ = "reactor_runtime.tests"
+
     def __init__(self) -> None:
         super().__init__()
         self.streamed_turns = 0

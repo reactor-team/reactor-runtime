@@ -8,7 +8,15 @@ from typing import Any
 import numpy as np
 import pytest
 
-from reactor_runtime import Audio, MediaInput, ModelMessage, Output, TrackPayload, Video
+from reactor_runtime import (
+    Audio,
+    MediaInput,
+    ModelMessage,
+    Output,
+    ReactorApp,
+    TrackPayload,
+    Video,
+)
 from reactor_runtime.core import Command, MediaChunk, SessionStarted
 from reactor_runtime.core.values import ConnId, InputFrame, TrackDirection
 from reactor_runtime.interface.internal.reactor_core import (
@@ -475,6 +483,69 @@ def test_a_subclass_cannot_take_crash_from_a_mixin() -> None:
 
         class Mixed(Mixin, OutputOnlyCore):
             pass
+
+
+def test_a_subclass_cannot_define_a_private_method_of_the_runtime() -> None:
+    with pytest.raises(TypeError, match=r"Helper\._fail replaces ReactorApp\._fail"):
+
+        class Helper(ReactorApp):
+            def _fail(self, envelope: Any, failure: Any) -> None:
+                pass
+
+
+def test_a_subclass_cannot_define_a_private_attribute_of_the_runtime() -> None:
+    with pytest.raises(TypeError, match=r"Looped\._loop replaces ReactorCore\._loop"):
+
+        class Looped(OutputOnlyCore):
+            _loop = None
+
+
+def test_a_subclass_cannot_annotate_a_private_attribute_of_the_runtime() -> None:
+    with pytest.raises(TypeError, match=r"Threaded\._thread replaces ReactorCore\._thread"):
+
+        class Threaded(OutputOnlyCore):
+            _thread: int
+
+
+def test_a_subclass_cannot_take_a_private_name_from_a_mixin() -> None:
+    class Mixin:
+        def _reply(self) -> None:
+            pass
+
+    with pytest.raises(TypeError, match=r"Mixin\._reply replaces ReactorApp\._reply"):
+
+        class Mixed(Mixin, ReactorApp):
+            pass
+
+
+def test_a_subclass_may_define_private_names_the_runtime_does_not_use() -> None:
+    class Own(ReactorApp):
+        _render_count = 0
+
+        def _render(self) -> None:
+            pass
+
+        def __scratch(self) -> None:
+            pass
+
+    assert Own._render_count == 0
+
+
+def test_a_class_inside_the_runtime_may_override_its_hooks() -> None:
+    class RuntimeApp(ReactorApp):
+        __module__ = "reactor_runtime.apps.example"
+
+        _queue_depth = 4
+
+        async def _run_streamed(self) -> None:
+            pass
+
+    assert RuntimeApp._queue_depth == 4
+
+    with pytest.raises(TypeError, match=r"Author\._queue_depth replaces RuntimeApp\._queue_depth"):
+
+        class Author(RuntimeApp):
+            _queue_depth = 8
 
 
 class _CrashAfterTheLastRead:
