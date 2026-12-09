@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -23,6 +24,8 @@ from reactor_runtime.interface.internal.reactor_core import (
     CommandEnvelope,
     MediaOps,
     ReactorCore,
+    _is_runtime_class,
+    _private_names,
 )
 
 
@@ -546,6 +549,32 @@ def test_a_class_inside_the_runtime_may_override_its_hooks() -> None:
 
         class Author(RuntimeApp):
             _queue_depth = 8
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 14), reason="before 3.14 a class evaluates its annotations when defined"
+)
+def test_the_check_reads_annotation_names_without_resolving_them() -> None:
+    # Defers its annotations, as every class does from 3.14 without a
+    # `from __future__ import annotations`: the name is never resolved.
+    class Forward(ReactorApp):
+        helper: NotDefinedAnywhere  # noqa: F821  # ty: ignore[unresolved-reference]
+
+    assert Forward.__name__ == "Forward"
+
+
+def test_every_private_attribute_the_runtime_sets_is_declared_on_its_class() -> None:
+    class App(ReactorApp):
+        pass
+
+    app = App()
+    app._on_loop_ready()
+
+    actual = {name for name in vars(app) if name.startswith("_")}
+    declared = set().union(
+        *(_private_names(base) for base in type(app).__mro__ if _is_runtime_class(base))
+    )
+    assert actual - declared == set()
 
 
 class _CrashAfterTheLastRead:

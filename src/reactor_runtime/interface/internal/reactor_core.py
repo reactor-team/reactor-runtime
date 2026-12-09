@@ -1006,7 +1006,7 @@ def _is_runtime_class(cls: type) -> bool:
 
 def _private_names(cls: type) -> set[str]:
     """The private names *cls* defines or annotates in its own body, dunders excluded."""
-    names = set(vars(cls)) | set(own_annotations(cls))
+    names = set(vars(cls)) | set(own_annotations(cls, evaluated=False))
     return {
         name
         for name in names

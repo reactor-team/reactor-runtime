@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import sys
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -123,7 +124,7 @@ def InputField(  # noqa: N802 — a capitalised factory reads as a type in field
     )
 
 
-def own_annotations(cls: type) -> dict[str, Any]:
+def own_annotations(cls: type, *, evaluated: bool = True) -> dict[str, Any]:
     """Return the annotations *cls* declares itself, none from its bases.
 
     Goes through :func:`inspect.get_annotations` rather than the class
@@ -131,7 +132,20 @@ def own_annotations(cls: type) -> dict[str, Any]:
     lazily, behind ``__annotate__``, and a direct dict read finds nothing; the
     accessor materialises them on every version. Inherited annotations are
     read from the bases' cached field records, never re-resolved.
+
+    Args:
+        cls: The class whose own annotations to read.
+        evaluated: Whether the values must be resolved. A caller that needs
+            only the names passes ``False``: from Python 3.14 the values then
+            come back as strings and the class's deferred annotations are not
+            run, so a forward reference or a name imported only for type
+            checking cannot raise ``NameError``. Before 3.14 a class evaluates
+            its annotations when it is defined, so both read the same.
     """
+    if not evaluated and sys.version_info >= (3, 14):
+        import annotationlib
+
+        return annotationlib.get_annotations(cls, format=annotationlib.Format.STRING)
     return inspect.get_annotations(cls)
 
 
