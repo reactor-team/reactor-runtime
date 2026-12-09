@@ -86,8 +86,7 @@ class FailingPolicy(ResultsPolicy):
 
 
 class NanPolicy(ResultsPolicy):
-    def generate(self, input: Observation, /) -> Actions:
-        return Actions([[0.0, 0.5]], dt_ms=10.0, names=["j0", "j1"], extra={"score": float("inf")})
+    """A policy whose step.json cannot be written (see :func:`_unsavable_step_json`)."""
 
 
 class FilingPolicy(ResultsPolicy):
@@ -107,8 +106,22 @@ class FilingPolicy(ResultsPolicy):
 class FilingNanPolicy(FilingPolicy):
     """Returns files under the class's names from a step whose step.json cannot be written."""
 
-    def generate(self, input: Observation, /) -> Actions:
-        return Actions([[0.0, 0.5]], dt_ms=10.0, names=["j0", "j1"], extra={"score": float("inf")})
+
+@pytest.fixture
+def _unsavable_step_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every step.json fail to encode, as a value JSON cannot hold would.
+
+    Actions refuse such a value in ``extra`` before the step is saved, so the
+    failure is forced where the record is encoded.
+    """
+    encode = robot_app.encode_json
+
+    def refuse_steps(record: Any) -> bytes:
+        if "chunk" in record:
+            raise ValueError("Out of range float values are not JSON compliant: inf")
+        return encode(record)
+
+    monkeypatch.setattr(robot_app, "encode_json", refuse_steps)
 
 
 @pytest.fixture(autouse=True)
@@ -164,7 +177,7 @@ async def _step(app: ReactorRobotApp, stamp: int) -> bool:
     shade = stamp // 1_000 % 256
     for camera, shape in (("scene", SCENE_SHAPE), ("wrist", WRIST_SHAPE)):
         frame = InputFrame(data=np.full(shape, shade, dtype=np.uint8), capture_time_us=stamp)
-        app._take_frame(camera, frame)
+        app._take_frame(camera, frame, None)
     app._observe(capture_time_us=stamp, state={"t": stamp, "grip": [0.1, 0.2]})
     return await app._policy_step(PolicyPacer(None))
 
@@ -249,6 +262,7 @@ async def test_a_failed_step_keeps_no_file() -> None:
     assert steps[0].files == {}
 
 
+@pytest.mark.usefixtures("_unsavable_step_json")
 async def test_a_step_json_cannot_hold_is_left_out_and_the_loop_goes_on() -> None:
     app, sent, steps = _ready(NanPolicy())
     await _live(app)
@@ -277,6 +291,7 @@ async def test_the_class_files_replace_a_returned_file_of_the_same_name() -> Non
     assert set(steps[0].files) == {"notes.txt", "step.json", "episode.json"}
 
 
+@pytest.mark.usefixtures("_unsavable_step_json")
 async def test_a_returned_file_under_a_class_name_is_dropped_when_the_class_cannot_build_it() -> (
     None
 ):
