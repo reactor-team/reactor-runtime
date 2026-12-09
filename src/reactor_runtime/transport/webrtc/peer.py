@@ -1310,20 +1310,20 @@ class WebRTCPeer:
                     ):
                         self.frame_stages.add(name, stage, ms * 1000.0)
             else:
-                samples = self._at_wire_rate(name, info, to_int16_mono(data.data))
-                self._enqueue_audio(name, samples, flushes)
+                self._enqueue_audio(name, to_int16_mono(data.data), flushes, rate=info.rate)
 
     def _at_wire_rate(
-        self, name: str, info: TrackInfo, samples: npt.NDArray[np.int16]
+        self, name: str, rate: float, samples: npt.NDArray[np.int16]
     ) -> npt.NDArray[np.int16]:
-        """Bring an outbound audio track's samples from its declared rate to 48 kHz.
+        """Bring an outbound audio track's samples from its declared *rate* to 48 kHz.
 
         The feeder hands libwebrtc 48 kHz frames whatever rate the track
         declares, so samples at any other rate are resampled first, by a
         converter kept per track so the stream stays continuous across
         bundles. A track that declares no rate is taken to be at 48 kHz.
+        Called under ``_audio_lock``, which a flush clears the converters under.
         """
-        rate = int(info.rate)
+        rate = int(rate)
         if rate <= 0 or rate == _AUDIO_SAMPLE_RATE:
             return samples
         converter = self._audio_converters.get(name)
@@ -1344,9 +1344,18 @@ class WebRTCPeer:
         return None
 
     def _enqueue_audio(
-        self, name: str, samples: npt.NDArray[np.int16], flushes: int | None = None
+        self,
+        name: str,
+        samples: npt.NDArray[np.int16],
+        flushes: int | None = None,
+        *,
+        rate: float = 0.0,
     ) -> None:
-        """Append mono samples to *name*'s outbound buffer, capping its depth.
+        """Append mono samples to *name*'s outbound buffer at 48 kHz, capping its depth.
+
+        Samples at another declared *rate* are resampled to 48 kHz first, under
+        the same lock and after the same checks as the buffer, so a bundle a
+        flush made stale leaves no state behind in the track's converter.
 
         Trimming an overfull buffer discards the oldest samples, which the wire
         can only express by pulling everything after them earlier. The count is
@@ -1365,6 +1374,7 @@ class WebRTCPeer:
                 return
             if self._stop_event.is_set():
                 return
+            samples = self._at_wire_rate(name, rate, samples)
             buf = self._audio_bufs.get(name, _EMPTY_AUDIO)
             buf = np.concatenate([buf, samples])
             overflow = buf.size - _AUDIO_BUFFER_MAX_SAMPLES
