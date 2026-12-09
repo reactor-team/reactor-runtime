@@ -28,6 +28,7 @@ from reactor_runtime.apps.robot.episodes import (
     START_EPISODE,
     EpisodeLifecycle,
 )
+from reactor_runtime.apps.robot.messages import EpisodeStarted
 from reactor_runtime.apps.robot.roles import OPERATOR, ROBOT
 from reactor_runtime.core.model import (
     ClientConnected,
@@ -332,7 +333,15 @@ async def test_the_commands_walk_every_transition(cls: type[Policy]) -> None:
     assert app.episode_phase() == "idle"
 
     assert _failures(replies) == []
-    assert [request for _, message, request in replies if message is None] == [
+    answered = [(request, message) for _, message, request in replies if request is not None]
+    # Each start is answered with the episode it started, every other command
+    # with a bodyless acknowledgement.
+    assert [
+        message.episode_id if isinstance(message, EpisodeStarted) else message
+        for request, message in answered
+        if request.startswith("start")
+    ] == [1, 2, 3]
+    assert [request for request, _ in answered] == [
         "start-1",
         "end-1",
         "reset-1",

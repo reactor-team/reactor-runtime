@@ -300,3 +300,26 @@ async def test_a_new_session_numbers_its_episodes_from_one_again() -> None:
         ("episode_started", 1),
     ]
     assert [(a.episode_id, a.episode_step) for a in _of(sent, ActionsMessage)] == [(1, 0)]
+
+
+async def test_start_episode_answers_its_sender_with_the_episode_it_started() -> None:
+    app, sent = _ready(EpisodePolicy())
+    replies: list[tuple[ConnId, Any, Any]] = []
+    app.bind_output(
+        broadcast=sent.append,
+        addressed=lambda conn, message, request: replies.append((conn, message, request)),
+        media=lambda chunk: None,
+        step=lambda step: None,
+    )
+    await _live(app, ARM, VIEWER)
+    await _send(app, VIEWER, "join", role=OPERATOR)
+    await _send(app, ARM, "start_episode")
+    await _send(app, ARM, "end_episode")
+    replies.clear()
+
+    await _send(app, VIEWER, "start_episode")
+
+    [(conn, reply, request_id)] = [r for r in replies if isinstance(r[1], EpisodeStarted)]
+    assert (conn, request_id) == (VIEWER, "r")
+    assert reply.episode_id == 2
+    assert _of(sent, EpisodeStarted)[-1] == reply

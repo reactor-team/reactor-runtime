@@ -15,7 +15,8 @@ it, so a robot can drop a chunk that does not belong to the episode it is in::
      "reason": "RuntimeError: CUDA out of memory"}}
 
 ``episode_started`` and ``episode_ended`` mark each boundary of an episode,
-to every connection::
+to every connection. The client whose ``start_episode`` started an episode
+also gets its ``episode_started`` as the command's reply::
 
     {"type": "episode_started", "data": {"episode_id": 2}}
     {"type": "episode_ended", "data": {"episode_id": 2, "reason": "end_episode",

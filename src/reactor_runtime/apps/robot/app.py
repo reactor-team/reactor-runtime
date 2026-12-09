@@ -286,7 +286,8 @@ class ReactorRobotApp(ReactorApp):
     Every connection hears each boundary: ``episode_started``
     (:class:`~reactor_runtime.apps.robot.messages.EpisodeStarted`) once the
     ``episode_started`` hook returned and before the episode's first
-    ``actions``, and ``episode_ended``
+    ``actions``, which the ``start_episode`` that started it also gets as its
+    reply, and ``episode_ended``
     (:class:`~reactor_runtime.apps.robot.messages.EpisodeEnded`) once the
     ``episode_ended`` hook returned, with what ended it as its ``reason``,
     the steps it ran and how long it lasted. Each observation names its
@@ -993,8 +994,12 @@ class ReactorRobotApp(ReactorApp):
         return self._status()
 
     @event(name="start_episode", description="Start an episode: the policy runs until it ends.")
-    async def _start_episode(self) -> None:
-        """Start an episode from ``idle`` or ``ended``.
+    async def _start_episode(self) -> EpisodeStarted:
+        """Start an episode from ``idle`` or ``ended``, and answer with its ``episode_started``.
+
+        The sender gets the episode it started as the command's reply, the
+        same ``episode_started`` every connection gets, so it never takes the
+        start of an episode another client began for its own.
 
         Raises:
             CommandError: ``episode_running``, while an episode is running. It
@@ -1005,7 +1010,7 @@ class ReactorRobotApp(ReactorApp):
                 EPISODE_RUNNING,
                 "an episode is already running; end it with end_episode or reset first",
             )
-        await self._begin_episode(by="start_episode", cut=True)
+        return await self._begin_episode(by="start_episode", cut=True)
 
     @event(name="end_episode", description="End the running episode: the policy stops.")
     async def _end_episode(self) -> None:
@@ -1266,8 +1271,10 @@ class ReactorRobotApp(ReactorApp):
             await self._finish_episode("session_ended")
         self._policy_on.set()
 
-    async def _begin_episode(self, *, by: str, cut: bool) -> None:
-        """Start an episode and run the ``episode_started`` hook. The caller holds the step lock.
+    async def _begin_episode(self, *, by: str, cut: bool) -> EpisodeStarted:
+        """Start an episode, run the ``episode_started`` hook and tell every client.
+
+        Returns the ``episode_started`` sent. The caller holds the step lock.
 
         With *cut*, the inputs held so far are dropped first. A streamed step
         that starts an episode on its own passes ``False``: its observation is
@@ -1282,8 +1289,10 @@ class ReactorRobotApp(ReactorApp):
         await self._call_hook(
             self.__robot_episode_hooks__.get("episode_started"), None, episode=Episode(index)
         )
-        await self.send(EpisodeStarted(episode_id=index))
+        started = EpisodeStarted(episode_id=index)
+        await self.send(started)
         self._status_if_changed()
+        return started
 
     async def _finish_episode(self, by: EpisodeEndReason) -> None:
         """End the running episode, drop its inputs, run ``episode_ended`` and tell every client.
