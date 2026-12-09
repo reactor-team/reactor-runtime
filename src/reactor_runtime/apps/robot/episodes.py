@@ -73,7 +73,9 @@ NO_EPISODE = "no_episode"
 NOT_IN_EPISODE = "no episode is running"
 """The reason a step is refused while no episode is running and none starts on its own."""
 
-EpisodeEndReason = Literal["end_episode", "reset", "robot_left", "session_ended", "max_episode_steps"]
+EpisodeEndReason = Literal[
+    "end_episode", "reset", "robot_left", "session_ended", "max_episode_steps"
+]
 """What ended an episode.
 
 ``end_episode``, ``reset``, the robot leaving, the session ending, or the
@@ -214,7 +216,7 @@ class EpisodeLifecycle:
         self._steps = 0
         self._started_at = 0.0
         self._ended_at = 0.0
-        self._ended_by: EpisodeEnd | None = None
+        self._reason: EpisodeEndReason | None = None
 
     @property
     def phase(self) -> EpisodePhase:
@@ -248,9 +250,9 @@ class EpisodeLifecycle:
         return (end - self._started_at) * 1000.0
 
     @property
-    def ended_by(self) -> EpisodeEnd | None:
+    def reason(self) -> EpisodeEndReason | None:
         """What ended the last episode; ``None`` while one runs, before any, or if not given."""
-        return self._ended_by
+        return self._reason
 
     def count_step(self) -> int:
         """Count one step of the running episode; return its number in it, from 0."""
@@ -268,10 +270,10 @@ class EpisodeLifecycle:
         self._started += 1
         self._steps = 0
         self._started_at = time.monotonic()
-        self._ended_by = None
+        self._reason = None
         return True
 
-    def end(self, by: EpisodeEnd | None = None) -> bool:
+    def end(self, by: EpisodeEndReason | None = None) -> bool:
         """End the running episode, ended *by* what, if given; return ``False`` if none runs.
 
         A refused end changes nothing.
@@ -280,7 +282,7 @@ class EpisodeLifecycle:
             return False
         self._phase = "ended"
         self._ended_at = time.monotonic()
-        self._ended_by = by
+        self._reason = by
         return True
 
     def reset(self) -> bool:
@@ -294,4 +296,4 @@ class EpisodeLifecycle:
         self._phase = "idle"
         self._started = 0
         self._steps = 0
-        self._ended_by = None
+        self._reason = None

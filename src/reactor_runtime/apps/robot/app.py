@@ -329,7 +329,7 @@ class ReactorRobotApp(ReactorApp):
         max_episode_steps: How many steps of the streamed policy loop an
             episode runs at most. Once the episode's step of that number has
             run and its actions have gone out, the episode ends with the
-            outcome ``max_episode_steps``: in ``"explicit"`` mode the policy
+            reason ``max_episode_steps``: in ``"explicit"`` mode the policy
             waits for the next ``start_episode``, in ``"implicit"`` mode the
             next observation starts the next episode. Defaults to ``None``,
             no limit. A value that is neither ``None`` nor an ``int`` of at
@@ -1670,7 +1670,7 @@ class ReactorRobotApp(ReactorApp):
                     episode_id=capture.episode,
                     steps=self._episodes.steps,
                     duration_ms=self._episodes.duration_ms,
-                    outcome=None if self._episodes.running else self._episodes.ended_by,
+                    reason=None if self._episodes.running else self._episodes.reason,
                 ),
                 capture.step,
             )

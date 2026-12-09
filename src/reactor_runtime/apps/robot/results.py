@@ -18,9 +18,9 @@ is built, and no frame is encoded:
 ``episode.json``
     The episode the step ran in, as it stood once the step was over::
 
-        {"episode_id": 2, "steps": 4, "duration_ms": 150.2, "outcome": null}
+        {"episode_id": 2, "steps": 4, "duration_ms": 150.2, "reason": null}
 
-    ``outcome`` is ``null`` while the episode runs. The step that ends it,
+    ``reason`` is ``null`` while the episode runs. The step that ends it,
     by ``max_episode_steps`` or from ``process_output()``, carries what ended
     it, and its final steps and duration. An episode ended between two steps
     (``end_episode``, ``reset``, the robot leaving, the session ending) keeps
@@ -117,14 +117,14 @@ def step_record(
 
 
 def episode_record(
-    *, episode_id: int, steps: int, duration_ms: float, outcome: str | None
+    *, episode_id: int, steps: int, duration_ms: float, reason: str | None
 ) -> dict[str, Any]:
     """Return the contents of a step's ``episode.json``."""
     return {
         "episode_id": episode_id,
         "steps": steps,
         "duration_ms": duration_ms,
-        "outcome": outcome,
+        "reason": reason,
     }
 
 
