@@ -140,3 +140,11 @@ def test_audio_after_a_stretch_at_the_target_rate_is_resampled_afresh() -> None:
 
     # Nothing from before the target-rate stretch is carried into the new audio.
     assert all(np.array_equal(a, b) for a, b in zip(resumed, expected, strict=True))
+
+
+def test_empty_samples_come_back_as_they_are_and_start_no_resampler() -> None:
+    converter = AudioRateConverter(48_000)
+    empty = np.empty((1, 0), dtype=np.int16)
+
+    assert converter.convert(empty, 24_000) is empty
+    assert converter._resampler is None

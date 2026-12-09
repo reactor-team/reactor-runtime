@@ -111,8 +111,11 @@ class AudioRateConverter:
         """Return *samples*, ``(1, M)`` at *sample_rate*, as ``(1, K)`` at the target rate.
 
         A resampled frame can come out empty while the resampler fills its
-        delay line.
+        delay line. Empty *samples* come back as they are, and leave the
+        resampler untouched.
         """
+        if not samples.size:
+            return samples
         if sample_rate == self._target_rate:
             # The next resampled frame belongs to a new stretch of audio.
             self._resampler = None

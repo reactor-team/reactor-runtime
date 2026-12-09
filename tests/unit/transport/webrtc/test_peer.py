@@ -562,6 +562,30 @@ def test_a_flush_starts_each_tracks_resampling_afresh() -> None:
     assert peer._audio_converters["a"] is not held
 
 
+def test_a_bundle_a_flush_made_stale_leaves_no_resampling_state() -> None:
+    peer = WebRTCPeer()
+    peer._out_tracks["a"] = cast(Any, _FakeAudioTrack())
+    queued_under = peer._flushes
+    peer.flush_media()
+
+    peer._enqueue_audio("a", np.ones(240, np.int16), queued_under, rate=24_000)
+
+    assert peer._audio_converters == {}
+    assert peer._audio_bufs == {}
+
+
+def test_empty_audio_at_another_rate_reaches_no_resampler() -> None:
+    peer = WebRTCPeer()
+    peer._out_tracks["a"] = cast(Any, _FakeAudioTrack())
+    info = TrackInfo(name="a", kind=TrackKind.AUDIO, direction=TrackDirection.OUT, rate=24_000)
+
+    peer._push_bundle(
+        MediaBundle(tracks={"a": TrackData(info=info, data=np.zeros((1, 0), np.int16))})
+    )
+
+    assert peer._audio_converters == {}
+
+
 def test_push_bundle_ignores_a_track_the_wire_does_not_hold() -> None:
     peer = WebRTCPeer()
     info = TrackInfo(name="a", kind=TrackKind.AUDIO, direction=TrackDirection.OUT)
