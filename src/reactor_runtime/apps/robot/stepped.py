@@ -208,17 +208,14 @@ class StepViews:
         views: The output class of each camera's view, by camera name. Frames
             of any other track are ignored.
         emit: Emits one frame of each of several views as one chunk, with
-            the shortest frame interval among them.
-        on_emitted: Called with the camera and the frame's capture stamp,
-            ``None`` for an unstamped frame, after each emit that returned,
-            in emit order. Defaults to ``None``: nothing is called.
+            the shortest frame interval among them. Each frame carries its
+            capture stamp in its frame metadata.
     """
 
     def __init__(
         self,
         views: Mapping[str, type[Output]],
         emit: EmitViews,
-        on_emitted: Callable[[str, int | None], None] | None = None,
     ) -> None:
         """Create an emitter that has paced no frame yet."""
         self._views = dict(views)
@@ -247,7 +244,10 @@ class StepViews:
                 if (interval := self._pacing.interval_s(camera, frame.capture_time_us, arrived_at))
                 is not None
             ]
-            outputs = [view_output(self._views[camera], camera, f.data) for camera, f in tick]
+            outputs = [
+                view_output(self._views[camera], camera, f.data, f.capture_time_us)
+                for camera, f in tick
+            ]
             try:
                 await self._emit(outputs, min(intervals) if intervals else None)
             except Exception:
@@ -257,10 +257,6 @@ class StepViews:
                 (logger.warning if first else logger.debug)(
                     "view frames not emitted", cameras=cameras, exc_info=True
                 )
-            else:
-                if self._on_emitted is not None:
-                    for camera, frame in tick:
-                        self._on_emitted(camera, frame.capture_time_us)
 
     def reset(self) -> None:
         """Forget the frames paced so far and the views that failed, as a new session starts.

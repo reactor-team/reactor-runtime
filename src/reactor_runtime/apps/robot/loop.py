@@ -105,18 +105,14 @@ class ViewEmitter:
         views: The output class of each camera's view, by camera name. Frames
             of any other camera are ignored.
         emit: Emits one frame of each of several views as one chunk, and
-            returns ``False`` for frames it did not show.
-        on_emitted: Called with the camera and the frame's capture stamp,
-            ``None`` for an unstamped frame, for each frame of a tick whose
-            emit returned and showed it, in camera order. Defaults to
-            ``None``: nothing is called.
+            returns ``False`` for frames it did not show. Each frame carries
+            its capture stamp in its frame metadata.
     """
 
     def __init__(
         self,
         views: Mapping[str, type[Output]],
         emit: EmitViews,
-        on_emitted: Callable[[str, int | None], None] | None = None,
     ) -> None:
         """Create an emitter with nothing queued and no task running."""
         self._views = dict(views)
@@ -228,7 +224,10 @@ class ViewEmitter:
             if not frames:
                 continue
             last_tick = time.monotonic()
-            outputs = [view_output(self._views[camera], camera, f.data) for camera, f in frames]
+            outputs = [
+                view_output(self._views[camera], camera, f.data, f.capture_time_us)
+                for camera, f in frames
+            ]
             try:
                 shown = await self._emit(outputs, period)
             except Exception:
@@ -239,10 +238,8 @@ class ViewEmitter:
             else:
                 if shown is False:
                     continue
-                for camera, frame in frames:
+                for camera, _ in frames:
                     self.emitted[camera] += 1
-                    if self._on_emitted is not None:
-                        self._on_emitted(camera, frame.capture_time_us)
 
 
 class PolicyPacer:

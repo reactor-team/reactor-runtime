@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -193,14 +194,18 @@ async def test_only_the_viewed_cameras_are_emitted() -> None:
 
 async def test_a_failing_emit_loses_its_frames_and_keeps_the_next() -> None:
     views = ViewedArm.view_outputs()
-    emitted: list[list[str]] = []
-    recorded: list[tuple[str, int | None]] = []
+    emitted: list[list[tuple[str, Any]]] = []
 
     async def emit(outputs: Sequence[Output], interval_s: float | None) -> None:
         names = [next(iter(type(output).__tracks__)) for output in outputs]
         if "scene_view" in names:
             raise RuntimeError("encoder gone")
-        emitted.append(names)
+        emitted.append(
+            [
+                (name, output.__metadata__.get(name))
+                for name, output in zip(names, outputs, strict=True)
+            ]
+        )
 
     step_views = StepViews(views, emit)
     await step_views.emit(
@@ -210,9 +215,7 @@ async def test_a_failing_emit_loses_its_frames_and_keeps_the_next() -> None:
 
     # The first frames of scene and wrist went together and were lost; the
     # second wrist frame went on its own.
-    assert emitted == [["wrist_view"]]
-    assert recorded == [("wrist", None)]
-
+    assert emitted == [[("wrist_view", None)]]
 
 
 async def test_a_reset_logs_a_view_s_first_failure_as_a_warning_again(

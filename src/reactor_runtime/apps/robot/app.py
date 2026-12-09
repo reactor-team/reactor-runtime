@@ -772,7 +772,7 @@ class ReactorRobotApp(ReactorApp):
         self._status_key = None
         self._status_to = None
         self._views = None
-        self._step_views = StepViews(self.view_outputs(), self._emit_views, self._view_stamps.add)
+        self._step_views = StepViews(self.view_outputs(), self._emit_views)
         self._reports = ExecutedReports(
             None if self.executed_timeout_ms is None else self.executed_timeout_ms / 1000.0
         )
@@ -1852,18 +1852,18 @@ class ReactorRobotApp(ReactorApp):
         served = self._sessions_started
 
         async def emit_views(outputs: Sequence[Output], interval_s: float | None) -> bool:
-            # Frames queued before the gate dropped are not shown, nor their
-            # stamps sent, and a tick in flight counts toward the session it
-            # was read in, not the next.
+            # Frames queued before the gate dropped are not shown, and a tick
+            # in flight counts toward the session it was read in, not the next.
             if not is_open():
-                return
+                return False
             token = STEP_SESSION.set(served)
             try:
                 await self._emit_views(outputs, interval_s)
             finally:
                 STEP_SESSION.reset(token)
+            return True
 
-        views = ViewEmitter(self.view_outputs(), emit_views, self._view_stamps.recorder())
+        views = ViewEmitter(self.view_outputs(), emit_views)
         self._views = views
         views.start()
 
