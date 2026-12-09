@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 rw = pytest.importorskip("reactor_webrtc")
@@ -35,6 +36,7 @@ from reactor_runtime.transport.webrtc.config import (  # noqa: E402
     IceTransportPolicy,
     WebRtcConfig,
 )
+from reactor_runtime.transport.webrtc.frames import AudioRateConverter  # noqa: E402
 from reactor_runtime.transport.webrtc.peer import (  # noqa: E402
     _AUDIO_BUFFER_MAX_SAMPLES,
     _AUDIO_FRAME_SAMPLES,
@@ -584,6 +586,51 @@ def test_empty_audio_at_another_rate_reaches_no_resampler() -> None:
     )
 
     assert peer._audio_converters == {}
+    assert peer._audio_bufs == {}
+
+    for bundle in _audio_tone_bundles(24_000, 10):
+        peer._push_bundle(bundle)
+    assert abs(peer._audio_bufs["a"].size - 4_800) <= 96
+
+
+@pytest.mark.parametrize("cut", ["flush", "teardown"])
+def test_audio_resampling_when_a_cut_lands_leaves_no_samples_or_resampler_state(
+    monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    peer = WebRTCPeer()
+    peer._out_tracks["a"] = cast(Any, _FakeAudioTrack())
+    converting = threading.Event()
+    release = threading.Event()
+    convert = AudioRateConverter.convert
+
+    def slow_convert(
+        self: AudioRateConverter, samples: npt.NDArray[np.int16], sample_rate: int
+    ) -> npt.NDArray[np.int16]:
+        converting.set()
+        release.wait(timeout=5.0)
+        return convert(self, samples, sample_rate)
+
+    monkeypatch.setattr(AudioRateConverter, "convert", slow_convert)
+    [bundle] = _audio_tone_bundles(24_000, 1)
+    pusher = threading.Thread(target=peer._push_bundle, args=(bundle, None, peer._flushes))
+    pusher.start()
+    assert converting.wait(timeout=5.0)
+
+    if cut == "flush":
+        cutter = threading.Thread(target=peer.flush_media)
+    else:
+        cutter = threading.Thread(target=peer._teardown, kwargs={"drain": False})
+    cutter.start()
+    # The conversion holds the audio lock, so the cut waits for it.
+    cutter.join(timeout=0.1)
+    assert cutter.is_alive()
+
+    release.set()
+    pusher.join(timeout=5.0)
+    cutter.join(timeout=5.0)
+
+    assert peer._audio_converters == {}
+    assert peer._audio_bufs.get("a") is None
 
 
 def test_push_bundle_ignores_a_track_the_wire_does_not_hold() -> None:
