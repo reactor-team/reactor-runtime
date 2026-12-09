@@ -134,14 +134,15 @@ PushHandler = Callable[[InboundPush], Awaitable[None]]
 
 @dataclass(frozen=True)
 class InboundStreamChunk:
-    """One piece of a stream a client sends to an input track.
+    """One piece of a stream of bytes a client sends on a topic.
 
     Attributes:
         stream_id: The stream, among the streams its client has open.
-        topic: What the stream is for; set on its first chunk only.
-        attributes: The stream's ``sample_rate`` and ``num_channels``; on its
+        topic: What the stream is for, which decides what reads it; set on its
             first chunk only.
-        content: The stream's next bytes of ``pcm_s16le`` audio.
+        attributes: How to read the stream's bytes, as its topic defines; on
+            its first chunk only.
+        content: The stream's next bytes.
         end: Whether this is the stream's last chunk.
         conn_id: The connection that sent it.
     """

@@ -22,18 +22,24 @@ message DataClientMessage {
   }
 }
 
-// One piece of a stream: audio a client sends to an input track with a start
-// and an end, such as one utterance, as fast as it has it rather than in real
-// time. The chunks of a stream share its stream_id. The first names the topic,
-// which the manifest's runtime.streams maps to the input track it feeds, and
-// may carry the stream's attributes; the last sets end. A stream sent whole is
-// one chunk that does both. A streamed session takes streams; a stepped one
+// One piece of a stream: bytes a client sends on a topic, with a start and an
+// end, as fast as it has them rather than in real time. The chunks of a stream
+// share its stream_id. The first names the topic and may carry the stream's
+// attributes; the last sets end. A stream sent whole is one chunk that does
+// both.
+//
+// The topic decides what the bytes are and what reads them; the attributes are
+// that reader's to define. The runtime reads one kind of topic: a topic the
+// manifest's runtime.streams maps to an audio input track, whose bytes are
+// pcm_s16le audio, such as one utterance, and whose attributes are sample_rate
+// and num_channels, each optional. Without them the audio is taken to be at
+// the track's rate, in mono. A streamed session takes streams; a stepped one
 // does not.
 //
 // A stream the runtime refuses is answered with one Error notification on the
-// data channel, naming the stream: unknown_stream_topic for a topic no input
-// track takes, and stream_refused for any other reason, naming the track too.
-// Its later chunks are dropped. A stream still open ends when its client
+// data channel, naming the stream: unknown_stream_topic for a topic nothing
+// reads, and stream_refused for any other reason, naming the track too. Its
+// later chunks are dropped. A stream still open ends when its client
 // disconnects or gives up the track, and when the session ends.
 message StreamChunk {
   // Names the stream among the streams its client has open. A stream without
@@ -41,11 +47,10 @@ message StreamChunk {
   string stream_id = 1;
   // The stream's first chunk only: what the stream is for.
   string topic = 2;
-  // The stream's first chunk only: sample_rate and num_channels, each
-  // optional. Without them the audio is taken to be at the track's rate, in
-  // mono.
+  // The stream's first chunk only: how to read its bytes, as its topic
+  // defines.
   map<string, string> attributes = 3;
-  // The stream's next bytes of pcm_s16le audio.
+  // The stream's next bytes.
   bytes content = 4;
   // Set on the stream's last chunk.
   bool end = 5;
