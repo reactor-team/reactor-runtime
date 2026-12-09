@@ -391,3 +391,18 @@ async def test_the_end_of_the_session_ends_every_open_stream(
     await runner._drain_teardown()
 
     assert runner._input_streams.open_count == 0
+
+
+async def test_an_eviction_ends_every_open_stream(runner: Runner) -> None:
+    runner.start_session({})
+    conn = V1Connection(1001)
+    runner.connection_opened(conn)
+    await _send(runner, conn, _chunk("open", 240, topic=TOPIC))
+    assert runner._input_streams is not None
+    assert runner._input_streams.open_count == 1
+
+    runner._on_model_failure(RuntimeError("gpu fell off"))
+    # The eviction runs as a callback on the runner's loop.
+    await asyncio.sleep(0.05)
+
+    assert runner._input_streams.open_count == 0

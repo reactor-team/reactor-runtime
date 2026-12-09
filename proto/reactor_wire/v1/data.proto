@@ -36,7 +36,8 @@ message DataClientMessage {
 // Its later chunks are dropped. A stream still open ends when its client
 // disconnects or gives up the track, and when the session ends.
 message StreamChunk {
-  // Names the stream among the streams its client has open.
+  // Names the stream among the streams its client has open. A stream without
+  // one, or with one its client already has open, is refused.
   string stream_id = 1;
   // The stream's first chunk only: what the stream is for.
   string topic = 2;
