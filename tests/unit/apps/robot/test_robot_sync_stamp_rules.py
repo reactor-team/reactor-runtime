@@ -237,10 +237,10 @@ class TestUnstampedFrames:
         app = StampedPolicy()
         sent = _ready(app)
 
-        app._take_frame("scene", _frame(None))
+        app._take_frame("scene", _frame(None), None)
         await app._dispatch_reactor_event(boundary)
         assert app._refusing == set()
-        app._take_frame("scene", _frame(None))
+        app._take_frame("scene", _frame(None), None)
 
         assert [message.track for message in _refused(sent)] == ["scene", "scene"]
 
