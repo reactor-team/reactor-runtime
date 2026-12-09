@@ -9,12 +9,11 @@ import pytest
 from livekit import rtc
 
 from reactor_runtime.core import ConnId, InputFrame, TrackDirection, TrackInfo, TrackKind
+from reactor_runtime.transport.input_streams import MAX_OPEN_INPUT_STREAMS
 from reactor_runtime.transport.livekit.media_in import (
     AUDIO_QUEUE_FRAMES,
-    MAX_OPEN_INPUT_STREAMS,
     VIDEO_QUEUE_FRAMES,
     RoomInputs,
-    StreamFramer,
 )
 
 AGENT = TrackInfo(
@@ -26,55 +25,6 @@ MIC = TrackInfo(name="mic", kind=TrackKind.AUDIO, rate=48_000, direction=TrackDi
 
 def pcm(samples: np.ndarray) -> bytes:
     return samples.astype("<i2").tobytes()
-
-
-# --- framing a stream's PCM ------------------------------------------------
-
-
-@pytest.mark.parametrize("chunk", [1, 7, 480, 1000, 15_000])
-def test_a_stream_at_the_tracks_rate_is_cut_sample_for_sample(chunk: int) -> None:
-    samples = (np.arange(24_000) % 20_000 - 10_000).astype(np.int16)
-    data = pcm(samples)
-    framer = StreamFramer(24_000, 24_000, 1)
-
-    frames = [f for i in range(0, len(data), chunk) for f in framer.push(data[i : i + chunk])]
-    frames += framer.flush()
-
-    assert all(f.shape == (1, 240) for f in frames)
-    assert np.array_equal(np.concatenate(frames, axis=1)[0], samples)
-
-
-def test_the_last_frame_of_a_stream_is_what_is_left() -> None:
-    framer = StreamFramer(24_000, 24_000, 1)
-    framer.push(pcm(np.ones(500, np.int16)))
-
-    (last,) = framer.flush()
-
-    assert last.shape == (1, 20)
-
-
-def test_a_stereo_stream_is_mixed_down_to_mono() -> None:
-    left = np.full(240, 1000, np.int16)
-    right = np.full(240, 3000, np.int16)
-    framer = StreamFramer(24_000, 24_000, 2)
-
-    (frame,) = framer.push(pcm(np.stack([left, right], axis=1).reshape(-1)))
-
-    assert frame.shape == (1, 240)
-    assert (frame == 2000).all()
-
-
-def test_a_stream_at_another_rate_is_resampled_to_the_tracks() -> None:
-    t = np.arange(48_000) / 48_000
-    tone = (8000 * np.sin(2 * np.pi * 440 * t)).astype(np.int16)
-    framer = StreamFramer(24_000, 48_000, 1)
-
-    frames = framer.push(pcm(tone)) + framer.flush()
-    out = np.concatenate(frames, axis=1)[0]
-
-    assert abs(out.size - 24_000) <= 240
-    spectrum = np.abs(np.fft.rfft(out.astype(np.float64)))
-    assert abs(np.fft.rfftfreq(out.size, 1 / 24_000)[spectrum.argmax()] - 440) < 3
 
 
 # --- feeding input tracks ---------------------------------------------------
@@ -389,14 +339,6 @@ async def test_a_stream_without_format_attributes_is_taken_at_the_tracks_rate_in
     await _settle()
 
     assert [f.data.shape for _, _, f in sink.frames] == [(1, 240), (1, 240), (1, 0)]
-
-
-def test_stream_samples_are_read_as_little_endian() -> None:
-    framer = StreamFramer(rate=200, stream_rate=200, channels=1)
-
-    (frame,) = framer.push(b"\x01\x00\x00\x01")
-
-    assert frame.tolist() == [[1, 256]]
 
 
 def test_a_protocol_topic_cannot_feed_an_input_track() -> None:
