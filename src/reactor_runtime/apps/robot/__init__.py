@@ -1,4 +1,4 @@
-"""Robot policies on the runtime: :class:`ReactorRobotApp` and its step types.
+"""Robot policies on the runtime: :class:`ReactorRobotApp` and its step types. Experimental.
 
 A robot policy subclasses :class:`ReactorRobotApp`, writes ``load()`` and
 ``generate(obs)``, and returns :class:`Actions` from an :class:`Observation`:
@@ -8,6 +8,8 @@ stamp. Each connection plays a :class:`Role`, taken with the ``join`` command;
 The policy runs in episodes, and hears each one start and end with the
 :func:`episode_started` and :func:`episode_ended` hooks, which receive the
 :class:`Episode`.
+
+Experimental: these classes and their contract may change in a minor release.
 """
 
 from reactor_runtime.apps.robot.app import ReactorRobotApp

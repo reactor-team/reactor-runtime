@@ -161,7 +161,10 @@ SYNC_TOLERANCE_MS = 5
 
 
 class ReactorRobotApp(ReactorApp):
-    """Base class a robot policy subclasses.
+    """Base class a robot policy subclasses. Experimental.
+
+    Experimental: this class and its contract, the wire messages included, may
+    change in a minor release.
 
     A subclass is a :class:`~reactor_runtime.ReactorApp` and is declared the
     same way: its media inputs, its ``state:`` class, its ``@event`` handlers
