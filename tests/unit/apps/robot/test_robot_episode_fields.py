@@ -306,7 +306,16 @@ async def test_every_other_end_is_aborted_with_what_ended_it() -> None:
 
 @pytest.mark.parametrize(
     "fields",
-    [{"result": "won"}, {"result": True}, {"detail": 5}, {"detail": ["a"]}],
+    [
+        {"result": "won"},
+        {"result": True},
+        {"detail": 5},
+        {"detail": ["a"]},
+        {"episode_id": 0},
+        {"episode_id": 1.5},
+        {"episode_id": True},
+        {"episode_id": "1"},
+    ],
 )
 async def test_a_malformed_end_is_refused_and_the_episode_goes_on(fields: dict[str, Any]) -> None:
     app, wire = await _live(FieldsPolicy())
@@ -325,3 +334,27 @@ async def test_ending_with_no_episode_running_is_refused_as_no_episode() -> None
     await _send(app, "end_episode", result="failure")
 
     assert wire.failures() == [NO_EPISODE]
+
+
+async def test_end_episode_with_the_running_id_ends_it() -> None:
+    app, wire = await _live(FieldsPolicy())
+    await _send(app, "start_episode")
+
+    await _send(app, "end_episode", episode_id=1.0, result="success")
+
+    [ended] = wire.of(EpisodeEnded)
+    assert (ended.episode_id, ended.result) == (1, "success")
+
+
+async def test_end_episode_with_another_id_never_ends_the_running_one() -> None:
+    app, wire = await _live(FieldsPolicy())
+    await _send(app, "start_episode")
+    await _send(app, "end_episode")
+    await _send(app, "start_episode")
+
+    # A client that saw episode 1 run ends it late, once episode 2 started.
+    await _send(app, "end_episode", episode_id=1)
+
+    assert wire.failures() == [NO_EPISODE]
+    assert app.episode_phase() == "running"
+    assert len(wire.of(EpisodeEnded)) == 1
