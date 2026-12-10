@@ -131,6 +131,20 @@ class ObserveBuffer:
             buffered=len(self._states),
         )
 
+    def consume(self, capture_time_us: int) -> None:
+        """Drop the states a step took: every one stamped at or before *capture_time_us*.
+
+        Args:
+            capture_time_us: The stamp of the state the step took.
+        """
+        keep = [
+            (stamp, state)
+            for stamp, state in zip(self._stamps, self._states, strict=True)
+            if stamp > capture_time_us
+        ]
+        self._stamps = [stamp for stamp, _ in keep]
+        self._states = [state for _, state in keep]
+
     def clear(self) -> None:
         """Drop every state, keeping the counts."""
         self._stamps.clear()

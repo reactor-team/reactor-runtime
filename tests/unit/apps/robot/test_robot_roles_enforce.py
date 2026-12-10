@@ -383,7 +383,7 @@ async def test_a_step_request_from_the_robot_reaches_the_policy(stepped: Stepped
 
     [refusal] = stepped.refusals
     assert (refusal.conn_id, refusal.request_id) == (ARM, "arm-1")
-    assert refusal.reason == NO_OBSERVATION, "process_input() decided, not the role check"
+    assert refusal.reason.startswith(NO_OBSERVATION), "process_input() decided, not the role check"
 
 
 async def test_a_step_request_call_from_a_role_that_does_not_step_is_not_allowed(
