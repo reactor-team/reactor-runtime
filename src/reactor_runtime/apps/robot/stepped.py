@@ -25,7 +25,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from reactor_runtime.apps.robot.observe import StampedState
-from reactor_runtime.apps.robot.sync import CLOCK_JUMP_US
 from reactor_runtime.core.values import InputFrame
 
 STATE_TRACK = "state"
@@ -56,16 +55,12 @@ class RequestedCapture:
         skew_us: Per camera, and for :data:`STATE_TRACK`, its stamp minus
             ``capture_time_us``: zero for the reference, never beyond the
             tolerance either way.
-        jumped: Whether the stamp is more than
-            :data:`~reactor_runtime.apps.robot.sync.CLOCK_JUMP_US` from the
-            previous step's, so the robot's clock is taken to have jumped.
     """
 
     capture_time_us: int
     frames: Mapping[str, InputFrame]
     state: StampedState
     skew_us: Mapping[str, int]
-    jumped: bool = False
 
 
 def requested_capture(
@@ -101,9 +96,7 @@ def requested_capture(
         CaptureRefused: A frame carries no stamp while *require_stamps* is on;
             no state is held; a camera or the state is stamped further than
             *tolerance_us* from the reference; or the reference stamp is at or
-            before *last_us* and within
-            :data:`~reactor_runtime.apps.robot.sync.CLOCK_JUMP_US` of it, so
-            the capture is stale.
+            before *last_us*, so the capture is stale.
     """
     stamps: dict[str, int] = {}
     for name, frame in frames.items():
@@ -137,8 +130,7 @@ def requested_capture(
                 f"{capture_time_us} of {reference!r}, beyond the "
                 f"{tolerance_us / 1000:g} ms sync_tolerance_ms"
             )
-    jumped = last_us is not None and abs(capture_time_us - last_us) > CLOCK_JUMP_US
-    if last_us is not None and not jumped and capture_time_us <= last_us:
+    if last_us is not None and capture_time_us <= last_us:
         raise CaptureRefused(
             f"the capture stamp {capture_time_us} is not after the previous step's "
             f"{last_us}: the capture is stale"
@@ -148,5 +140,4 @@ def requested_capture(
         frames=dict(frames),
         state=state,
         skew_us=skew_us,
-        jumped=jumped,
     )

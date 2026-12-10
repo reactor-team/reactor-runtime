@@ -100,7 +100,6 @@ from reactor_runtime.apps.robot.stepped import (
     requested_capture,
 )
 from reactor_runtime.apps.robot.sync import (
-    CLOCK_JUMP_US,
     ON_LATE,
     InputSynchronizer,
     OnLate,
@@ -578,9 +577,9 @@ class ReactorRobotApp(ReactorApp):
     while ``require_stamps`` is on, a camera or a state stamped further than
     ``sync_tolerance_ms`` from the ``sync_reference`` stamp, and a capture
     stamped at or before the previous step's refuse the request with a
-    reason that says which, and a stamp more than
-    :data:`~reactor_runtime.apps.robot.sync.CLOCK_JUMP_US` away from the
-    previous step's is a clock jump, taken as the first of the new clock.
+    reason that says which. The previous step's stamp is forgotten when the
+    last connection whose role steps leaves, as the robot that connects next
+    may bring a new clock.
     ``sync_deadline_ms`` and ``on_late`` do not apply: a request that lacks
     a camera's frame or a state is refused. Every accepted step counts in
     :attr:`Observation.step` and in its episode, as a streamed step does.
@@ -900,8 +899,6 @@ class ReactorRobotApp(ReactorApp):
         }
         observed_state: Mapping[str, Any] = capture.state.state
         if self._history is not None:
-            if capture.jumped:
-                self._history.reset()
             parts: dict[str, _Received] = {
                 name: _Received(frame, now) for name, frame in capture.frames.items()
             }
@@ -980,12 +977,7 @@ class ReactorRobotApp(ReactorApp):
         if capture is None:
             return
         self._requested_last_us = capture.capture_time_us
-        self._observed.consume(capture.state.capture_time_us, after_jump=capture.jumped)
-        if capture.jumped:
-            logger.warning("robot clock jumped between step requests")
-            self._latency.clear()
-            self._clock_offset_us = None
-            self._status_if_changed()
+        self._observed.consume(capture.state.capture_time_us)
 
     async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
         """Turn what ``generate()`` did into what the client receives.
@@ -1059,21 +1051,13 @@ class ReactorRobotApp(ReactorApp):
 
         A state whose stamp is stale for the synchronizer is dropped there and
         not kept for the session either, so it never joins a later capture.
-        In a stepped session, a state stamped more than
-        :data:`~reactor_runtime.apps.robot.sync.CLOCK_JUMP_US` from the one
-        received before it means the robot's clock jumped: the states held
-        from the old clock are dropped before it is kept.
 
         The contract checks both fields before the handler runs, so a malformed
         message never reaches it.
         """
         entry = StampedState(capture_time_us, state, time.monotonic())
         if self._stepped:
-            # A stepped step joins its state from the buffer, not the synchronizer,
-            # so a robot clock jump drops the old clock's states here.
-            newest = max(self._observed.entries(), key=lambda held: held.received_at, default=None)
-            if newest is not None and abs(capture_time_us - newest.capture_time_us) > CLOCK_JUMP_US:
-                self._observed.clear()
+            # A stepped step joins its state from the buffer, not the synchronizer.
             self._observed.push(entry)
         elif self._push_state(entry) != "stale":
             self._observed.push(entry)
@@ -1530,6 +1514,7 @@ class ReactorRobotApp(ReactorApp):
                     self._reset_inputs()
                     self._refusing.clear()
                     self._reports.reset()
+                    self._requested_last_us = None
                     if robot_left:
                         # Its clock has an offset of its own.
                         self._latency.clear()

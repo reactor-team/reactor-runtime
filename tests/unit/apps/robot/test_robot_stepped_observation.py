@@ -21,19 +21,19 @@ from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Episode, Observation, ReactorRobotApp
 from reactor_runtime.apps.robot.app import NO_OBSERVATION
 from reactor_runtime.apps.robot.observe import OBSERVE_BUFFER_SIZE, StampedState
-from reactor_runtime.apps.robot.roles import ROBOT
+from reactor_runtime.apps.robot.roles import OPERATOR, ROBOT
 from reactor_runtime.apps.robot.stepped import (
     STATE_TRACK,
     CaptureRefused,
     requested_capture,
 )
-from reactor_runtime.apps.robot.sync import CLOCK_JUMP_US
-from reactor_runtime.core.model import ClientConnected, SessionStarted
+from reactor_runtime.core.model import ClientConnected, ClientDisconnected, SessionStarted
 from reactor_runtime.core.values import CompletedStep, ConnId, InputFrame, StepRefusal
 from reactor_runtime.interface.internal.reactor_core import CommandEnvelope, StepEnvelope
 from reactor_runtime.interface.model.contract import ModelContract
 
 ARM = ConnId(1001)
+VIEWER = ConnId(1002)
 
 
 class TwoCameras(MediaInput):
@@ -292,52 +292,38 @@ async def test_a_stale_capture_is_refused_and_a_newer_one_runs_the_next_step(
     assert stepped.app._episodes.steps == 2
 
 
-async def test_a_clock_jump_back_is_taken_as_the_first_capture_of_the_new_clock(
-    stepped: Stepped,
-) -> None:
-    late = CLOCK_JUMP_US + 50_000
+async def test_a_stamp_far_back_is_stale_like_any_other(stepped: Stepped) -> None:
+    late = 60_000_000
     stepped.step("r1", {"scene": _frame(late), "wrist": _frame(late)}, state_us=late)
     stepped.step("r2", {"scene": _frame(10_000), "wrist": _frame(10_000)}, state_us=10_000)
-    stepped.step("r3", {"scene": _frame(5_000), "wrist": _frame(5_000)}, state_us=5_000)
     await stepped.settle()
 
-    assert [o.capture_time_us for o in stepped.app.observations] == [late, 10_000]
+    assert [o.capture_time_us for o in stepped.app.observations] == [late]
     [refusal] = stepped.refusals
-    assert refusal.request_id == "r3"
+    assert refusal.request_id == "r2"
     assert "stale" in refusal.reason
 
 
-async def test_a_clock_jump_back_after_a_refused_request_drops_the_old_clocks_state() -> None:
-    harness = await _stepped(StateReference())
-    late = CLOCK_JUMP_US + 50_000
-    try:
-        harness.step("r1", {"scene": _frame(late), "wrist": _frame(late + 6_000)}, state_us=late)
-        await harness.settle()
-        harness.step("r2", {"scene": _frame(10_000), "wrist": _frame(10_000)}, state_us=10_000)
-        await harness.settle()
-    finally:
-        await harness.stop()
-
-    [refusal] = harness.refusals
-    assert refusal.request_id == "r1"
-    [obs] = harness.app.observations
-    assert obs.capture_time_us == 10_000
-
-
-async def test_a_clock_jump_back_replaces_the_states_of_a_full_buffer(stepped: Stepped) -> None:
-    late = CLOCK_JUMP_US + 50_000
+async def test_a_robot_that_connects_again_starts_on_its_own_clock(stepped: Stepped) -> None:
+    late = 60_000_000
+    stepped.queue.put_nowait(ClientConnected(VIEWER, 2))
+    command = ModelContract.of(type(stepped.app)).validate("join", {"role": OPERATOR})
+    stepped.queue.put_nowait(CommandEnvelope(command, VIEWER, None))
     for n in range(OBSERVE_BUFFER_SIZE):
         stepped._command("observe", None, capture_time_us=late + n, state={"n": n})
+    stepped.step("r1", {"scene": _frame(late), "wrist": _frame(late)}, state_us=late)
     await stepped.settle()
-    assert len(stepped.app._observed) == OBSERVE_BUFFER_SIZE
 
-    stepped.step("r1", {"scene": _frame(10_000), "wrist": _frame(10_000)}, state_us=10_000)
+    # The robot restarts while the operator stays: its clock is back near zero.
+    stepped.queue.put_nowait(ClientDisconnected(ARM, 1))
+    stepped.queue.put_nowait(ClientConnected(ARM, 2))
+    stepped._command("join", None, role=ROBOT)
+    stepped.step("r2", {"scene": _frame(10_000), "wrist": _frame(10_000)}, state_us=10_000)
     await stepped.settle()
 
     assert stepped.refusals == []
-    [obs] = stepped.app.observations
-    assert obs.capture_time_us == 10_000
-    assert dict(obs.state) == {"joints": [0.5]}
+    assert [o.capture_time_us for o in stepped.app.observations] == [late, 10_000]
+    assert dict(stepped.app.observations[-1].state) == {"joints": [0.5]}
 
 
 async def test_a_request_with_no_state_of_its_own_does_not_reuse_an_earlier_steps_state(
@@ -399,25 +385,6 @@ async def test_history_stacks_the_requests_of_the_session() -> None:
     assert dict(second.state) == {"n": [1, 2]}
 
 
-async def test_a_waiting_history_fills_across_requests_after_a_clock_jump() -> None:
-    harness = await _stepped(WaitingHistoryArm())
-    late = CLOCK_JUMP_US + 50_000
-    try:
-        for request_id, stamp in (
-            ("r1", late),
-            ("r2", late + 100_000),
-            ("r3", 10_000),
-            ("r4", 110_000),
-        ):
-            harness.step(request_id, {"scene": _frame(stamp), "wrist": _frame(stamp)}, stamp)
-            await harness.settle()
-    finally:
-        await harness.stop()
-
-    assert [refusal.request_id for refusal in harness.refusals] == ["r1", "r3"]
-    assert [o.capture_time_us for o in harness.app.observations] == [late + 100_000, 110_000]
-
-
 async def test_the_observation_equals_the_streamed_one_for_the_same_capture() -> None:
     frames = {"scene": _frame(50_000, 3), "wrist": _frame(52_000, 4)}
 
@@ -463,7 +430,6 @@ class TestRequestedCapture:
         )
         assert capture.state.capture_time_us == 8_000
         assert capture.skew_us == {"scene": 0, STATE_TRACK: -2_000}
-        assert not capture.jumped
 
     def test_an_unstamped_frame_is_stamped_now_when_stamps_are_not_required(self) -> None:
         capture = requested_capture(
@@ -503,14 +469,14 @@ class TestRequestedCapture:
                 now_us=0,
             )
 
-    def test_a_jump_forward_is_a_jump_not_stale(self) -> None:
+    def test_a_stamp_far_ahead_is_kept(self) -> None:
         capture = requested_capture(
-            {"scene": _frame(CLOCK_JUMP_US + 2_000)},
-            self._states(CLOCK_JUMP_US + 2_000),
+            {"scene": _frame(3_600_000_000)},
+            self._states(3_600_000_000),
             reference="scene",
             tolerance_us=0,
             require_stamps=True,
             last_us=1_000,
             now_us=0,
         )
-        assert capture.jumped
+        assert capture.capture_time_us == 3_600_000_000

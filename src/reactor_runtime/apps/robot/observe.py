@@ -22,8 +22,6 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
-from reactor_runtime.apps.robot.sync import CLOCK_JUMP_US
-
 OBSERVE_BUFFER_SIZE = 8
 """How many stamped states a session keeps by default: a quarter of a second at 30 Hz."""
 
@@ -133,20 +131,16 @@ class ObserveBuffer:
             buffered=len(self._states),
         )
 
-    def consume(self, capture_time_us: int, *, after_jump: bool = False) -> None:
+    def consume(self, capture_time_us: int) -> None:
         """Drop the states a step took: every one stamped at or before *capture_time_us*.
 
         Args:
             capture_time_us: The stamp of the state the step took.
-            after_jump: The robot's clock jumped to this stamp, so the states
-                stamped after it on the old clock go too: only those newer
-                and less than a clock jump away are kept.
         """
         keep = [
             (stamp, state)
             for stamp, state in zip(self._stamps, self._states, strict=True)
             if stamp > capture_time_us
-            and not (after_jump and stamp - capture_time_us > CLOCK_JUMP_US)
         ]
         self._stamps = [stamp for stamp, _ in keep]
         self._states = [state for _, state in keep]
