@@ -37,7 +37,7 @@ class Talker(ReactorAvatarApp):
         return AvatarOutput(frames=self.engine.render(input.audio, action=input.controls.action))
 
     @session_started
-    async def fresh_engine(self):
+    def on_session_started(self):
         self.engine.reset()
 ```
 

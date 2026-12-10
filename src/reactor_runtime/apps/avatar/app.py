@@ -77,7 +77,7 @@ class ReactorAvatarApp(ReactorApp):
                 return AvatarOutput(frames=self.engine.render(input.audio))
 
             @session_started
-            async def fresh_engine(self):
+            def on_session_started(self):
                 self.engine.reset()
 
     The class serves the avatar contract on every transport:
