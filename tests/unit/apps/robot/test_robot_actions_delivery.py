@@ -38,6 +38,8 @@ class OneCamera(MediaInput):
 class ChunkPolicy(ReactorRobotApp):
     """Returns a two-row chunk whose values name the step it came from."""
 
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
     media: OneCamera
     delay_s = 0.0
 

@@ -151,6 +151,9 @@ class Sample:
     # sent, the report it waits for and the rows reported, with no client
     # connected.
     live_executed_reports: int = 0
+    # Episodes a robot model still keeps running, with no client connected:
+    # the robot left without its episode ending.
+    live_episodes: int = 0
 
 
 def cpu_deltas(samples: list[Sample]) -> list[float]:
@@ -461,6 +464,7 @@ ZERO_FIELDS = (
     "live_observed_states",
     "live_connection_roles",
     "live_executed_reports",
+    "live_episodes",
 )
 
 

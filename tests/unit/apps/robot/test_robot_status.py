@@ -53,6 +53,8 @@ class OneCamera(MediaInput):
 class StatusPolicy(ReactorRobotApp):
     """Returns one row per step and fails on the steps listed in ``failing``."""
 
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
     media: OneCamera
     failing: frozenset[int] = frozenset()
 

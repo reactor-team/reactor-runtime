@@ -37,6 +37,8 @@ class Policy(ReactorRobotApp):
     """Records the observations it saw and answers each with a two-row chunk."""
 
     media: OneCamera
+    # Steps run without a client starting an episode, as a robot that sends none expects.
+    episodes = "implicit"
 
     def __init__(self) -> None:
         super().__init__()
