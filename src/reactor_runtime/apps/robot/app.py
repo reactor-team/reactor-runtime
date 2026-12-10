@@ -302,7 +302,10 @@ class ReactorRobotApp(ReactorApp):
             so a viewer's request for a keyframe stops at the runtime and
             never reaches the robot. A view plays out at its camera's frame
             interval, measured from consecutive capture stamps
-            (:class:`~reactor_runtime.apps.robot.views.ViewPacing`); all the
+            (:class:`~reactor_runtime.apps.robot.views.ViewPacing`), and each
+            frame carries its capture stamp in its frame metadata,
+            ``{"capture_time_us": ...}``, so a viewer knows which capture it
+            shows; an unstamped frame carries none. All the
             media of one connection share one playout queue, though, so a
             connection watching several views at once plays them at the rate
             of the frame queued last. A stepped session emits nothing on

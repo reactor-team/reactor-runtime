@@ -7,10 +7,12 @@ and the media sink bound to the app records, or holds up, every chunk emitted.
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from typing import Any
 
 import numpy as np
 import pytest
@@ -138,6 +140,34 @@ async def test_every_frame_read_is_emitted_on_its_view_in_order() -> None:
     assert app._views is not None
     assert app._views.emitted == {"scene": 4, "wrist": 1}
     assert app._views.dropped == {"scene": 0, "wrist": 0}
+
+
+def _view_metadata(chunks: list[MediaChunk], track: str) -> list[Any]:
+    """Return the metadata of every frame emitted on *track*, decoded, in emit order."""
+    found: list[Any] = []
+    for chunk in chunks:
+        if track in chunk.bundle.tracks:
+            metadata = chunk.bundle.tracks[track].metadata
+            assert metadata is None or isinstance(metadata, bytes)
+            found.append(None if metadata is None else json.loads(metadata))
+    return found
+
+
+async def test_each_view_frame_carries_its_capture_stamp_in_its_metadata() -> None:
+    app = ViewingPolicy()
+    chunks: list[MediaChunk] = []
+    _ready(app, chunks.append)
+    await _go_live(app)
+    async with _running(app):
+        for n, stamp in enumerate([1_000, None, 3_000]):
+            _push(app, "scene", n, stamp)
+            await _until(lambda n=n: len(_view_frames(chunks, "scene_view")) == n + 1)
+
+    assert _view_metadata(chunks, "scene_view") == [
+        {"capture_time_us": 1_000},
+        None,
+        {"capture_time_us": 3_000},
+    ]
 
 
 async def test_an_unstamped_frame_is_still_shown_on_its_view() -> None:

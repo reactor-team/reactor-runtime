@@ -148,7 +148,9 @@ class ViewEmitter:
             while pending:
                 frame, interval = pending.popleft()
                 try:
-                    await self._emit(view_output(view, camera, frame.data), interval)
+                    await self._emit(
+                        view_output(view, camera, frame.data, frame.capture_time_us), interval
+                    )
                 except Exception:
                     first = camera not in self._failed
                     self._failed.add(camera)
