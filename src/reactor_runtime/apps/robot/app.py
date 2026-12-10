@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -69,6 +70,9 @@ NO_OBSERVATION = "no observation"
 _BUILTIN_COMMANDS = {"observe": "_observe", "join": "_join"}
 """Each built-in command's name and the ``ReactorRobotApp`` method that handles it."""
 
+SYNC_TOLERANCE_MS = 5
+"""The default ``sync_tolerance_ms``: how far apart the stamps of one capture may be."""
+
 
 class ReactorRobotApp(ReactorApp):
     """Base class a robot policy subclasses.
@@ -97,15 +101,18 @@ class ReactorRobotApp(ReactorApp):
     In a streamed session, each camera has a reader task that takes every
     frame off its track as it arrives, and every ``observe`` state goes with
     them into an :class:`~reactor_runtime.apps.robot.sync.InputSynchronizer`,
-    one track per camera plus one for the state, joined by exact capture
-    stamp. A frame that carries no capture stamp cannot be joined and is
-    dropped and counted, with a warning naming its camera on the first one of
-    each session. The readers take every video track's frames, so camera
+    one track per camera plus one for the state. A capture is defined by the
+    stamps of the ``sync_reference`` track; every other track joins it with its
+    item stamped closest to the reference stamp, at most ``sync_tolerance_ms``
+    away, so cameras stamped independently of the state and of each other still
+    form one capture. A frame that carries no capture stamp cannot be joined
+    and is dropped and counted, with a warning naming its camera on the first
+    one of each session. The readers take every video track's frames, so camera
     frames reach the policy only through the default ``process_input()``: an
     override that reads a camera track itself competes with the readers and
-    gets at most the frames they have not taken yet. Tracks that are not
-    video, such as audio, are not read by the runtime and stay the
-    subclass's to read. The policy loop then runs one step at a time:
+    gets at most the frames they have not taken yet. Tracks that are not video,
+    such as audio, are not read by the runtime and stay the subclass's to read.
+    The policy loop then runs one step at a time:
     ``process_input()``, ``generate()`` and ``process_output()``, under the
     step lock as on a ``ReactorApp``, and the output and report of each step
     as on a ``ReactorApp``. ``generate()`` runs on a worker thread, so the
@@ -185,6 +192,17 @@ class ReactorRobotApp(ReactorApp):
             for the next slot at once. Left out, steps run back to back, each as soon as an
             observation is ready. As on a ``ReactorApp``, a pinned ``fps``
             is also the rate emitted media plays out at.
+        sync_reference: The track whose stamps define the captures: one of
+            the class's cameras, or ``state`` for the robot state of the
+            ``observe`` messages. Defaults to ``None``: the first camera
+            declared, or ``state`` when the class has no camera. Any other
+            name fails when the class is defined.
+        sync_tolerance_ms: How far, in milliseconds and on either side, the
+            stamp of a camera frame or a state may be from the reference
+            stamp and still join its capture. Defaults to
+            :data:`SYNC_TOLERANCE_MS`; ``0`` asks for equal stamps. Kept to
+            whole microseconds. A value that is not a finite number of at
+            least 0 fails when the class is defined.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -212,6 +230,8 @@ class ReactorRobotApp(ReactorApp):
 
     roles: ClassVar[Mapping[str, Role]] = DEFAULT_ROLES
     default_role: ClassVar[str] = OPERATOR
+    sync_reference: ClassVar[str | None] = None
+    sync_tolerance_ms: ClassVar[float] = SYNC_TOLERANCE_MS
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
 
     _observed: ObserveBuffer
@@ -248,11 +268,13 @@ class ReactorRobotApp(ReactorApp):
                     f"provides {name} as a built-in command; a subclass cannot declare "
                     f"its own."
                 )
-        if STATE_TRACK in _camera_names(cls):
+        cameras = _camera_names(cls)
+        if STATE_TRACK in cameras:
             raise TypeError(
                 f"{cls.__qualname__} declares a camera named {STATE_TRACK!r}, the name the "
                 "robot state takes in each observation; rename the camera"
             )
+        _check_sync(cls.__qualname__, cameras, cls.sync_reference, cls.sync_tolerance_ms)
         check_roles(cls.__qualname__, cls.roles, cls.default_role)
         cls.__robot_command_roles__ = _command_roles(cls, cls.roles)
 
@@ -272,7 +294,12 @@ class ReactorRobotApp(ReactorApp):
         self._roles = {}
         self._observed = ObserveBuffer()
         self._cameras = _camera_names(type(self))
-        self._sync = InputSynchronizer(tracks=self._cameras, data_tracks=(STATE_TRACK,))
+        self._sync = InputSynchronizer(
+            tracks=self._cameras,
+            data_tracks=(STATE_TRACK,),
+            reference=self.sync_reference,
+            tolerance_us=_tolerance_us(self.sync_tolerance_ms),
+        )
         self._unstamped = 0
         self._policy_steps = 0
         self._pushed = asyncio.Event()
@@ -291,11 +318,13 @@ class ReactorRobotApp(ReactorApp):
         """Return the observation of the newest complete capture not used yet.
 
         The observation holds each camera's frame, as an ``(H, W, 3)`` ``uint8``
-        array, and the state of the capture's ``observe`` message. Its
-        ``step`` is the number of steps the session ran before it, and its
-        ``skew_us`` is zero for every camera, as the join is exact. Override
-        to shape the observation; call ``super()`` to take the capture. In a
-        streamed session the camera readers take every video frame as it
+        array, and the state the capture joined. Its ``step`` is the number of
+        steps the session ran before it, its ``capture_time_us`` is the stamp
+        of the ``sync_reference`` track, and its ``skew_us`` gives, for every
+        camera, its frame's stamp minus that stamp: zero for a frame stamped
+        exactly with it, never more than ``sync_tolerance_ms`` either way.
+        Override to shape the observation; call ``super()`` to take the
+        capture. In a streamed session the camera readers take every video frame as it
         arrives, so camera frames reach the policy only through ``super()``:
         an override that reads ``self.media.<camera>`` itself competes with
         the readers and gets at most the frames they have not taken yet.
@@ -325,7 +354,7 @@ class ReactorRobotApp(ReactorApp):
             capture_time_us=taken.capture_time_us,
             frames={name: part.item.data for name, part in frames.items()},
             state=state.item,
-            skew_us=dict.fromkeys(frames, 0),
+            skew_us={name: taken.skew_us[name] for name in frames},
         )
 
     async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
@@ -796,6 +825,37 @@ async def _run_to_end[**P, R](func: Callable[P, R], *args: P.args, **kwargs: P.k
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait({work})
         raise
+
+
+def _check_sync(owner: str, cameras: tuple[str, ...], reference: Any, tolerance_ms: Any) -> None:
+    """Check a class's ``sync_reference`` and ``sync_tolerance_ms`` settings.
+
+    Raises:
+        TypeError: ``sync_reference`` is neither ``None``, one of *cameras*,
+            nor :data:`STATE_TRACK`, or ``sync_tolerance_ms`` is not a finite
+            number of at least 0.
+    """
+    tracks = (*cameras, STATE_TRACK)
+    if reference is not None and (not isinstance(reference, str) or reference not in tracks):
+        raise TypeError(
+            f"{owner}.sync_reference must be one of its tracks ({', '.join(tracks)}) or None, "
+            f"got {reference!r}"
+        )
+    if (
+        isinstance(tolerance_ms, bool)
+        or not isinstance(tolerance_ms, int | float)
+        or not math.isfinite(tolerance_ms)
+        or tolerance_ms < 0
+    ):
+        raise TypeError(
+            f"{owner}.sync_tolerance_ms must be a finite number of milliseconds of at least 0, "
+            f"got {tolerance_ms!r}"
+        )
+
+
+def _tolerance_us(tolerance_ms: float) -> int:
+    """Return *tolerance_ms* in whole microseconds."""
+    return round(tolerance_ms * 1000)
 
 
 def _raise_failed(readers: list[asyncio.Task[None]]) -> None:

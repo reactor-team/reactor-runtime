@@ -69,6 +69,7 @@ class TestExactJoin:
             capture_time_us=1_000,
             frames={"scene": "scene@1000", "wrist": "wrist@1000"},
             data={"state": {"t": 1_000}},
+            skew_us={"scene": 0, "wrist": 0, "state": 0},
         )
 
     def test_set_is_read_only(self) -> None:

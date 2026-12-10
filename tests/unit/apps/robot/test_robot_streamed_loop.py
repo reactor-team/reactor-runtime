@@ -208,9 +208,10 @@ async def test_no_complete_capture_means_no_generate_call() -> None:
     steps = _ready(app)
     await _go_live(app)
     async with _running(app):
-        # Frames without their state, and a state for a capture with no frames.
+        # Frames without their state, and a state for a capture with no frames, too far
+        # from the frames' stamp to join them.
         _capture(app, 0, state=False)
-        app._observe(capture_time_us=999, state={"n": -1})
+        app._observe(capture_time_us=100_000, state={"n": -1})
         await asyncio.sleep(0.05)
 
     assert app.observations == []
