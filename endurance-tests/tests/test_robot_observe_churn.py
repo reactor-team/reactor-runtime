@@ -74,13 +74,12 @@ class ObserveClient(V1Client):
         self._refusals: dict[str, str] = {}
         # Request ids of the joins as the robot, owed a joined reply.
         self._joins: set[str] = set()
+        self._join_sent = False
 
     def _on_tick(self) -> None:
-        super()._on_tick()
-        n = self._frames
-        self._frames += 1
-        self._stamp = time.monotonic_ns() // 1000
-        if n == 0:
+        if not self._join_sent:
+            # join is a connection's first command: ahead of the v1 client's own.
+            self._join_sent = True
             with self._lock:
                 self._pending["join"] = ("join", frozenset({"message"}))
                 self._joins.add("join")
@@ -89,6 +88,16 @@ class ObserveClient(V1Client):
             # A refused join leaves the connection free to join, so it goes first.
             self._send_command("join", "join-refused", {"role": "pilot"})
             self._send_command("join", "join", {"role": ROBOT})
+        super()._on_tick()
+        with self._lock:
+            joining = "join" in self._pending
+        if joining:
+            # A streamed observe runs as it arrives, ahead of a join still
+            # queued, so the robot sends none until it is answered joined.
+            return
+        n = self._frames
+        self._frames += 1
+        self._stamp = time.monotonic_ns() // 1000
         request_id = f"observe-{n}"
         with self._lock:
             # A valid observe is answered by a bodyless ack only.
