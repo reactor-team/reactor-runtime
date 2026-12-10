@@ -164,6 +164,7 @@ def test_robot_status_goes_on_the_wire_with_every_field() -> None:
         "clock_offset_us",
         "capture_to_action_p50_ms",
         "capture_to_action_p95_ms",
+        "policy_enabled",
     }
     assert set(wire["data"]["sync"]) == set(SYNC_COUNTS)
     assert set(wire["data"]["observe"]) == {"accepted", "evicted", "buffered"}

@@ -49,6 +49,7 @@ from reactor_runtime.apps.robot.roles import (
 )
 from reactor_runtime.apps.robot.roles import command_roles as _command_roles
 from reactor_runtime.apps.robot.status import (
+    INVALID_POLICY_ENABLED,
     STATUS_INTERVAL_S,
     LatencyWindow,
     RobotStatus,
@@ -364,13 +365,15 @@ class ReactorRobotApp(ReactorApp):
     (:class:`~reactor_runtime.apps.robot.status.RobotStatus`): the steps run,
     the connections per role, the synchronizer's and the ``observe``
     messages' counts, the frames refused, the steps answered with
-    ``actions_failed``, and the latency from a capture on the robot to its
-    ``actions`` leaving the runtime, as its median and 95th percentile over
-    the newest :data:`~reactor_runtime.apps.robot.status.LATENCY_WINDOW`
+    ``actions_failed``, whether the policy is on, and the latency from a
+    capture on the robot to its ``actions`` leaving the runtime, as its
+    median and 95th percentile over the newest
+    :data:`~reactor_runtime.apps.robot.status.LATENCY_WINDOW`
     steps. Counts run from the start of the session. A connection gets one
     right after its ``joined``; every connection gets one when a connection
     joins or leaves and the connections per role change, when the cameras
-    refused or whether its clock offset is known change, and once every
+    refused, whether its clock offset is known or whether the policy is on
+    change, and once every
     :data:`~reactor_runtime.apps.robot.status.STATUS_INTERVAL_S` while the
     streamed policy loop runs; the built-in ``get_robot_status`` command,
     open to every role, is answered with one, to the sender only. Read it
@@ -403,6 +406,23 @@ class ReactorRobotApp(ReactorApp):
     :data:`~reactor_runtime.apps.robot.executed.INVALID_EXECUTED` code. A
     subclass that declares its own ``executed`` command fails when the class
     is defined.
+
+    An operator turns the policy off and on with the built-in
+    ``set_policy_enabled`` command, ``{enabled}``, which only the roles that
+    do not step may send. While it is off, a streamed session's policy loop
+    takes no observation and calls no ``generate()``, so no ``actions`` go
+    out; the readers keep taking frames, and the captures that complete
+    meanwhile are skipped, so the first step once it is on again observes the
+    newest capture. The step running when it is turned off ends and sends its
+    actions. Turning it off also drops the wait for an ``executed`` report and
+    the rows held for the next observation: the chunk in flight is not
+    awaited once the policy is on again. The policy is on when a session
+    starts and again when it ends; ``robot_status`` carries it as
+    ``policy_enabled`` and goes to every connection when it changes. One whose
+    ``enabled`` is not a boolean is refused with the
+    :data:`~reactor_runtime.apps.robot.status.INVALID_POLICY_ENABLED` code. A
+    stepped session's steps are not affected. A subclass that declares its
+    own ``set_policy_enabled`` command fails when the class is defined.
 
     A stepped session runs the three hooks once per request, as on a
     ``ReactorApp``. Its frames do not go through the synchronizer, so the
@@ -446,6 +466,7 @@ class ReactorRobotApp(ReactorApp):
     _status_to: ConnId | None
     _views: ViewEmitter | None
     _reports: ExecutedReports
+    _policy_on: asyncio.Event
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Build the contract as a ``ReactorApp`` does, then keep the built-in commands.
@@ -511,12 +532,13 @@ class ReactorRobotApp(ReactorApp):
         Every command of the class's contract has an entry: the roles its
         ``@event`` or its state field named, or every role in :attr:`roles`
         when it named none. ``observe``, ``clock_offset`` and ``executed`` map
-        to the roles that step.
+        to the roles that step, and ``set_policy_enabled`` to the roles that
+        do not.
         """
         return cls.__robot_command_roles__
 
     def _on_loop_ready(self) -> None:
-        """Create the loop-bound state: the roles, the observe buffer and the synchronizer."""
+        """Create the loop-bound state: roles, observe buffer, synchronizer and policy switch."""
         super()._on_loop_ready()
         self._roles = {}
         self._observed = ObserveBuffer()
@@ -548,6 +570,8 @@ class ReactorRobotApp(ReactorApp):
         self._status_to = None
         self._views = None
         self._reports = ExecutedReports()
+        self._policy_on = asyncio.Event()
+        self._policy_on.set()
 
     def _update_live(self) -> None:
         """Reconcile the live gate as a ``ReactorApp`` does, waking the policy loop on a drop."""
@@ -819,6 +843,45 @@ class ReactorRobotApp(ReactorApp):
         self._clock_offset_us = offset_us
         self._status_if_changed()
 
+    @event(
+        name="set_policy_enabled",
+        description=(
+            "Turn the policy off, so the model is not called and no actions are sent, or on again."
+        ),
+    )
+    def _set_policy_enabled(
+        self,
+        enabled: Any = InputField(
+            default=None,
+            description="Whether the policy runs: true or false.",
+        ),
+    ) -> None:
+        """Turn the policy off or on, and tell every connection when that changes it.
+
+        Raises:
+            CommandError: ``invalid_policy_enabled``, when ``enabled`` is
+                missing or not a boolean. The policy stays as it was.
+        """
+        if not isinstance(enabled, bool):
+            raise CommandError(
+                INVALID_POLICY_ENABLED,
+                f"set_policy_enabled needs enabled, true or false; got {enabled!r}",
+            )
+        if enabled == self.policy_enabled:
+            return
+        logger.info("policy turned " + ("on" if enabled else "off"))
+        if enabled:
+            self._policy_on.set()
+        else:
+            self._policy_on.clear()
+            self._reports.reset()
+        self._status_if_changed()
+
+    @property
+    def policy_enabled(self) -> bool:
+        """Whether the policy runs, as ``set_policy_enabled`` left it; on when a session starts."""
+        return self._policy_on.is_set()
+
     @event(name="get_robot_status", description="Ask for the session's robot_status.")
     def _get_robot_status(self) -> RobotStatus:
         """Answer the sender with the session's ``robot_status``."""
@@ -958,7 +1021,12 @@ class ReactorRobotApp(ReactorApp):
         connection whose role steps leaves while others stay: the robot that
         connects next may bring a new clock, whose stamps would be stale
         against the old one's.
+
+        The policy is switched on before the ``@session_started`` and
+        ``@session_ended`` hooks run, so they see ``policy_enabled`` true.
         """
+        if isinstance(event, SessionStarted | SessionEnded):
+            self._policy_on.set()
         await super()._dispatch_reactor_event(event)
         robot_left = False
         if isinstance(event, ClientDisconnected):
@@ -1056,9 +1124,17 @@ class ReactorRobotApp(ReactorApp):
                         async with asyncio.timeout(READ_POLL_S):
                             await self._reports.wait()
                     continue
+                if not self._policy_on.is_set():
+                    # Bounded, so the loop sees the gate drop while it waits.
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(READ_POLL_S):
+                            await self._policy_on.wait()
+                    continue
                 await pacer.wait(self._gate_dropped)
                 if not is_open():
                     break
+                if not self._policy_on.is_set():
+                    continue
                 # Cleared before the step, so a push while it runs wakes the next wait.
                 self._pushed.clear()
                 if not await self._policy_step(pacer):
@@ -1082,6 +1158,9 @@ class ReactorRobotApp(ReactorApp):
     async def _policy_step(self, pacer: PolicyPacer) -> bool:
         """Run one step of the policy loop; return whether it ran or was refused."""
         async with self._step_lock:
+            if not self._policy_on.is_set():
+                # Turned off while this step waited for the lock.
+                return True
             session = self._sessions_started
             input_started = time.perf_counter()
             self._capture = None
@@ -1200,6 +1279,7 @@ class ReactorRobotApp(ReactorApp):
             clock_offset_us=self._clock_offset_us,
             capture_to_action_p50_ms=p50,
             capture_to_action_p95_ms=p95,
+            policy_enabled=self.policy_enabled,
         )
 
     def _connections(self) -> dict[str, int]:
@@ -1215,9 +1295,9 @@ class ReactorRobotApp(ReactorApp):
         """Send ``robot_status`` to every connection if the session's state changed; say if sent.
 
         The state is what a client acts on rather than reads as a trend: the
-        connections per role, the cameras refused and whether the robot's
-        clock offset is known. Counts that move with every
-        step go out once a second instead. A connection arriving sends
+        connections per role, the cameras refused, whether the robot's clock
+        offset is known and whether the policy is on. Counts that move with
+        every step go out once a second instead. A connection arriving sends
         nothing: it has not settled the wire format its messages take yet,
         so the status reaches it with its ``join`` or the next beat.
         """
@@ -1345,6 +1425,7 @@ def _status_key(status: RobotStatus) -> tuple[Any, ...]:
         tuple(status.connections.items()),
         tuple(status.refusing),
         status.clock_offset_us is not None,
+        status.policy_enabled,
     )
 
 
