@@ -34,7 +34,21 @@ from reactor_runtime.apps.robot.roles import (
     unknown_role_reason,
 )
 from reactor_runtime.apps.robot.roles import command_roles as _command_roles
-from reactor_runtime.apps.robot.sync import ON_LATE, InputSynchronizer, OnLate, Pushed
+from reactor_runtime.apps.robot.status import (
+    STATUS_INTERVAL_S,
+    LatencyWindow,
+    RobotStatus,
+    observe_counts,
+    runtime_now_us,
+    sync_counts,
+)
+from reactor_runtime.apps.robot.sync import (
+    ON_LATE,
+    InputSynchronizer,
+    OnLate,
+    Pushed,
+    SyncStats,
+)
 from reactor_runtime.apps.robot.types import Actions, Observation
 from reactor_runtime.core.fields import InputField
 from reactor_runtime.core.model import (
@@ -287,6 +301,35 @@ class ReactorRobotApp(ReactorApp):
     step, the capture stamp and the error, reports the step with that error,
     and the loop goes on with the next observation.
 
+    The class tells its clients how the session goes with ``robot_status``
+    (:class:`~reactor_runtime.apps.robot.status.RobotStatus`): the steps run,
+    the connections per role, the synchronizer's and the ``observe``
+    messages' counts, the frames refused, the steps answered with
+    ``actions_failed``, and the latency from a capture on the robot to its
+    ``actions`` leaving the runtime, as its median and 95th percentile over
+    the newest :data:`~reactor_runtime.apps.robot.status.LATENCY_WINDOW`
+    steps. Counts run from the start of the session. A connection gets one
+    right after its ``joined``; every connection gets one when a connection
+    joins or leaves and the connections per role change, when the cameras
+    refused or whether its clock offset is known change, and once every
+    :data:`~reactor_runtime.apps.robot.status.STATUS_INTERVAL_S` while the
+    streamed policy loop runs; the built-in ``get_robot_status`` command,
+    open to every role, is answered with one, to the sender only. Read it
+    with :meth:`robot_status`.
+
+    The latency spans the robot's clock and the runtime's, so it needs the
+    offset between them, which a role that steps reports with the built-in
+    ``clock_offset`` command, ``{offset_us}``: the runtime's clock minus the
+    robot's, in microseconds, measured against the ``runtime_time_us`` of a
+    ``robot_status``. The contract refuses one that is not an
+    integer with ``invalid_command``.
+    Until one is reported, and again after the session ends or the last
+    connection whose role steps leaves, the latency is ``null``: the robot
+    that connects next reports the offset of its own clock. Each ``actions`` message carries
+    its own step's latency as ``capture_to_action_ms``, ``null`` the same
+    way. A subclass that declares its own ``clock_offset`` or
+    ``get_robot_status`` command fails when the class is defined.
+
     A stepped session runs the three hooks once per request, as on a
     ``ReactorApp``. Its frames do not go through the synchronizer, so the
     default ``process_input()`` refuses its steps with :data:`NO_OBSERVATION`;
@@ -318,6 +361,12 @@ class ReactorRobotApp(ReactorApp):
     _gate_dropped: asyncio.Event
     """Set when the live gate drops, waking a loop that waits for its next slot."""
     _capture: _StepCapture | None
+    _actions_failed: int
+    _latency: LatencyWindow
+    _clock_offset_us: int | None
+    _status_base: SyncStats
+    _status_key: tuple[Any, ...] | None
+    _status_to: ConnId | None
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Build the contract as a ``ReactorApp`` does, then keep the built-in commands.
@@ -364,7 +413,8 @@ class ReactorRobotApp(ReactorApp):
 
         Every command of the class's contract has an entry: the roles its
         ``@event`` or its state field named, or every role in :attr:`roles`
-        when it named none. ``observe`` maps to the roles that step.
+        when it named none. ``observe`` and ``clock_offset`` map to the roles
+        that step.
         """
         return cls.__robot_command_roles__
 
@@ -393,6 +443,12 @@ class ReactorRobotApp(ReactorApp):
         self._gate_dropped = asyncio.Event()
         self._observing: set[asyncio.Task[None]] = set()
         self._capture = None
+        self._actions_failed = 0
+        self._latency = LatencyWindow()
+        self._clock_offset_us = None
+        self._status_base = self._sync.stats()
+        self._status_key = None
+        self._status_to = None
 
     def _update_live(self) -> None:
         """Reconcile the live gate as a ``ReactorApp`` does, waking the policy loop on a drop."""
@@ -504,6 +560,7 @@ class ReactorRobotApp(ReactorApp):
                 capture_time_us=capture.capture_time_us,
                 exc_info=outcome.error,
             )
+            self._actions_failed += 1
             await self.send(
                 ActionsFailed(
                     step=capture.step,
@@ -602,8 +659,46 @@ class ReactorRobotApp(ReactorApp):
         name: str = role
         if client is not None:
             self._roles[client.id] = name
+            self._status_to = client.id
         commands = [command for command, roles in self.command_roles().items() if name in roles]
         return Joined(role=name, step=self.roles[name].step, commands=commands)
+
+    @event(
+        name="clock_offset",
+        description=(
+            "Report the runtime's clock minus the robot's, in microseconds, as the robot "
+            "measured it, for the capture-to-action latency."
+        ),
+    )
+    def _clock_offset(
+        self,
+        offset_us: int = InputField(
+            description=(
+                "The runtime's clock minus the robot's, an integer number of microseconds."
+            ),
+        ),
+    ) -> None:
+        """Keep the robot's clock offset for the session's latency figures.
+
+        The contract refuses an ``offset_us`` that is missing or not an integer
+        before the handler runs, and the offset held is kept.
+        """
+        self._clock_offset_us = offset_us
+        self._status_if_changed()
+
+    @event(name="get_robot_status", description="Ask for the session's robot_status.")
+    def _get_robot_status(self) -> RobotStatus:
+        """Answer the sender with the session's ``robot_status``."""
+        return self._status()
+
+    def robot_status(self) -> RobotStatus:
+        """Return the session's ``robot_status`` as it stands now.
+
+        Returns:
+            A :class:`~reactor_runtime.apps.robot.status.RobotStatus` whose
+            counts run from the start of the session.
+        """
+        return self._status()
 
     def role_of(self, client: ClientInfo) -> str | None:
         """Return the role *client* plays.
@@ -675,7 +770,13 @@ class ReactorRobotApp(ReactorApp):
                     logger.debug("command not allowed", command=name, role=role)
                     self._fail(envelope, CommandFailure(COMMAND_NOT_ALLOWED, reason))
                     return
+        self._status_to = None
         await super()._run_command(envelope)
+        joined, self._status_to = self._status_to, None
+        if joined is not None:
+            # A join always changes the connections per role, so every
+            # connection gets the status, the joiner right after its joined.
+            self._status_if_changed()
 
     async def _dispatch_step(self, request: StepEnvelope) -> None:
         """Refuse a step request from a role that does not step, else take it as a ``ReactorApp``.
@@ -733,14 +834,25 @@ class ReactorRobotApp(ReactorApp):
                 self._observed.reset()
                 self._reset_inputs()
                 self._refusing.clear()
+                self._unstamped = 0
+                self._actions_failed = 0
+                self._latency.clear()
+                self._clock_offset_us = None
+                self._status_base = self._sync.stats()
+                self._status_key = None
                 if isinstance(event, SessionStarted):
                     self._policy_steps = 0
-                    self._unstamped = 0
         elif isinstance(event, ClientDisconnected) and (event.total == 0 or robot_left):
             async with self._step_lock:
                 self._observed.clear()
                 self._reset_inputs()
                 self._refusing.clear()
+                if robot_left:
+                    # The next robot's clock has an offset of its own.
+                    self._latency.clear()
+                    self._clock_offset_us = None
+        if isinstance(event, ClientDisconnected):
+            self._status_if_changed()
 
     async def _run_streamed(self) -> None:
         """Feed the synchronizer from a reader per camera and run the policy loop.
@@ -770,6 +882,7 @@ class ReactorRobotApp(ReactorApp):
             )
             for name in self._cameras
         ]
+        heartbeat = asyncio.create_task(self._send_status_every(STATUS_INTERVAL_S))
         pacer = PolicyPacer(float(self.fps) if self._fps_pinned else None)
         try:
             while is_open():
@@ -785,10 +898,10 @@ class ReactorRobotApp(ReactorApp):
                 else:
                     await asyncio.sleep(0)
         finally:
+            heartbeat.cancel()
             for reader in readers:
                 reader.cancel()
-            if readers:
-                await asyncio.wait(readers)
+            await asyncio.wait([heartbeat, *readers])
             self._reset_inputs()
         _raise_failed(readers)
 
@@ -863,12 +976,15 @@ class ReactorRobotApp(ReactorApp):
         except (TypeError, ValueError) as error:
             reason = f"Actions.extra is not JSON: {error}"
             logger.warning("actions not sent", step=capture.step, reason=reason)
+            self._actions_failed += 1
             await self.send(
                 ActionsFailed(
                     step=capture.step, capture_time_us=capture.capture_time_us, reason=reason
                 )
             )
             return reason
+        sent_us = runtime_now_us()
+        self._latency.add(capture.capture_time_us, sent_us)
         await self.send(
             ActionsMessage(
                 step=capture.step,
@@ -879,9 +995,70 @@ class ReactorRobotApp(ReactorApp):
                 extra=extra,
                 generate_ms=outcome.elapsed * 1000.0,
                 observation_age_ms=(time.monotonic() - capture.received_at) * 1000.0,
+                capture_to_action_ms=self._latency.latency_ms(
+                    capture.capture_time_us, sent_us, self._clock_offset_us
+                ),
             )
         )
         return None
+
+    async def _send_status_every(self, interval_s: float) -> None:
+        """Send ``robot_status`` to every connection each *interval_s* seconds, until cancelled."""
+        while True:
+            await asyncio.sleep(interval_s)
+            self._broadcast_status()
+
+    def _status(self) -> RobotStatus:
+        """Return the session's ``robot_status`` as it stands now."""
+        stats = self._sync.stats()
+        p50, p95 = self._latency.percentiles(self._clock_offset_us)
+        return RobotStatus(
+            runtime_time_us=runtime_now_us(),
+            steps=self._policy_steps,
+            connections=self._connections(),
+            refusing=sorted(self._refusing),
+            sync=sync_counts(stats, self._status_base),
+            buffered=dict(stats.buffered),
+            observe=observe_counts(self._observed.stats()),
+            unstamped=self._unstamped,
+            actions_failed=self._actions_failed,
+            clock_offset_us=self._clock_offset_us,
+            capture_to_action_p50_ms=p50,
+            capture_to_action_p95_ms=p95,
+        )
+
+    def _connections(self) -> dict[str, int]:
+        """Return how many connections joined as each role; the runtime's own never joins."""
+        counts = dict.fromkeys(self.roles, 0)
+        for conn_id in self._clients:
+            role = self._roles.get(conn_id)
+            if role is not None:
+                counts[role] += 1
+        return counts
+
+    def _status_if_changed(self) -> bool:
+        """Send ``robot_status`` to every connection if the session's state changed; say if sent.
+
+        The state is what a client acts on rather than reads as a trend: the
+        connections per role, the cameras refused and whether the robot's
+        clock offset is known. Counts that move with every
+        step go out once a second instead. A connection arriving sends
+        nothing: it has not settled the wire format its messages take yet,
+        so the status reaches it with its ``join`` or the next beat.
+        """
+        status = self._status()
+        if _status_key(status) == self._status_key:
+            return False
+        self._broadcast_status(status)
+        return True
+
+    def _broadcast_status(self, status: RobotStatus | None = None) -> None:
+        """Send *status*, or the current one, to every connection; remember the state it shows."""
+        if status is None:
+            status = self._status()
+        self._status_key = _status_key(status)
+        if self._out_broadcast is not None:
+            self._out_broadcast(status)
 
     def _push_state(self, entry: StampedState) -> Pushed:
         """Hand one stamped robot state to the synchronizer and return what became of it."""
@@ -912,8 +1089,9 @@ class ReactorRobotApp(ReactorApp):
                 self._refuse_unstamped(camera)
                 return
             stamp = round(now * 1_000_000)
-        else:
+        elif camera in self._refusing:
             self._refusing.discard(camera)
+            self._status_if_changed()
         pushed = self._sync.push(camera, stamp, _Received(frame, now), arrived_at=now)
         self._on_pushed(camera, pushed)
         self._remember(camera, stamp, frame.data, pushed)
@@ -932,6 +1110,7 @@ class ReactorRobotApp(ReactorApp):
         logger.warning("unstamped frames refused", camera=camera)
         if self._out_broadcast is not None:
             self._out_broadcast(FramesRefused(track=camera, reason=reason))
+        self._status_if_changed()
 
     def _on_pushed(self, track: str, pushed: Pushed) -> None:
         """Log what the synchronizer did with an item."""
@@ -983,6 +1162,15 @@ class _StepCapture:
     step: int
     capture_time_us: int
     received_at: float
+
+
+def _status_key(status: RobotStatus) -> tuple[Any, ...]:
+    """Return the part of *status* whose change is sent at once: the session's state, no count."""
+    return (
+        tuple(status.connections.items()),
+        tuple(status.refusing),
+        status.clock_offset_us is not None,
+    )
 
 
 def _camera_names(cls: type[ReactorApp]) -> tuple[str, ...]:
