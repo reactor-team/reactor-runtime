@@ -208,7 +208,9 @@ async def test_the_default_step_loop_runs_generate_and_reports_each_step(
     assert app.sessions == 1
     assert app.observations
     assert app.observations[0].task == "pick up the cube"
-    assert len(app.emitted) == len(app.observations)
+    # The loop is cancelled at any await, the robot app's generate() on its
+    # worker thread included, so the last step may have run without its emit.
+    assert len(app.observations) - 1 <= len(app.emitted) <= len(app.observations)
     assert len(app.observations) - 1 <= len(steps) <= len(app.observations)
     assert steps[0].bundle is not None
     assert set(steps[0].bundle.tracks) == {"scene_view"}
@@ -237,21 +239,25 @@ async def test_an_error_from_generate_ends_the_loop(
         await asyncio.wait_for(app.run(), timeout=1.0)
 
 
-async def test_the_inherited_process_output_refuses_actions() -> None:
+async def test_the_inherited_process_output_reports_actions_with_no_media() -> None:
     app = UnadaptedActingPolicy()
-    _ready(app)
+    steps = _ready(app)
     await _go_live(app)
-    with pytest.raises(NotImplementedError):
-        await asyncio.wait_for(app.run(), timeout=1.0)
+    await _run_for(app)
+
+    assert steps
+    assert all(step.error is None for step in steps)
 
 
-async def test_a_policy_that_returns_actions_writes_process_output() -> None:
+async def test_an_override_of_process_output_receives_each_steps_actions() -> None:
     app = ActingPolicy()
     steps = _ready(app)
     await _go_live(app)
     await _run_for(app)
 
     assert app.actions
-    assert len(app.actions) == len(app.observations)
-    assert app.actions[0].rows == 1
+    # The run can stop between generate() and process_output(), so the last
+    # observation may have no actions yet.
+    assert len(app.observations) - len(app.actions) in (0, 1)
+    assert all(actions.rows == 1 for actions in app.actions)
     assert steps

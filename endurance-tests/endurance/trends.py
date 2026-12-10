@@ -140,6 +140,8 @@ class Sample:
     live_avatar_replies: int = 0
     # Stamped robot states a robot model still keeps from observe messages,
     # with no client connected.
+    # Stamped robot inputs a robot model still keeps, observe states and the
+    # synchronizer's held frames and states, with no client connected.
     live_observed_states: int = 0
 
 
