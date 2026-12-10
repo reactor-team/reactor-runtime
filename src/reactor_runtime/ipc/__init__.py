@@ -10,6 +10,11 @@ block travels on whatever carries messages, a queue or a socket::
     reader = SlotReader(directory=shm_dir)         # the other process
     result = unpack(header, reader)                # its arrays are copies it owns
 
+:mod:`reactor_runtime.ipc.typed` writes the header as typed values instead
+of a pickle, for a reader that must not run code the writer chose; it carries
+plain values, numpy arrays, and the dataclasses and enums registered with
+:func:`payload_type`.
+
 A block is a file in a memory-backed directory (``/dev/shm`` by default) that
 both processes see. The runtime's distributed runner and the model server both
 build on this package; it reads no manifest and no environment variable.
@@ -26,6 +31,7 @@ from reactor_runtime.ipc.blocks import (
 )
 from reactor_runtime.ipc.payload import pack, unpack
 from reactor_runtime.ipc.slot import SharedSlot, SharedSlotLimitExceeded, SlotReader, new_prefix
+from reactor_runtime.ipc.typed import TypedFrameError, payload_type
 
 __all__ = [
     "SHM_DIR",
@@ -34,11 +40,13 @@ __all__ = [
     "SharedSlotAllocationFailed",
     "SharedSlotLimitExceeded",
     "SlotReader",
+    "TypedFrameError",
     "attach_block",
     "create_block",
     "default_directory",
     "new_prefix",
     "pack",
+    "payload_type",
     "unlink_blocks",
     "unpack",
 ]
