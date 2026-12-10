@@ -555,28 +555,36 @@ class ReactorApp(ReactorCore):
         """
         async with self._step_lock:
             session = self._sessions_started
-            for track, frames in request.media_input.items():
-                buffer = self._input_buffers.get(track)
-                if buffer is not None:
-                    for decode in frames:
-                        buffer.push(decode(), request.conn_id, session)
+            self._write_step_media(request, session)
             try:
                 input = await self.process_input()
             except ApplicationError as refused:
                 self._refuse_step(request, session, str(refused) or type(refused).__name__)
                 return
-            self._steps_accepted += 1
-            accepted = RequestedStep(
-                request.conn_id,
-                request.request_id,
-                self._steps_accepted,
-                max_message_size=request.max_message_size,
-                stream_generation=request.stream_generation,
-            )
+            accepted = self._accept_step(request)
             outcome = self._generate(input)
             returned = await self.process_output(outcome)
         report, files = await self._take_returned_files(_step_report(returned, outcome))
         self._report_step(report, session, request=accepted, files=files)
+
+    def _write_step_media(self, request: StepEnvelope, session: int) -> None:
+        """Write a step request's frames to their input tracks. The caller holds the step lock."""
+        for track, frames in request.media_input.items():
+            buffer = self._input_buffers.get(track)
+            if buffer is not None:
+                for decode in frames:
+                    buffer.push(decode(), request.conn_id, session)
+
+    def _accept_step(self, request: StepEnvelope) -> RequestedStep:
+        """Give a step request that will run the next step number in the session."""
+        self._steps_accepted += 1
+        return RequestedStep(
+            request.conn_id,
+            request.request_id,
+            self._steps_accepted,
+            max_message_size=request.max_message_size,
+            stream_generation=request.stream_generation,
+        )
 
     async def _take_returned_files(
         self, report: StepCompleted

@@ -84,6 +84,11 @@ dependencies = [
 # It ships wheels for macOS arm64, Linux x86_64 and Linux aarch64 only, with
 # no sdist: Windows and Intel macOS cannot install it.
 livekit = ["reactor-livekit-transport-client==1.2.0.post1"]
+# ReactorAvatarApp's portrait decoding (reactor_runtime.apps.avatar). A
+# talking-avatar model lists `reactor-runtime[avatar]` in its requirements:
+# Pillow decodes the portrait and applies its EXIF orientation, and
+# pillow-heif adds HEIC, the format phone cameras save in.
+avatar = ["pillow>=10.1", "pillow-heif>=0.18"]
 
 [project.urls]
 Source = "https://github.com/reactor-team/reactor-runtime"
@@ -98,6 +103,7 @@ dev = [
     "opencv-python-headless>=4.10",
     "packaging>=24",
     "pillow>=10.1",
+    "pillow-heif>=0.18",
     "psutil>=7.0",
     "pytest",
     "pytest-asyncio",
