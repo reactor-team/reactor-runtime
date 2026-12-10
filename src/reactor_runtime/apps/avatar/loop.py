@@ -393,7 +393,10 @@ class _AvatarLoop:
         """The call whose speech the frames show, with them; ``None`` when none is shown yet."""
         s = call.session
         if audio is None:
-            if s.waiting:
+            # A call an interrupt stopped early may return nothing, as on_interrupt
+            # allows; _land drops it, and the calls still due keep waiting.
+            stopped = not frames.shape[0] and call.reply is not None and call.epoch != self.epoch
+            if s.waiting and not stopped:
                 await self._fail(s, "generate() returned no audio while earlier frames are due")
                 return None
             return call, frames

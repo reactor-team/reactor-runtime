@@ -151,7 +151,9 @@ class AvatarOutput:
             so its playback reports, interrupts and ``avatar_state`` follow
             the speech the frames show. An empty array returns no frames yet,
             as on a pipeline's first call. A call whose speech an interrupt
-            cut is dropped when its frames come back. In a stepped session,
+            cut is dropped when its frames come back; one the model stopped
+            early may return no frames and no ``audio``, while earlier calls
+            are still due. In a stepped session,
             the class adds silent calls after the clip until every frame of
             the clip is back, at most :data:`MAX_DELAY_CALLS`. Anything else
             sends ``avatar_failed``.

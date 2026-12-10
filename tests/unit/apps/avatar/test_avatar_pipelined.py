@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import AsyncIterator
 
 import numpy as np
@@ -94,6 +95,43 @@ async def test_frames_of_speech_an_interrupt_cut_are_dropped(pipelined: Harness[
         "playback_position": 0.1,
         "interrupted": False,
     }
+
+
+async def test_a_call_stopped_by_an_interrupt_is_dropped_while_earlier_frames_are_due() -> None:
+    class StopsEarly(Pipelined):
+        """Stops a speech call when interrupted and returns nothing, as on_interrupt allows."""
+
+        def generate(self, input: AvatarInput) -> AvatarOutput:
+            if self.hold is not None and input.kind == "speech":
+                self.inputs.append(input)
+                self.rendering.set()
+                self.hold.wait(5)
+                return AvatarOutput(frames=np.zeros((0, 8, 8, 3), np.uint8))
+            return super().generate(input)
+
+    harness = Harness(StopsEarly())
+    try:
+        await harness.start()
+        await harness.until(lambda: bool(harness.chunks))
+        harness.app.hold = threading.Event()
+        harness.speak("cut", 1.0, end=False)
+        await harness.until(harness.app.rendering.is_set)
+
+        harness.command("clear_buffer")
+        await harness.settle()
+        harness.app.hold = None
+        harness.speak("next", 0.1, value=5)
+        await harness.until(
+            lambda: (
+                {"playback_position": 0.1, "interrupted": False}
+                in harness.sent("playback_finished")
+            )
+        )
+
+        assert harness.sent("avatar_failed") == []
+        assert len(harness.app.interrupts) == 1
+    finally:
+        await harness.stop()
 
 
 async def test_a_stepped_clip_waits_for_its_last_frames() -> None:
