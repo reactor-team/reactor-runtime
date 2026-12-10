@@ -212,9 +212,13 @@ image, so read the whole traceback and fix everything it implies before deployin
 ## Phase 7: session check, then a person tests it by hand
 
 A client needs a short-lived session token scoped to the model, minted with the API key (sent as a header, as in
-Phase 0). `<org>/<name>` is production; `<org>/<name>:<environment>` names another environment:
+Phase 0). `<org>/<name>` is production; `<org>/<name>:<environment>` names another environment. The first three lines
+repeat Phase 0's, so the request also works from a new shell:
 
 ```sh
+: "${REACTOR_API_KEY:?export an API key: the Platform API calls do not read the CLI login}"
+auth() { printf 'Authorization: Bearer %s\n' "$REACTOR_API_KEY"; }
+S="${REACTOR_SERVER:-https://api.reactor.inc}"
 curl -sS -X POST "$S/tokens" -H @<(auth) -H 'Content-Type: application/json' -d '{
   "expires_after": 1800,
   "authorization_details": [{"type": "session",
