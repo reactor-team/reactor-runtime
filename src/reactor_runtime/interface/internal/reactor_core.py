@@ -42,6 +42,7 @@ from reactor_runtime.core.values import (
 )
 from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.internal.input_buffer import InputBuffer
+from reactor_runtime.interface.internal.subclass_guard import refuse_replaced_private_names
 from reactor_runtime.interface.tracks import MediaInput, Metadata, Output
 from reactor_runtime.interface.tracks.output import encode_metadata
 
@@ -378,12 +379,46 @@ class ReactorCore:
     output: OutputStream
     """The model's handle onto its outbound media stream."""
 
+    # Set in __init__, and declared here so that a subclass naming one of them
+    # in its class body is refused like any other private name of the runtime.
+    _loop: asyncio.AbstractEventLoop
+    _thread: threading.Thread | None
+    _loop_task: asyncio.Task[None] | None
+    _inbound_q: asyncio.Queue[Inbound] | None
+    _queued_push: tuple[PushEnvelope, dict[str, deque[FrameSource]]] | None
+    _out_broadcast: BroadcastSink | None
+    _out_addressed: AddressedSink | None
+    _out_media: MediaSink | None
+    _out_step: StepSink | None
+    _out_command_timing: CommandTimingSink | None
+    _out_frame_timing: FrameTimingSink | None
+    _out_step_refusal: StepRefusalSink | None
+    _sessions_started: int
+    _last_emit_fps: float | None
+    _media_ops: MediaOps | None
+    _on_failure: FailureSink | None
+    _crash: BaseException | None
+    _crash_closed: bool
+    _crash_lock: threading.Lock
+    _input_buffers: dict[str, InputBuffer]
+
     def __init_subclass__(cls, **kwargs: object) -> None:
-        """Refuse a subclass that overrides a method the runtime owns.
+        """Refuse a subclass that replaces a method or a private name the runtime owns.
+
+        The runtime calls its private methods and reads its private attributes
+        by name, so a subclass that defines one of them, even as an unrelated
+        helper, breaks the runtime with no error of its own: a ``_fail`` helper,
+        for example, stops command dispatch at the first refused command. A
+        private name is one with a single leading underscore, defined or
+        annotated in the body of a runtime class. Classes inside the
+        ``reactor_runtime`` package, such as the applications built on
+        :class:`ReactorApp`, may override the hooks meant for them.
 
         Raises:
             TypeError: The subclass defines ``crash``, or inherits one other than the
-                runtime's (from a mixin before the runtime's base).
+                runtime's (from a mixin before the runtime's base); or the subclass,
+                or a class before the runtime's in its bases, defines a private
+                name a runtime class defines.
         """
         super().__init_subclass__(**kwargs)
         if getattr(cls, "crash", None) is not ReactorCore.crash:
@@ -392,42 +427,43 @@ class ReactorCore:
                 'the method another name, and use @event(name="crash") if clients send a '
                 "command called crash"
             )
+        refuse_replaced_private_names(cls)
 
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
-        self._thread: threading.Thread | None = None
-        self._loop_task: asyncio.Task[None] | None = None
+        self._thread = None
+        self._loop_task = None
 
-        self._inbound_q: asyncio.Queue[Inbound] | None = None
+        self._inbound_q = None
         # The push last put on the inbound queue, and its frames by track, until
         # the queue takes it or anything else is put behind it. Kept on the
         # model loop only.
-        self._queued_push: tuple[PushEnvelope, dict[str, deque[FrameSource]]] | None = None
+        self._queued_push = None
 
-        self._out_broadcast: BroadcastSink | None = None
-        self._out_addressed: AddressedSink | None = None
-        self._out_media: MediaSink | None = None
-        self._out_step: StepSink | None = None
-        self._out_command_timing: CommandTimingSink | None = None
-        self._out_frame_timing: FrameTimingSink | None = None
-        self._out_step_refusal: StepRefusalSink | None = None
+        self._out_broadcast = None
+        self._out_addressed = None
+        self._out_media = None
+        self._out_step = None
+        self._out_command_timing = None
+        self._out_frame_timing = None
+        self._out_step_refusal = None
         # How many session starts the model has received, kept by the
         # subclass's dispatcher. A step report carries it, so the runtime can
         # set apart a late report from a session that has ended.
         self._sessions_started = 0
         # The rate the last emission played at, which a step reported through
         # complete_step() is saved at.
-        self._last_emit_fps: float | None = None
-        self._media_ops: MediaOps | None = None
-        self._on_failure: FailureSink | None = None
-        self._crash: BaseException | None = None
+        self._last_emit_fps = None
+        self._media_ops = None
+        self._on_failure = None
+        self._crash = None
         # Set with the lifecycle's last read of _crash: a crash() after it
         # changes nothing, as its docstring says.
         self._crash_closed = False
         self._crash_lock = threading.Lock()
         self.output = OutputStream(self)
 
-        self._input_buffers: dict[str, InputBuffer] = {}
+        self._input_buffers = {}
         self._wire_input_buffers()
 
     # -- author hooks ---------------------------------------------------------

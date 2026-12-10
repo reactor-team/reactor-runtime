@@ -8,7 +8,14 @@ from typing import Any
 import numpy as np
 import pytest
 
-from reactor_runtime import Audio, MediaInput, ModelMessage, Output, TrackPayload, Video
+from reactor_runtime import (
+    Audio,
+    MediaInput,
+    ModelMessage,
+    Output,
+    TrackPayload,
+    Video,
+)
 from reactor_runtime.core import Command, MediaChunk, SessionStarted
 from reactor_runtime.core.values import ConnId, InputFrame, TrackDirection
 from reactor_runtime.interface.internal.reactor_core import (

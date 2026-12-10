@@ -430,6 +430,9 @@ class UnwindingCleanupPipe(ReactorPipeline):
 
 
 class BufferClosedCleanupPipe(FailingCleanupPipe):
+    # Only a class inside the runtime package may replace _advance.
+    __module__ = "reactor_runtime.tests"
+
     def __init__(self) -> None:
         super().__init__()
         self.advances = 0
