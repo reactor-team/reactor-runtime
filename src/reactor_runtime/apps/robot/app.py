@@ -259,7 +259,7 @@ class ReactorRobotApp(ReactorApp):
             class keeps the frames and states of about ``history`` periods
             for that, and drops them when the session starts or ends, when
             the last client leaves, when the policy loop stops and when the
-            robot's clock jumps. A value that is not an ``int`` of at least
+            robot leaves. A value that is not an ``int`` of at least
             1, or one above 1 on a class that declares no ``fps``, fails when
             the class is defined.
         history_fill: What the instants before the first frame or state of
@@ -953,11 +953,9 @@ class ReactorRobotApp(ReactorApp):
         )
 
     def _remember(self, track: str, capture_time_us: int, item: Any, pushed: Pushed) -> None:
-        """Keep an item the synchronizer took in the history window, which a clock jump empties."""
+        """Keep an item the synchronizer took in the history window."""
         if self._history is None or pushed == "stale":
             return
-        if pushed == "jump":
-            self._history.reset()
         self._history.push(track, capture_time_us, item)
 
     def _reset_inputs(self) -> None:

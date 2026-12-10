@@ -10,6 +10,7 @@ import pytest
 from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
 from reactor_runtime.apps.robot.history import HISTORY_MAX_ITEMS, HistoryWindow
+from reactor_runtime.apps.robot.roles import OPERATOR, ROBOT
 from reactor_runtime.core.model import ClientDisconnected, SessionStarted
 from reactor_runtime.core.values import ConnId, InputFrame
 from reactor_runtime.interface.events.errors import ApplicationError
@@ -292,12 +293,18 @@ class TestApp:
         assert obs.missing == {"wrist"}
         assert obs.frames["scene"].shape == (3, 4, 6, 3)
 
-    async def test_a_clock_jump_drops_the_window(self) -> None:
+    async def test_the_robot_leaving_drops_the_window(self) -> None:
         app = HistoryPolicy()
         app._on_loop_ready()
+        app._roles[ConnId(1)] = ROBOT
+        app._roles[ConnId(2)] = OPERATOR
         _capture(app, 1_000_000, 0)
         _capture(app, 1_100_000, 1)
-        _capture(app, 60_000_000, 5)
+        await app._dispatch_reactor_event(ClientDisconnected(ConnId(1), 1))
+        assert app._history is not None
+        assert app._history.held() == 0
+        # The robot that connects next starts on its own clock.
+        _capture(app, 5_000, 5)
         obs = await _observation(app)
         assert [int(f[0, 0, 0]) for f in obs.frames["scene"]] == [5, 5, 5]
 
