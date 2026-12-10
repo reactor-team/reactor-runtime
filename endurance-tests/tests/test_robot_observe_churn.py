@@ -28,7 +28,9 @@ from endurance.churn import run_churn
 from endurance.harness import _FPS, SUITE_DIR, RuntimeEndpoint, RuntimeProcess, V1Client
 from endurance.report import DEFAULT_OUTPUT_DIR
 from google.protobuf import struct_pb2
+from google.protobuf.message import DecodeError
 
+from reactor_runtime.apps.robot.executed import EXECUTED
 from reactor_runtime.apps.robot.roles import ROBOT, UNKNOWN_ROLE
 from reactor_runtime.apps.robot.status import (
     CLOCK_OFFSET,
@@ -51,16 +53,20 @@ DESCRIPTION = (
     "have, which must be refused with unknown_role, then joins as robot, which must be "
     "answered with joined in that role. It then reports its clock offset, which must be "
     "acknowledged, a malformed one, which must be refused with invalid_command, and "
-    "asks for get_robot_status, which must be answered with robot_status. Once the client "
-    "has left, the model must hold no "
+    "asks for get_robot_status, which must be answered with robot_status. The model runs "
+    "with trigger executed and returns a chunk of actions every step: the client answers "
+    "each actions message with an executed report on its step, which must be acknowledged, "
+    "and the next step waits for it. Once the client has left, the model must hold no "
     "stamped state, no input waiting to be joined and nothing in its history window "
     "(live_observed_states), and no role "
-    "(live_connection_roles)."
+    "(live_connection_roles), and no chunk sent, wait or executed report "
+    "(live_executed_reports)."
 )
 
 # One malformed observe per this many frames.
 _REFUSAL_EVERY = 10
 _REQUEST = common_pb2.MessageKind.MESSAGE_KIND_REQUEST
+_NOTIFICATION = common_pb2.MessageKind.MESSAGE_KIND_NOTIFICATION
 
 
 class ObserveClient(V1Client):
@@ -72,7 +78,9 @@ class ObserveClient(V1Client):
     model lacks must come back refused with ``invalid_command`` or
     ``unknown_role``. After joining it reports a clock offset, owed an
     acknowledgement, and a malformed one, owed ``invalid_command``, and
-    asks for ``get_robot_status``, owed a ``robot_status``. Any other answer,
+    asks for ``get_robot_status``, owed a ``robot_status``. It answers every
+    ``actions`` message with an ``executed`` report on its step, owed an
+    acknowledgement, as a robot that played the chunk does. Any other answer,
     or none, is listed in :attr:`unanswered`.
     """
 
@@ -150,6 +158,27 @@ class ObserveClient(V1Client):
             bgra, width, height, user_data=b"{}", capture_time_us=self._stamp
         )
         await asyncio.sleep(1 / _FPS)
+
+    def _on_data_message(self, data: bytes, binary: bool) -> None:
+        message = data_pb2.DataServerMessage()
+        try:
+            message.ParseFromString(bytes(data))
+        except DecodeError:
+            # The base class records the undecodable frame.
+            message = None
+        if (
+            message is not None
+            and message.kind == _NOTIFICATION
+            and message.WhichOneof("payload") == "message"
+            and message.message.type == "actions"
+            and self._data is not None
+        ):
+            step = int(message.message.data.fields["step"].number_value)
+            request_id = f"executed-{step}"
+            with self._lock:
+                self._pending[request_id] = (EXECUTED, frozenset({None}))
+            self._send_command(EXECUTED, request_id, {"step": step, "rows": 1})
+        super()._on_data_message(data, binary)
 
     def _send_command(self, name: str, request_id: str, data: dict[str, Any]) -> None:
         args = struct_pb2.Struct()
