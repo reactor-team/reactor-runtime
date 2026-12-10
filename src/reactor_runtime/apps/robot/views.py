@@ -56,8 +56,8 @@ class ViewPacing:
     frame has no stamp, it is the time between their arrivals instead. The
     first frame of a camera has no interval, nor does one whose interval is
     not above zero or is above :data:`MAX_VIEW_INTERVAL_S`, as after a pause
-    or a jump of the robot's clock; its view then plays at the model's
-    ``fps``.
+    or when a robot with another clock connects; its view then plays at the
+    model's ``fps``.
     """
 
     def __init__(self) -> None:
