@@ -21,17 +21,23 @@ raises :class:`CaptureRefused` with a reason the client reads::
 Before the step runs, :class:`StepViews` emits the request's frames on their
 cameras' views, so a client watching a view sees what the policy is about to
 act on.
+
+Once it ran, the connection that requested the step reads its actions in the
+step's result, and :func:`send_to_others` gives every other connection the
+same ``actions`` message a streamed step sends to all.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from reactor_runtime.apps.robot.loop import EmitView
 from reactor_runtime.apps.robot.observe import StampedState
 from reactor_runtime.apps.robot.views import ViewPacing, view_output
-from reactor_runtime.core.values import InputFrame
+from reactor_runtime.core.values import ConnId, InputFrame
+from reactor_runtime.interface.events.messages import ModelMessage
+from reactor_runtime.interface.internal.reactor_core import AddressedSink
 from reactor_runtime.interface.tracks import Output
 from reactor_runtime.log import get_logger
 
@@ -151,6 +157,29 @@ def requested_capture(
         state=state,
         skew_us=skew_us,
     )
+
+
+def send_to_others(
+    addressed: AddressedSink | None,
+    connections: Iterable[ConnId],
+    requester: ConnId,
+    message: ModelMessage,
+) -> None:
+    """Send *message* to every connection in *connections* but *requester*.
+
+    Args:
+        addressed: The sink that delivers a message to one connection, or
+            ``None`` before the app is bound to the runtime: nothing is sent.
+        connections: The session's connections.
+        requester: The connection that requested the step, which reads the
+            step's outcome in its result instead.
+        message: The message, sent uncorrelated to any request.
+    """
+    if addressed is None:
+        return
+    for conn_id in connections:
+        if conn_id != requester:
+            addressed(conn_id, message, None)
 
 
 class StepViews:
