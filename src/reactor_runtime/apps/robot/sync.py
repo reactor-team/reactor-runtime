@@ -144,6 +144,8 @@ class SyncStats:
         stale: Items dropped on arrival because ``check_stamps`` is on and
             their stamp was not newer than the newest one pushed on their
             track. They count in ``pushed`` too.
+        cuts: Calls to :meth:`InputSynchronizer.cut`. They do not count in
+            ``resets``.
         buffered: Items each track holds now, keyed by track name. Read-only.
     """
 
@@ -156,6 +158,7 @@ class SyncStats:
     late: int = 0
     late_dropped: int = 0
     stale: int = 0
+    cuts: int = 0
     buffered: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -296,9 +299,10 @@ class InputSynchronizer:
 
     With ``check_stamps`` on, the stamps of each track must increase. An item
     stamped at or before the newest item pushed on its track since the
-    synchronizer was created or reset is stale: it is dropped on arrival and
-    counted, however far back it is. A robot that connects again brings a new
-    clock, so its owner resets the synchronizer then.
+    synchronizer was created or reset, or at or before the newest stamp any
+    track pushed before the last :meth:`cut`, is stale: it is dropped on
+    arrival and counted, however far back it is. A robot that connects again
+    brings a new clock, so its owner resets the synchronizer then.
     With it off, the default, stamps may arrive in any order, and an item
     whose stamp its ring holds replaces the one held.
 
@@ -388,6 +392,7 @@ class InputSynchronizer:
         self._last_used: dict[str, int] = {}
         self._last_items: dict[str, tuple[int, Any]] = {}
         self._newest: dict[str, int] = {}
+        self._floor: int | None = None
         self._pushed = 0
         self._dropped = 0
         self._taken = 0
@@ -397,6 +402,7 @@ class InputSynchronizer:
         self._late = 0
         self._late_dropped = 0
         self._stale = 0
+        self._cuts = 0
 
     @property
     def tracks(self) -> tuple[str, ...]:
@@ -468,7 +474,9 @@ class InputSynchronizer:
         self._pushed += 1
         if self._check_stamps:
             last = self._newest.get(track)
-            if last is not None and capture_time_us <= last:
+            if (last is not None and capture_time_us <= last) or (
+                self._floor is not None and capture_time_us <= self._floor
+            ):
                 self._stale += 1
                 return "stale"
             self._newest[track] = capture_time_us
@@ -520,6 +528,28 @@ class InputSynchronizer:
         self._clear()
         self._resets += 1
 
+    def cut(self) -> None:
+        """Drop every held item and what ``repeat_last`` would repeat, keeping the stamps seen.
+
+        A cut separates what was pushed before it from what comes after, as
+        between two episodes: no set handed out after it holds an item pushed
+        before it, and with ``on_late="repeat_last"`` a late track has nothing
+        to repeat until a set after the cut gives it an item. Unlike
+        :meth:`reset`, the last set taken and the stamps seen are kept, so
+        nothing stamped at or before the last set taken is handed out after
+        the cut, and with ``check_stamps`` on, an item stamped at or before
+        the newest stamp any track pushed before the cut is stale: a capture
+        taken before the cut that arrives after it, even on a track that
+        lagged behind the others, never joins a set. A :meth:`reset` forgets
+        that bound. Counted in :attr:`SyncStats.cuts`.
+        """
+        for ring in self._rings.values():
+            ring.clear()
+        self._last_items = {}
+        if self._newest:
+            self._floor = max(self._newest.values())
+        self._cuts += 1
+
     def stats(self) -> SyncStats:
         """Return the counts since the synchronizer was created."""
         return SyncStats(
@@ -532,6 +562,7 @@ class InputSynchronizer:
             late=self._late,
             late_dropped=self._late_dropped,
             stale=self._stale,
+            cuts=self._cuts,
             buffered={name: len(ring) for name, ring in self._rings.items()},
         )
 
@@ -543,6 +574,7 @@ class InputSynchronizer:
         self._last_used = {}
         self._last_items = {}
         self._newest = {}
+        self._floor = None
 
     def _resolve(
         self, stamp: int, arrived_at: float, now: float
