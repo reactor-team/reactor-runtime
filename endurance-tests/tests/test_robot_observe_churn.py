@@ -56,7 +56,10 @@ DESCRIPTION = (
     "acknowledged, a malformed one, which must be refused with invalid_command, and "
     "asks for get_robot_status, which must be answered with robot_status. The model runs "
     "its policy only inside an episode, so the client starts one with start_episode, which "
-    "must be acknowledged, and starts it again, which must be refused with episode_running; "
+    "must be answered with the episode_started of the episode, and starts it again, which "
+    "must be refused with episode_running; "
+    "every connection must hear episode_started before the episode's first actions, and "
+    "every actions message must name that episode and its step in it; "
     "it leaves without ending it, so its leaving must end it. The model runs with trigger "
     "executed and returns a chunk of actions every step: the client answers each actions "
     "message with an executed report on its step, which must be acknowledged, and the next "
@@ -83,11 +86,14 @@ class ObserveClient(V1Client):
     ``unknown_role``. After joining it reports a clock offset, owed an
     acknowledgement, and a malformed one, owed ``invalid_command``, and
     asks for ``get_robot_status``, owed a ``robot_status``. It then starts an
-    episode, owed an acknowledgement, and starts it again, owed
-    ``episode_running``, and leaves without ending it. It answers every
-    ``actions`` message with an ``executed`` report on its step, owed an
-    acknowledgement, as a robot that played the chunk does. Any other answer,
-    or none, is listed in :attr:`unanswered`.
+    episode, owed its ``episode_started`` as the reply, and starts it again, owed
+    ``episode_running``, and leaves without ending it. The episode it started
+    is owed an ``episode_started`` notice before any ``actions`` message, and
+    every ``actions`` message must name that episode's ``episode_id`` and
+    carry an ``episode_step``. It answers every ``actions`` message with an
+    ``executed`` report on its step, owed an acknowledgement, as a robot that
+    played the chunk does. Any other answer, or none, is listed in
+    :attr:`unanswered`.
     """
 
     def __init__(self, runtime: RuntimeEndpoint, session_id: str) -> None:
@@ -103,6 +109,8 @@ class ObserveClient(V1Client):
         # Request ids of the status requests, owed a robot_status reply.
         self._statuses: set[str] = set()
         self._join_sent = False
+        # The episode the last episode_started notice named, owed before any actions.
+        self._episode_id: int | None = None
 
     def _on_tick(self) -> None:
         if not self._join_sent:
@@ -137,7 +145,8 @@ class ObserveClient(V1Client):
             self._send_command(CLOCK_OFFSET, "offset-refused", {"offset_us": "soon"})
             self._send_command(GET_ROBOT_STATUS, "status", {})
             with self._lock:
-                self._pending["episode"] = (START_EPISODE, frozenset({None}))
+                # Answered with the episode_started of the episode it started.
+                self._pending["episode"] = (START_EPISODE, frozenset({"message"}))
                 self._pending["episode-refused"] = (START_EPISODE, frozenset())
                 self._refusals["episode-refused"] = EPISODE_RUNNING
             self._send_command(START_EPISODE, "episode", {})
@@ -178,14 +187,32 @@ class ObserveClient(V1Client):
         except DecodeError:
             # The base class records the undecodable frame.
             message = None
-        if (
-            message is not None
+        notice = (
+            message.message
+            if message is not None
             and message.kind == _NOTIFICATION
             and message.WhichOneof("payload") == "message"
-            and message.message.type == "actions"
-            and self._data is not None
-        ):
-            step = int(message.message.data.fields["step"].number_value)
+            else None
+        )
+        if notice is not None and notice.type == "episode_started":
+            fields = notice.data.fields
+            with self._lock:
+                if "episode_id" in fields:
+                    self._episode_id = int(fields["episode_id"].number_value)
+                else:
+                    self._failed.append("episode_started: no episode_id")
+        if notice is not None and notice.type == "actions" and self._data is not None:
+            fields = notice.data.fields
+            step = int(fields["step"].number_value)
+            with self._lock:
+                episode = int(fields["episode_id"].number_value) if "episode_id" in fields else None
+                if self._episode_id is None:
+                    self._failed.append(f"actions (step {step}): sent before episode_started")
+                elif episode != self._episode_id or "episode_step" not in fields:
+                    self._failed.append(
+                        f"actions (step {step}): episode {episode!r}, not the episode "
+                        f"{self._episode_id} that started, or no episode_step"
+                    )
             request_id = f"executed-{step}"
             with self._lock:
                 self._pending[request_id] = (EXECUTED, frozenset({None}))
@@ -237,6 +264,17 @@ class ObserveClient(V1Client):
                         f"{message.message.type}, not robot_status"
                     )
                     return
+            if (
+                request_id == "episode"
+                and payload == "message"
+                and message.message.type != "episode_started"
+            ):
+                self._pending.pop(request_id, None)
+                self._failed.append(
+                    f"start_episode ({request_id}): answered with "
+                    f"{message.message.type}, not episode_started"
+                )
+                return
         super()._answered(request_id, payload, message)
 
 

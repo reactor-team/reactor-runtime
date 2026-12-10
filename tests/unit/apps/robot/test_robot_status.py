@@ -168,6 +168,8 @@ def test_robot_status_goes_on_the_wire_with_every_field() -> None:
         "capture_to_action_p50_ms",
         "capture_to_action_p95_ms",
         "policy_enabled",
+        "episode_phase",
+        "episode_id",
     }
     assert set(wire["data"]["sync"]) == set(SYNC_COUNTS)
     assert set(wire["data"]["observe"]) == {"accepted", "evicted", "buffered"}
@@ -189,6 +191,46 @@ async def test_a_join_that_changes_the_roles_sends_the_status_to_everyone() -> N
     assert isinstance(joined, Joined)
     [status] = wire.statuses()
     assert status.connections == {ROBOT: 1, OPERATOR: 1}
+
+
+async def test_a_connection_joining_mid_episode_learns_the_running_episode_from_its_status() -> (
+    None
+):
+    app = StatusPolicy()
+    wire = Wire(app)
+    await _live(app, ARM, VIEWER)
+    await _command(app, ARM, "join", role=ROBOT)
+    await _command(app, ARM, "start_episode")
+    wire.sent.clear()
+    wire.replies.clear()
+
+    await _command(app, VIEWER, "join", "join-2", role=OPERATOR)
+
+    [(conn, joined, _)] = wire.replies
+    assert (conn, isinstance(joined, Joined)) == (VIEWER, True)
+    [status] = wire.statuses()
+    assert (status.episode_phase, status.episode_id) == ("running", 1)
+
+
+async def test_every_episode_boundary_sends_the_status_to_everyone() -> None:
+    app = StatusPolicy()
+    wire = Wire(app)
+    await _live(app, ARM)
+    await _command(app, ARM, "join", role=ROBOT)
+    assert (app.robot_status().episode_phase, app.robot_status().episode_id) == ("idle", None)
+    wire.sent.clear()
+
+    for command in ("start_episode", "end_episode", "start_episode", "reset"):
+        await _command(app, ARM, command)
+
+    assert [(s.episode_phase, s.episode_id) for s in wire.statuses()] == [
+        ("running", 1),
+        ("ended", None),
+        ("running", 2),
+        # reset ends the episode, as end_episode does, then leaves the session idle.
+        ("ended", None),
+        ("idle", None),
+    ]
 
 
 async def test_a_refused_join_sends_no_status() -> None:
