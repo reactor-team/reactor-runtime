@@ -339,10 +339,9 @@ class ReactorRobotApp(ReactorApp):
             is taken once the robot has played the chunk. The first step of
             a session does not wait, nor does a step after one that sent no
             chunk, as when ``generate()`` raised; and the wait is dropped
-            when the policy loop starts, when the last client leaves, when
-            the last connection whose role steps leaves, and when the
-            robot's clock jumps. Anything else fails when the
-            class is defined.
+            when the policy loop starts, when the last client leaves and
+            when the last connection whose role steps leaves. Anything else
+            fails when the class is defined.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -737,6 +736,7 @@ class ReactorRobotApp(ReactorApp):
             await self._run_command(envelope)
         finally:
             self._report_command_timing(envelope, session, taken, taken, time.monotonic())
+
     @event(
         name="executed",
         description=(

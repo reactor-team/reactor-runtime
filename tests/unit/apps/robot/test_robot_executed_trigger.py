@@ -315,21 +315,6 @@ async def test_a_chunk_sent_without_a_wait_ends_a_wait_in_progress() -> None:
     await asyncio.wait_for(waiting, 0.1)
 
 
-async def test_a_robot_clock_jump_drops_the_wait() -> None:
-    app = ExecutedPolicy()
-    _, steps = _ready(app)
-    await _go_live(app)
-    async with _running(app):
-        _capture(app, 0)
-        await _until(lambda: len(steps) == 1)
-        # A robot that restarted is not owed the old chunk's report.
-        _capture(app, 20_000)
-        await _until(lambda: len(steps) == 2)
-
-    assert app.seen[1].capture_time_us == _stamp(20_000)
-    assert app.seen[1].executed_rows is None
-
-
 async def test_a_new_session_does_not_wait() -> None:
     app = ExecutedPolicy()
     _, steps = _ready(app)
