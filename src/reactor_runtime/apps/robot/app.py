@@ -942,6 +942,11 @@ class ReactorRobotApp(ReactorApp):
                 for frame in older:
                     if frame.capture_time_us is not None and frame.capture_time_us < newest_us:
                         self._history.push(name, frame.capture_time_us, frame.data)
+            # The states the request carried before its capture's fill the
+            # state track's window, as the earlier frames fill the cameras'.
+            for held in states:
+                if held.capture_time_us < capture.state.capture_time_us:
+                    self._history.push(STATE_TRACK, held.capture_time_us, held.state)
             parts: dict[str, _Received] = {
                 name: _Received(frame, now) for name, frame in capture.frames.items()
             }

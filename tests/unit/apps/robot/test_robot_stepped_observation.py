@@ -422,6 +422,31 @@ async def test_every_frame_of_a_request_fills_the_history_window() -> None:
     assert harness.app._input_buffers["scene"].available == 0
 
 
+async def test_every_state_of_a_request_fills_the_state_window() -> None:
+    harness = await _stepped(LongHistoryArm())
+    try:
+        for n, stamp in enumerate((0, 100_000)):
+            harness._command("observe", "r1", capture_time_us=stamp, state={"n": n})
+        harness.step(
+            "r1",
+            {
+                "scene": [_frame(0, 1), _frame(100_000, 2), _frame(200_000, 3)],
+                "wrist": [_frame(0, 4), _frame(100_000, 5), _frame(200_000, 6)],
+            },
+            state_us=200_000,
+            state={"n": 2},
+        )
+        await harness.settle()
+    finally:
+        await harness.stop()
+
+    assert harness.refusals == []
+    [obs] = harness.app.observations
+    assert _values(obs.frames["scene"]) == [1, 2, 3]
+    # Each instant holds its own state, not the newest one repeated.
+    assert list(obs.state["n"]) == [0, 1, 2]
+
+
 async def test_the_frames_of_a_request_join_those_of_the_previous_requests() -> None:
     harness = await _stepped(LongHistoryArm())
     try:
