@@ -185,6 +185,10 @@ class Harness[AppT: ReactorAvatarApp]:
                 return message
         raise AssertionError(f"no reply to {request_id}")
 
+    async def replied(self, *request_ids: str) -> None:
+        """Wait until each command has its reply; a portrait decodes on a thread."""
+        await self.until(lambda: {r for *_, r in self.addressed} >= set(request_ids))
+
     def failure(self, request_id: str) -> str:
         reply = self.reply(request_id)
         assert isinstance(reply, CommandFailure), reply

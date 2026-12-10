@@ -214,6 +214,24 @@ async def test_over_webrtc_each_reply_is_a_stream_and_clear_buffer_cuts_one() ->
 # -- LiveKit ------------------------------------------------------------------
 
 
+async def _answered(room: Any, identity: str, method: str) -> None:
+    """Call *method* on *identity* until it answers, within the test's timeout."""
+    from livekit import rtc
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TIMEOUT_S
+    while True:
+        try:
+            await room.local_participant.perform_rpc(
+                destination_identity=identity, method=method, payload="", response_timeout=2.0
+            )
+            return
+        except rtc.RpcError:
+            if loop.time() > deadline:
+                raise
+            await asyncio.sleep(0.2)
+
+
 @pytest.mark.skipif(not LIVEKIT_URL, reason="needs a LiveKit server at LIVEKIT_URL")
 @pytest.mark.filterwarnings("ignore::jwt.warnings.InsecureKeyLengthWarning")
 async def test_in_a_livekit_room_the_class_maps_the_avatar_protocol(
@@ -242,6 +260,19 @@ async def test_in_a_livekit_room_the_class_maps_the_avatar_protocol(
     await runner.start()
     agent = rtc.Room()
     calls: dict[str, list[str]] = {"lk.playback_started": [], "lk.playback_finished": []}
+    frames: list[rtc.VideoFrameEvent] = []
+    readers: list[asyncio.Task[None]] = []
+
+    @agent.on("track_subscribed")
+    def watch(track: rtc.Track, *_: Any) -> None:
+        if track.kind == rtc.TrackKind.KIND_VIDEO:
+
+            async def read() -> None:
+                async for frame in rtc.VideoStream(track):
+                    frames.append(frame)
+
+            readers.append(asyncio.ensure_future(read()))
+
     try:
         runner.start_session({})
         metrics = RuntimeMetrics(version="0.0.0", model="avatar:Talker")
@@ -262,9 +293,13 @@ async def test_in_a_livekit_room_the_class_maps_the_avatar_protocol(
                     return ""
 
                 agent.local_participant.register_rpc_method(method, record)
-            await _until(
-                lambda: "model" in [p.identity for p in agent.remote_participants.values()]
-            )
+            # The avatar renders only while a client is connected, so its first
+            # frame means it has taken the agent in, and will read its streams.
+            await _until(lambda: bool(frames))
+            # LiveKit opens the agent's own sending path on its first send, and
+            # can lose a byte stream sent before that path is up; an answered
+            # call proves it up. A clear_buffer with nothing playing does nothing.
+            await _answered(agent, "model", "lk.clear_buffer")
 
             writer = await agent.local_participant.stream_bytes(
                 "reply",
@@ -293,6 +328,8 @@ async def test_in_a_livekit_room_the_class_maps_the_avatar_protocol(
         assert finished == {"playback_position": 0.4, "interrupted": False}
         assert cut["interrupted"] is True
     finally:
+        for reader in readers:
+            reader.cancel()
         await agent.disconnect()
         runner.stop_session()
         await runner._drain_teardown()

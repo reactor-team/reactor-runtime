@@ -267,7 +267,7 @@ async def test_only_the_starting_input_sets_the_portrait() -> None:
         undecodable = harness.set_avatar(b"nope")
         not_an_image = harness.set_avatar(png(), mime_type="text/plain")
         accepted = harness.set_avatar(png())
-        await harness.settle()
+        await harness.replied(from_client, undecodable, not_an_image, accepted)
 
         assert harness.failure(from_client) == "not_allowed"
         assert harness.failure(undecodable) == "undecodable_image"
