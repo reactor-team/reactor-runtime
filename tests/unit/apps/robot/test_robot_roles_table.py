@@ -109,9 +109,9 @@ def test_the_table_has_every_command_of_the_contract() -> None:
         assert set(model.command_roles()) == set(contract.commands)
 
 
-def test_the_base_commands_are_open_to_every_role() -> None:
-    assert ReactorRobotApp.command_roles() == {"observe": EVERY, "join": EVERY}
-    assert Arm.command_roles()["observe"] == EVERY
+def test_join_is_open_to_every_role_and_observe_to_the_roles_that_step() -> None:
+    assert ReactorRobotApp.command_roles() == {"observe": {ROBOT}, "join": EVERY}
+    assert Arm.command_roles()["observe"] == {ROBOT}
     assert Arm.command_roles()["join"] == EVERY
 
 
@@ -152,7 +152,8 @@ def test_an_open_command_covers_the_class_roles() -> None:
     assert table["home"] == {"judge"}
     assert table["go"] == {"pilot", "judge"}
     assert table["set_task"] == {"pilot", "judge"}
-    assert table["observe"] == {"pilot", "judge"}
+    assert table["join"] == {"pilot", "judge"}
+    assert table["observe"] == {"pilot"}, "only the roles that step"
 
 
 def test_a_role_the_class_does_not_have_fails_the_class() -> None:

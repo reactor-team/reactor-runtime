@@ -19,10 +19,12 @@ import pytest
 from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
 from reactor_runtime.apps.robot.messages import ActionsFailed, ActionsMessage
+from reactor_runtime.apps.robot.roles import ROBOT
 from reactor_runtime.core.model import ClientConnected, SessionStarted
 from reactor_runtime.core.values import CompletedStep, ConnId, InputFrame
 from reactor_runtime.interface.app.outcome import StepOutcome
 from reactor_runtime.interface.app.step_completed import StepCompleted
+from reactor_runtime.interface.client import ClientInfo
 from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.tracks import Output
 
@@ -116,6 +118,7 @@ def _ready(app: ChunkPolicy) -> tuple[list[ModelMessage], list[CompletedStep]]:
 async def _go_live(app: ChunkPolicy) -> None:
     await app._dispatch_reactor_event(SessionStarted("s"))
     await app._dispatch_reactor_event(ClientConnected(CONN, 1))
+    app._join(role=ROBOT, client=ClientInfo(id=CONN, joined_at=0.0))
 
 
 @asynccontextmanager

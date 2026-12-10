@@ -24,7 +24,7 @@ from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
 from reactor_runtime.apps.robot import app as robot_app
 from reactor_runtime.apps.robot.app import NO_OBSERVATION
 from reactor_runtime.apps.robot.loop import PolicyPacer
-from reactor_runtime.apps.robot.roles import ROBOT
+from reactor_runtime.apps.robot.roles import OPERATOR, ROBOT
 from reactor_runtime.core.model import (
     ClientConnected,
     ClientDisconnected,
@@ -33,12 +33,14 @@ from reactor_runtime.core.model import (
     SessionStarted,
 )
 from reactor_runtime.core.values import CompletedStep, ConnId, InputFrame
+from reactor_runtime.interface.client import ClientInfo
 from reactor_runtime.interface.events.decorators import event
 from reactor_runtime.interface.events.errors import ApplicationError
 from reactor_runtime.interface.internal.reactor_core import CommandEnvelope, Inbound
 from reactor_runtime.interface.model.contract import ModelContract
 
 CONN = ConnId(1001)
+VIEWER = ConnId(1002)
 
 
 class TwoCameras(MediaInput):
@@ -131,6 +133,7 @@ def _ready(app: RecordingPolicy) -> list[CompletedStep]:
 async def _go_live(app: RecordingPolicy) -> None:
     await app._dispatch_reactor_event(SessionStarted("s"))
     await app._dispatch_reactor_event(ClientConnected(CONN, 1))
+    app._join(role=ROBOT, client=ClientInfo(id=CONN, joined_at=0.0))
 
 
 @asynccontextmanager
@@ -192,6 +195,7 @@ async def test_states_sent_before_the_gate_opens_join_the_first_frames() -> None
     await app._dispatch_reactor_event(SessionStarted("s"))
     app._observe(capture_time_us=1_000, state={"n": 0})
     await app._dispatch_reactor_event(ClientConnected(CONN, 1))
+    app._join(role=ROBOT, client=ClientInfo(id=CONN, joined_at=0.0))
     async with _running(app):
         _capture(app, 0, state=False)
         await _until(lambda: len(app.observations) == 1)
@@ -230,6 +234,27 @@ async def test_a_frame_without_a_capture_stamp_is_dropped_and_counted() -> None:
         await _until(lambda: app._unstamped == 1)
 
     assert app._sync.stats().pushed == 0
+
+
+async def test_streamed_frames_from_a_role_that_does_not_step_or_no_role_are_dropped() -> None:
+    app = RecordingPolicy()
+    _ready(app)
+    await _go_live(app)
+    await app._dispatch_reactor_event(ClientConnected(VIEWER, 2))
+    app._join(role=OPERATOR, client=ClientInfo(id=VIEWER, joined_at=0.0))
+    stranger = ConnId(VIEWER + 1)
+    await app._dispatch_reactor_event(ClientConnected(stranger, 3))
+    async with _running(app):
+        for source in (VIEWER, stranger):
+            for camera in ("scene", "wrist"):
+                app._input_buffers[camera].push(_frame(7, 1_000), source, app._sessions_started)
+        await _until(lambda: app._input_buffers["wrist"].available == 0)
+        assert app._sync.stats().pushed == 0
+        app._observe(capture_time_us=1_000, state={"n": 0})
+        _capture(app, 1)
+        await _until(lambda: len(app.observations) == 1)
+
+    assert [obs.capture_time_us for obs in app.observations] == [2_000]
 
 
 async def test_the_first_unstamped_frame_of_each_session_is_warned_about(
@@ -313,7 +338,6 @@ async def test_a_completed_capture_wakes_a_refused_loop(monkeypatch: pytest.Monk
     _ready(app)
     await _go_live(app)
     async with _running(app):
-        await asyncio.sleep(0.02)
         _capture(app, 0)
         await _until(lambda: len(app.observations) == 1, within=0.5)
 
