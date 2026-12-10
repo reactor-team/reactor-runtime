@@ -16,18 +16,50 @@ of each in a ring per track and hands out a complete set, one item per track::
 A set is complete when every track holds an item whose stamp is within
 ``tolerance_us`` of the stamp of an item on the reference track. With the
 default tolerance of zero, the stamps must be equal.
+
+A track that has no item for a capture is late. With a ``deadline_us``, the
+capture waits for it until ``deadline_us`` after the reference item arrived,
+measured on the runtime's clock, and then ``on_late`` decides::
+
+    sync = InputSynchronizer(
+        tracks=("scene", "wrist"), deadline_us=20_000, on_late="repeat_last"
+    )
+    sync.push("scene", 1_000, "s1")
+    sync.push("wrist", 1_000, "w1")
+    sync.take()  # InputSet(capture_time_us=1000, frames={"scene": "s1", "wrist": "w1"})
+    sync.push("scene", 2_000, "s2")
+    sync.take()  # None: wrist may still come
+    # 20 ms later, still no wrist frame stamped 2000:
+    sync.take()  # InputSet(capture_time_us=2000, frames={"scene": "s2", "wrist": "w1"},
+    #                       repeated={"wrist"})
+
+With ``on_late="partial"`` that set holds no ``wrist`` item and lists it in
+:attr:`InputSet.missing`; with ``on_late="drop"`` the capture is discarded and
+nothing is handed out for it.
 """
 
 from __future__ import annotations
 
 import bisect
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal, get_args
 
 SYNC_BUFFER_SIZE = 8
 """How many items each track keeps by default: a quarter of a second at 30 Hz."""
+
+OnLate = Literal["repeat_last", "partial", "drop"]
+"""What a capture does with its late tracks once their deadline has passed.
+
+``repeat_last`` gives each late track the item it gave the last set handed out
+again, ``partial`` hands the set out without them, and ``drop`` discards the
+capture.
+"""
+
+ON_LATE: tuple[str, ...] = get_args(OnLate)
+"""Every value ``on_late`` accepts."""
 
 
 @dataclass(frozen=True)
@@ -43,19 +75,30 @@ class InputSet:
         skew_us: For every track, camera and data alike, the stamp of its item
             minus ``capture_time_us``, in microseconds: zero for the reference
             track and for an item stamped exactly with it. Read-only; empty
-            when the set was built without it.
+            when the set was built without it. A repeated track's skew is
+            that of the item repeated, so it can exceed the tolerance; a
+            missing track has none.
+        repeated: The late tracks whose item is the one they gave the last
+            set handed out, repeated because nothing arrived in time. Empty
+            unless ``on_late`` is ``repeat_last``.
+        missing: The late tracks the set holds no item for. Empty unless
+            ``on_late`` is ``partial``.
     """
 
     capture_time_us: int
     frames: Mapping[str, Any]
     data: Mapping[str, Any] = field(default_factory=dict)
     skew_us: Mapping[str, int] = field(default_factory=dict)
+    repeated: frozenset[str] = frozenset()
+    missing: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
-        """Keep read-only copies of the mappings the caller passed."""
+        """Keep read-only copies of the mappings and sets the caller passed."""
         object.__setattr__(self, "frames", MappingProxyType(dict(self.frames)))
         object.__setattr__(self, "data", MappingProxyType(dict(self.data)))
         object.__setattr__(self, "skew_us", MappingProxyType(dict(self.skew_us)))
+        object.__setattr__(self, "repeated", frozenset(self.repeated))
+        object.__setattr__(self, "missing", frozenset(self.missing))
 
 
 @dataclass(frozen=True)
@@ -77,6 +120,11 @@ class SyncStats:
             than both the set's stamp and the item the set used on their
             track, the items of that set included.
         resets: Calls to :meth:`InputSynchronizer.reset`.
+        late: Sets handed out with at least one late track, repeated or
+            missing; they count in ``taken`` too.
+        late_dropped: Captures discarded because a track was late past the
+            deadline: every one with ``on_late="drop"``, and with
+            ``"repeat_last"`` one whose late track had nothing to repeat.
         buffered: Items each track holds now, keyed by track name. Read-only.
     """
 
@@ -86,6 +134,8 @@ class SyncStats:
     skipped: int = 0
     trimmed: int = 0
     resets: int = 0
+    late: int = 0
+    late_dropped: int = 0
     buffered: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -94,18 +144,25 @@ class SyncStats:
 
 
 class _Ring:
-    """The newest items of one track, ordered by stamp, at most ``size`` of them."""
+    """The newest items of one track, ordered by stamp, at most ``size`` of them.
+
+    Each item keeps when it arrived, in seconds on the runtime's clock.
+    """
 
     def __init__(self, size: int) -> None:
         self.size = size
         self.stamps: list[int] = []
         self.items: list[Any] = []
+        self.arrivals: list[float] = []
 
     def __len__(self) -> int:
         return len(self.stamps)
 
-    def push(self, capture_time_us: int, item: Any) -> int:
-        """Insert *item* in stamp order and return how many items were dropped."""
+    def push(self, capture_time_us: int, item: Any, arrived_at: float) -> int:
+        """Insert *item* in stamp order and return how many items were dropped.
+
+        An item replacing one with the same stamp keeps the first one's arrival.
+        """
         at = bisect.bisect_left(self.stamps, capture_time_us)
         if at < len(self.stamps) and self.stamps[at] == capture_time_us:
             self.items[at] = item
@@ -113,26 +170,40 @@ class _Ring:
         if len(self.stamps) < self.size:
             self.stamps.insert(at, capture_time_us)
             self.items.insert(at, item)
+            self.arrivals.insert(at, arrived_at)
             return 0
         if at == 0:
             return 1
-        del self.stamps[0], self.items[0]
+        del self.stamps[0], self.items[0], self.arrivals[0]
         self.stamps.insert(at - 1, capture_time_us)
         self.items.insert(at - 1, item)
+        self.arrivals.insert(at - 1, arrived_at)
         return 1
 
-    def nearest(self, capture_time_us: int, tolerance_us: int, after_us: int | None) -> int | None:
+    def remove(self, at: int) -> None:
+        """Discard the item at *at*."""
+        del self.stamps[at], self.items[at], self.arrivals[at]
+
+    def nearest(
+        self,
+        capture_time_us: int,
+        tolerance_us: int,
+        after_us: int | None,
+        arrived_by: Callable[[float], bool] | None = None,
+    ) -> int | None:
         """Return where the item closest to *capture_time_us* is, or ``None``.
 
-        Only items stamped within *tolerance_us* of it, and newer than
-        *after_us* when given, are candidates; of two equally close, the newer
-        one wins.
+        Only items stamped within *tolerance_us* of it, newer than *after_us*
+        when given, and whose arrival *arrived_by* accepts when given, are
+        candidates; of two equally close, the newer one wins.
         """
         low = bisect.bisect_left(self.stamps, capture_time_us - tolerance_us)
         high = bisect.bisect_right(self.stamps, capture_time_us + tolerance_us)
         best: int | None = None
         for at in range(low, high):
             if after_us is not None and self.stamps[at] <= after_us:
+                continue
+            if arrived_by is not None and not arrived_by(self.arrivals[at]):
                 continue
             distance = abs(self.stamps[at] - capture_time_us)
             if best is None or distance <= abs(self.stamps[best] - capture_time_us):
@@ -142,12 +213,22 @@ class _Ring:
     def trim(self, through_us: int) -> int:
         """Discard every item stamped *through_us* or older and return how many."""
         cut = bisect.bisect_right(self.stamps, through_us)
-        del self.stamps[:cut], self.items[:cut]
+        del self.stamps[:cut], self.items[:cut], self.arrivals[:cut]
         return cut
 
     def clear(self) -> None:
         self.stamps.clear()
         self.items.clear()
+        self.arrivals.clear()
+
+
+@dataclass(frozen=True, slots=True)
+class _Join:
+    """What each track gives one capture: its stamp and item, and which tracks were late."""
+
+    items: dict[str, tuple[int, Any]]
+    repeated: frozenset[str] = frozenset()
+    missing: frozenset[str] = frozenset()
 
 
 class InputSynchronizer:
@@ -175,6 +256,24 @@ class InputSynchronizer:
     and that capture never joins: :meth:`take` keeps returning ``None`` while
     the lag lasts, and the only sign is :attr:`SyncStats.dropped` rising.
 
+    A track that cannot match a reference stamp is late for that capture.
+    Without a ``deadline_us`` a capture waits for its late tracks for as long
+    as the reference ring holds it. With one, it waits until ``deadline_us``
+    after its reference item arrived; from then on, ``on_late`` decides:
+    ``repeat_last`` hands the set out with each late track's item from the
+    last set handed out, listed in :attr:`InputSet.repeated`, or discards the
+    capture when a late track has given no set anything since the
+    synchronizer was created or reset; ``partial`` hands it out without the
+    late tracks, listed in :attr:`InputSet.missing`; ``drop`` discards it. A
+    track that arrives after the deadline is not waited for, and its late
+    item does not compete with an on-time one: within ``tolerance_us`` a
+    track joins with its closest item that arrived by the deadline. Waiting is
+    measured from arrivals on the runtime's ``clock``; the robot's stamps are
+    only compared with each other, never with the runtime's clock. A capture
+    still waiting does not hold back an older one that is complete or past
+    its deadline, and the newest capture that can be handed out wins, as with
+    complete sets.
+
     Items are kept as pushed, without copying or checking them.
 
     Not thread-safe: it lives on the model's event loop and is touched only
@@ -193,11 +292,22 @@ class InputSynchronizer:
         tolerance_us: How far, in microseconds and on either side, a track's
             stamp may be from the reference stamp and still join its set. At
             least 0. Defaults to 0: the stamps must be equal.
+        deadline_us: How long, in microseconds on the runtime's clock after
+            a reference item arrived, its capture waits for late tracks. At
+            least 0. Defaults to ``None``: it waits for as long as the
+            reference ring holds it, and ``on_late`` never applies.
+        on_late: What a capture does with its late tracks once the deadline
+            has passed: ``"repeat_last"``, ``"partial"`` or ``"drop"`` (see
+            :data:`OnLate`). Defaults to ``"drop"``.
+        clock: The runtime's clock, in seconds, read when an item is pushed
+            without an arrival time and on every :meth:`take`. Defaults to
+            :func:`time.monotonic`.
 
     Raises:
         ValueError: There is no track at all, a track name appears twice,
             ``reference`` is not one of the tracks, ``buffer`` is less than
-            1, or ``tolerance_us`` is negative.
+            1, ``tolerance_us`` or ``deadline_us`` is negative, or
+            ``on_late`` is not one of :data:`ON_LATE`.
     """
 
     def __init__(
@@ -207,6 +317,9 @@ class InputSynchronizer:
         reference: str | None = None,
         buffer: int = SYNC_BUFFER_SIZE,
         tolerance_us: int = 0,
+        deadline_us: int | None = None,
+        on_late: OnLate = "drop",
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Create a synchronizer with an empty ring per track."""
         if isinstance(tracks, str) or isinstance(data_tracks, str):
@@ -229,18 +342,28 @@ class InputSynchronizer:
             raise ValueError(f"each track keeps at least 1 item, got buffer={buffer}")
         if tolerance_us < 0:
             raise ValueError(f"the tolerance is at least 0, got tolerance_us={tolerance_us}")
+        if deadline_us is not None and deadline_us < 0:
+            raise ValueError(f"the deadline is at least 0, got deadline_us={deadline_us}")
+        if on_late not in ON_LATE:
+            raise ValueError(f"on_late must be one of {list(ON_LATE)}, got {on_late!r}")
         self._reference = reference
         self._buffer = buffer
         self._tolerance_us = tolerance_us
+        self._deadline_us = deadline_us
+        self._on_late: OnLate = on_late
+        self._clock = clock
         self._rings = {name: _Ring(buffer) for name in names}
         self._last_taken: int | None = None
         self._last_used: dict[str, int] = {}
+        self._last_items: dict[str, tuple[int, Any]] = {}
         self._pushed = 0
         self._dropped = 0
         self._taken = 0
         self._skipped = 0
         self._trimmed = 0
         self._resets = 0
+        self._late = 0
+        self._late_dropped = 0
 
     @property
     def tracks(self) -> tuple[str, ...]:
@@ -267,7 +390,19 @@ class InputSynchronizer:
         """How far, in microseconds, a track's stamp may be from the reference stamp."""
         return self._tolerance_us
 
-    def push(self, track: str, capture_time_us: int, item: Any) -> None:
+    @property
+    def deadline_us(self) -> int | None:
+        """How long, in microseconds after its reference item arrived, a capture waits."""
+        return self._deadline_us
+
+    @property
+    def on_late(self) -> OnLate:
+        """What a capture does with its late tracks once the deadline has passed."""
+        return self._on_late
+
+    def push(
+        self, track: str, capture_time_us: int, item: Any, arrived_at: float | None = None
+    ) -> None:
         """Hold *item* on *track* under its capture stamp.
 
         Args:
@@ -275,6 +410,8 @@ class InputSynchronizer:
             capture_time_us: The item's capture stamp, in microseconds on the
                 robot's clock.
             item: The frame or data, kept as is.
+            arrived_at: When the item reached the runtime, in seconds on the
+                synchronizer's clock. Defaults to the clock's reading now.
 
         Raises:
             KeyError: *track* is not one of the synchronizer's tracks.
@@ -282,42 +419,45 @@ class InputSynchronizer:
         ring = self._rings.get(track)
         if ring is None:
             raise KeyError(f"unknown track {track!r}, expected one of {list(self._rings)}")
+        if arrived_at is None:
+            arrived_at = self._clock()
         self._pushed += 1
-        self._dropped += ring.push(capture_time_us, item)
+        self._dropped += ring.push(capture_time_us, item, arrived_at)
 
     def take(self) -> InputSet | None:
-        """Return the newest complete set newer than the last one taken, or ``None``.
+        """Return the newest set newer than the last one taken, or ``None``.
 
-        A set handed out discards, on every track, the items stamped at or
-        before the set's stamp or the item it used there, whichever is newer,
-        and complete sets older than it count as skipped. ``None`` changes
-        nothing.
+        The set is complete, or past its deadline and filled as ``on_late``
+        says. A set handed out discards, on every track, the items stamped at
+        or before the set's stamp or the item it used there, whichever is
+        newer, and the older sets that could have been handed out count as
+        skipped. A capture discarded by ``on_late`` loses its reference item
+        and counts in :attr:`SyncStats.late_dropped`, even when nothing is
+        handed out; otherwise ``None`` changes nothing.
         """
+        now = self._clock()
         reference = self._rings[self._reference]
-        for at in range(len(reference) - 1, -1, -1):
+        at = len(reference) - 1
+        while at >= 0:
             stamp = reference.stamps[at]
             if self._last_taken is not None and stamp <= self._last_taken:
                 return None
-            joined = self._join(stamp)
-            if joined is None:
+            joined = self._resolve(stamp, reference.arrivals[at], now)
+            if joined == "drop":
+                reference.remove(at)
+                self._late_dropped += 1
+            if not isinstance(joined, _Join):
+                at -= 1
                 continue
             self._skipped += sum(
                 1
-                for older in reference.stamps[:at]
+                for older, arrived in zip(
+                    reference.stamps[:at], reference.arrivals[:at], strict=True
+                )
                 if (self._last_taken is None or older > self._last_taken)
-                and self._join(older) is not None
+                and isinstance(self._resolve(older, arrived, now), _Join)
             )
-            for name, ring in self._rings.items():
-                self._trimmed += ring.trim(max(stamp, joined[name][0]))
-            self._last_taken = stamp
-            self._last_used = {name: used for name, (used, _) in joined.items()}
-            self._taken += 1
-            return InputSet(
-                capture_time_us=stamp,
-                frames={name: joined[name][1] for name in self._tracks},
-                data={name: joined[name][1] for name in self._data_tracks},
-                skew_us={name: used - stamp for name, (used, _) in joined.items()},
-            )
+            return self._hand_out(stamp, joined)
         return None
 
     def reset(self) -> None:
@@ -329,6 +469,7 @@ class InputSynchronizer:
             ring.clear()
         self._last_taken = None
         self._last_used = {}
+        self._last_items = {}
         self._resets += 1
 
     def stats(self) -> SyncStats:
@@ -340,15 +481,88 @@ class InputSynchronizer:
             skipped=self._skipped,
             trimmed=self._trimmed,
             resets=self._resets,
+            late=self._late,
+            late_dropped=self._late_dropped,
             buffered={name: len(ring) for name, ring in self._rings.items()},
         )
 
-    def _join(self, stamp: int) -> dict[str, tuple[int, Any]] | None:
-        """Return the stamp and item each track matches *stamp* with, or ``None`` if one can't."""
-        joined: dict[str, tuple[int, Any]] = {}
+    def _resolve(
+        self, stamp: int, arrived_at: float, now: float
+    ) -> _Join | Literal["wait", "drop"]:
+        """Return what each track gives the capture *stamp*, or whether it waits or is dropped.
+
+        Only arrivals and *now*, all on the runtime's clock, decide whether the
+        deadline has passed, counted in whole microseconds from the arrival of
+        the capture's reference item. An item that arrived after the deadline
+        is late for this capture even when it is held when the capture is
+        resolved, and never takes the place of an on-time item: a track
+        joins with its closest item that arrived in time, and is late only
+        when it has none.
+        """
+        items: dict[str, tuple[int, Any]] = {}
+        late: list[str] = []
+
+        def on_time(at: float) -> bool:
+            return not self._arrived_late(arrived_at, at)
+
         for name, ring in self._rings.items():
-            at = ring.nearest(stamp, self._tolerance_us, self._last_used.get(name))
+            at = ring.nearest(
+                stamp,
+                self._tolerance_us,
+                self._last_used.get(name),
+                None if name == self._reference else on_time,
+            )
             if at is None:
-                return None
-            joined[name] = (ring.stamps[at], ring.items[at])
-        return joined
+                late.append(name)
+            else:
+                items[name] = (ring.stamps[at], ring.items[at])
+        if not late:
+            return _Join(items)
+        if not self._past_deadline(arrived_at, now):
+            return "wait"
+        if self._on_late == "partial":
+            return _Join(items, missing=frozenset(late))
+        if self._on_late == "repeat_last" and all(name in self._last_items for name in late):
+            items.update({name: self._last_items[name] for name in late})
+            return _Join(items, repeated=frozenset(late))
+        return "drop"
+
+    def _arrived_late(self, arrived_at: float, at: float) -> bool:
+        """Return whether an item that reached the runtime at *at* came after the deadline.
+
+        An item that arrives exactly at the deadline, or with the reference
+        item itself under a zero deadline, is on time.
+        """
+        return (
+            self._deadline_us is not None
+            and round((at - arrived_at) * 1_000_000) > self._deadline_us
+        )
+
+    def _past_deadline(self, arrived_at: float, at: float) -> bool:
+        """Return whether *at* is past the deadline of a capture whose reference arrived then."""
+        return (
+            self._deadline_us is not None
+            and round((at - arrived_at) * 1_000_000) >= self._deadline_us
+        )
+
+    def _hand_out(self, stamp: int, joined: _Join) -> InputSet:
+        """Take the set *joined* gives the capture *stamp* and trim every ring behind it."""
+        fresh = {name: used for name, used in joined.items.items() if name not in joined.repeated}
+        for name, ring in self._rings.items():
+            used = fresh.get(name)
+            self._trimmed += ring.trim(stamp if used is None else max(stamp, used[0]))
+        self._last_taken = stamp
+        self._last_used.update({name: used for name, (used, _) in fresh.items()})
+        self._last_items.update(fresh)
+        self._taken += 1
+        if joined.repeated or joined.missing:
+            self._late += 1
+        items = joined.items
+        return InputSet(
+            capture_time_us=stamp,
+            frames={name: items[name][1] for name in self._tracks if name in items},
+            data={name: items[name][1] for name in self._data_tracks if name in items},
+            skew_us={name: used - stamp for name, (used, _) in items.items()},
+            repeated=joined.repeated,
+            missing=joined.missing,
+        )

@@ -31,7 +31,7 @@ from reactor_runtime.apps.robot.roles import (
     unknown_role_reason,
 )
 from reactor_runtime.apps.robot.roles import command_roles as _command_roles
-from reactor_runtime.apps.robot.sync import InputSynchronizer
+from reactor_runtime.apps.robot.sync import ON_LATE, InputSynchronizer, OnLate
 from reactor_runtime.apps.robot.types import Actions, Observation
 from reactor_runtime.core.fields import InputField
 from reactor_runtime.core.model import (
@@ -107,12 +107,16 @@ class ReactorRobotApp(ReactorApp):
     away, so cameras stamped independently of the state and of each other still
     form one capture. A frame that carries no capture stamp cannot be joined
     and is dropped and counted, with a warning naming its camera on the first
-    one of each session. The readers take every video track's frames, so camera
-    frames reach the policy only through the default ``process_input()``: an
-    override that reads a camera track itself competes with the readers and
-    gets at most the frames they have not taken yet. Tracks that are not video,
-    such as audio, are not read by the runtime and stay the subclass's to read.
-    The policy loop then runs one step at a time:
+    one of each session. A capture one of whose tracks has nothing to join with
+    waits for it, at most ``sync_deadline_ms`` after the capture's reference
+    item reached the runtime, as measured on the runtime's clock, never against
+    the robot's stamps; then ``on_late`` decides what the capture becomes. The
+    readers take every video track's frames, so camera frames reach the policy
+    only through the default ``process_input()``: an override that reads a
+    camera track itself competes with the readers and gets at most the frames
+    they have not taken yet. Tracks that are not video, such as audio, are not
+    read by the runtime and stay the subclass's to read. The policy loop then
+    runs one step at a time:
     ``process_input()``, ``generate()`` and ``process_output()``, under the
     step lock as on a ``ReactorApp``, and the output and report of each step
     as on a ``ReactorApp``. ``generate()`` runs on a worker thread, so the
@@ -203,6 +207,23 @@ class ReactorRobotApp(ReactorApp):
             :data:`SYNC_TOLERANCE_MS`; ``0`` asks for equal stamps. Kept to
             whole microseconds. A value that is not a finite number of at
             least 0 fails when the class is defined.
+        sync_deadline_ms: How long, in milliseconds after a capture's
+            reference item reached the runtime, the capture waits for a camera
+            frame or a state that has not arrived. Defaults to ``None``: it
+            waits until newer items push it out of the synchronizer, and
+            ``on_late`` never applies. Kept to whole microseconds. A value
+            that is neither ``None`` nor a finite number of at least 0 fails
+            when the class is defined.
+        on_late: What a capture does once ``sync_deadline_ms`` has passed
+            with tracks still missing.
+            ``"repeat_last"`` gives each one the frame or state of the last
+            observation again and lists it in :attr:`Observation.repeated`;
+            a capture whose late track has nothing to repeat yet in the
+            session is dropped. ``"partial"`` leaves the late cameras out of
+            ``frames``, and a late state as an empty ``state``, and lists
+            them in :attr:`Observation.missing`. ``"drop"``, the default,
+            discards the capture. Anything else fails when the class is
+            defined.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -232,6 +253,8 @@ class ReactorRobotApp(ReactorApp):
     default_role: ClassVar[str] = OPERATOR
     sync_reference: ClassVar[str | None] = None
     sync_tolerance_ms: ClassVar[float] = SYNC_TOLERANCE_MS
+    sync_deadline_ms: ClassVar[float | None] = None
+    on_late: ClassVar[OnLate] = "drop"
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
 
     _observed: ObserveBuffer
@@ -275,6 +298,7 @@ class ReactorRobotApp(ReactorApp):
                 "robot state takes in each observation; rename the camera"
             )
         _check_sync(cls.__qualname__, cameras, cls.sync_reference, cls.sync_tolerance_ms)
+        _check_late(cls.__qualname__, cls.sync_deadline_ms, cls.on_late)
         check_roles(cls.__qualname__, cls.roles, cls.default_role)
         cls.__robot_command_roles__ = _command_roles(cls, cls.roles)
 
@@ -299,6 +323,10 @@ class ReactorRobotApp(ReactorApp):
             data_tracks=(STATE_TRACK,),
             reference=self.sync_reference,
             tolerance_us=_tolerance_us(self.sync_tolerance_ms),
+            deadline_us=(
+                None if self.sync_deadline_ms is None else _tolerance_us(self.sync_deadline_ms)
+            ),
+            on_late=self.on_late,
         )
         self._unstamped = 0
         self._policy_steps = 0
@@ -322,13 +350,18 @@ class ReactorRobotApp(ReactorApp):
         steps the session ran before it, its ``capture_time_us`` is the stamp
         of the ``sync_reference`` track, and its ``skew_us`` gives, for every
         camera, its frame's stamp minus that stamp: zero for a frame stamped
-        exactly with it, never more than ``sync_tolerance_ms`` either way.
+        exactly with it, never more than ``sync_tolerance_ms`` either way for a
+        frame that joined in time. A capture handed out past
+        ``sync_deadline_ms`` lists its late tracks, camera names or ``state``,
+        in ``repeated`` or ``missing`` as ``on_late`` says; a repeated camera's
+        skew is that of the frame repeated, and a missing one has none.
         Override to shape the observation; call ``super()`` to take the
-        capture. In a streamed session the camera readers take every video frame as it
-        arrives, so camera frames reach the policy only through ``super()``:
-        an override that reads ``self.media.<camera>`` itself competes with
-        the readers and gets at most the frames they have not taken yet.
-        Tracks that are not video, such as audio, stay the override's to read.
+        capture. In a streamed session the camera readers take every video
+        frame as it arrives, so camera frames reach the policy only through
+        ``super()``: an override that reads ``self.media.<camera>`` itself
+        competes with the readers and gets at most the frames they have not
+        taken yet. Tracks that are not video, such as audio, stay the
+        override's to read.
 
         Returns:
             The :class:`Observation`. An override returns whatever its
@@ -343,18 +376,21 @@ class ReactorRobotApp(ReactorApp):
         if taken is None:
             raise ApplicationError(NO_OBSERVATION)
         frames: dict[str, _Received] = dict(taken.frames)
-        state: _Received = taken.data[STATE_TRACK]
+        state: _Received | None = taken.data.get(STATE_TRACK)
+        parts = {**frames} if state is None else {**frames, STATE_TRACK: state}
         self._capture = _StepCapture(
             step=self._policy_steps,
             capture_time_us=taken.capture_time_us,
-            received_at=min(part.at for part in (state, *frames.values())),
+            received_at=min(part.at for name, part in parts.items() if name not in taken.repeated),
         )
         return Observation(
             step=self._policy_steps,
             capture_time_us=taken.capture_time_us,
             frames={name: part.item.data for name, part in frames.items()},
-            state=state.item,
+            state={} if state is None else state.item,
             skew_us={name: taken.skew_us[name] for name in frames},
+            repeated=taken.repeated,
+            missing=taken.missing,
         )
 
     async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
@@ -755,7 +791,10 @@ class ReactorRobotApp(ReactorApp):
     def _push_state(self, entry: StampedState) -> None:
         """Hand one stamped robot state to the synchronizer, with when it arrived."""
         self._sync.push(
-            STATE_TRACK, entry.capture_time_us, _Received(entry.state, entry.received_at)
+            STATE_TRACK,
+            entry.capture_time_us,
+            _Received(entry.state, entry.received_at),
+            arrived_at=entry.received_at,
         )
 
     def _take_frame(self, camera: str, frame: InputFrame, source: ConnId | None) -> None:
@@ -777,7 +816,8 @@ class ReactorRobotApp(ReactorApp):
                 )
             self._unstamped += 1
             return
-        self._sync.push(camera, frame.capture_time_us, _Received(frame, time.monotonic()))
+        now = time.monotonic()
+        self._sync.push(camera, frame.capture_time_us, _Received(frame, now), arrived_at=now)
         self._pushed.set()
 
 
@@ -851,6 +891,28 @@ def _check_sync(owner: str, cameras: tuple[str, ...], reference: Any, tolerance_
             f"{owner}.sync_tolerance_ms must be a finite number of milliseconds of at least 0, "
             f"got {tolerance_ms!r}"
         )
+
+
+def _check_late(owner: str, deadline_ms: Any, on_late: Any) -> None:
+    """Check a class's ``sync_deadline_ms`` and ``on_late`` settings.
+
+    Raises:
+        TypeError: ``sync_deadline_ms`` is neither ``None`` nor a finite
+            number of at least 0, or ``on_late`` is not one of
+            :data:`~reactor_runtime.apps.robot.sync.ON_LATE`.
+    """
+    if deadline_ms is not None and (
+        isinstance(deadline_ms, bool)
+        or not isinstance(deadline_ms, int | float)
+        or not math.isfinite(deadline_ms)
+        or deadline_ms < 0
+    ):
+        raise TypeError(
+            f"{owner}.sync_deadline_ms must be None or a finite number of milliseconds of at "
+            f"least 0, got {deadline_ms!r}"
+        )
+    if not isinstance(on_late, str) or on_late not in ON_LATE:
+        raise TypeError(f"{owner}.on_late must be one of {', '.join(ON_LATE)}, got {on_late!r}")
 
 
 def _tolerance_us(tolerance_ms: float) -> int:

@@ -42,9 +42,11 @@ class Observation:
             was stamped apart from it. A camera missing from the mapping has no
             measured skew.
         repeated: The cameras whose frame is the last one seen again, because
-            no new frame arrived in time for this capture. Empty by default.
+            no new frame arrived in time for this capture, and ``"state"``
+            when the state is repeated the same way. Empty by default.
         missing: The cameras that have no frame in this observation, and so no
-            key in ``frames``. Empty by default.
+            key in ``frames``, and ``"state"`` when the capture's state did
+            not arrive in time and ``state`` is empty. Empty by default.
     """
 
     step: int
