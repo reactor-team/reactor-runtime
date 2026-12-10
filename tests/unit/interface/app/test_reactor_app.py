@@ -256,7 +256,13 @@ async def test_session_started_and_ended_hooks_fire() -> None:
 
 
 class ClosingModel(Model):
-    """Records when its session-end seam runs, and what it sees then."""
+    """Records when its session-end seam runs, and what it sees then.
+
+    The seam is the runtime's own, for its app classes: a class outside the
+    runtime may not replace it, so this one declares a module inside it.
+    """
+
+    __module__ = "reactor_runtime.tests"
 
     async def _before_session_ended(self) -> None:
         self.calls.append(("before", self._live.is_set(), self._step_lock.locked()))
