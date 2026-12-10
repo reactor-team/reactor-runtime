@@ -20,6 +20,7 @@ from reactor_runtime.apps.robot.executed import (
     ExecutedError,
     ExecutedReports,
     Trigger,
+    check_executed_timeout,
     parse_executed,
 )
 from reactor_runtime.apps.robot.history import HISTORY_FILL, HistoryFill, HistoryWindow
@@ -343,6 +344,16 @@ class ReactorRobotApp(ReactorApp):
             when the policy loop starts, when the last client leaves and
             when the last connection whose role steps leaves. Anything else
             fails when the class is defined.
+        executed_timeout_ms: How long, in milliseconds, a ``trigger =
+            "executed"`` loop waits for the report of the chunk it sent,
+            counted from when the ``actions`` left. Past it, the loop goes
+            on as if the robot had reported nothing: the next observation's
+            ``executed_rows`` is ``None``, the chunk's report is ignored if
+            it comes later, and ``robot_status`` counts the miss in
+            ``executed_timeouts``. ``None``, the default, waits until the
+            report comes or the wait is dropped. Ignored with ``"tick"``.
+            A value that is neither ``None`` nor a finite number above 0
+            fails when the class is defined.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -365,9 +376,9 @@ class ReactorRobotApp(ReactorApp):
     (:class:`~reactor_runtime.apps.robot.status.RobotStatus`): the steps run,
     the connections per role, the synchronizer's and the ``observe``
     messages' counts, the frames refused, the steps answered with
-    ``actions_failed``, whether the policy is on, and the latency from a
-    capture on the robot to its ``actions`` leaving the runtime, as its
-    median and 95th percentile over the newest
+    ``actions_failed``, the ``executed`` waits that timed out, whether the
+    policy is on, and the latency from a capture on the robot to its
+    ``actions`` leaving the runtime, as its median and 95th percentile over the newest
     :data:`~reactor_runtime.apps.robot.status.LATENCY_WINDOW`
     steps. Counts run from the start of the session. A connection gets one
     right after its ``joined``; every connection gets one when a connection
@@ -443,6 +454,7 @@ class ReactorRobotApp(ReactorApp):
     views: ClassVar[Collection[str] | None] = None
     __robot_views__: ClassVar[Mapping[str, type[Output]]] = MappingProxyType({})
     trigger: ClassVar[Trigger] = "tick"
+    executed_timeout_ms: ClassVar[float | None] = None
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
 
     _observed: ObserveBuffer
@@ -459,6 +471,7 @@ class ReactorRobotApp(ReactorApp):
     """Set when the live gate drops, waking a loop that waits for its next slot."""
     _capture: _StepCapture | None
     _actions_failed: int
+    _executed_timeouts: int
     _latency: LatencyWindow
     _clock_offset_us: int | None
     _status_base: SyncStats
@@ -509,6 +522,7 @@ class ReactorRobotApp(ReactorApp):
                 f"{cls.__qualname__}.trigger must be one of {', '.join(TRIGGERS)}, "
                 f"got {cls.trigger!r}"
             )
+        check_executed_timeout(cls.__qualname__, cls.executed_timeout_ms)
         check_roles(cls.__qualname__, cls.roles, cls.default_role)
         cls.__robot_command_roles__ = _command_roles(cls, cls.roles)
         cls.__robot_views__ = declare_views(
@@ -563,13 +577,16 @@ class ReactorRobotApp(ReactorApp):
         self._observing: set[asyncio.Task[None]] = set()
         self._capture = None
         self._actions_failed = 0
+        self._executed_timeouts = 0
         self._latency = LatencyWindow()
         self._clock_offset_us = None
         self._status_base = self._sync.stats()
         self._status_key = None
         self._status_to = None
         self._views = None
-        self._reports = ExecutedReports()
+        self._reports = ExecutedReports(
+            None if self.executed_timeout_ms is None else self.executed_timeout_ms / 1000.0
+        )
         self._policy_on = asyncio.Event()
         self._policy_on.set()
 
@@ -1041,6 +1058,7 @@ class ReactorRobotApp(ReactorApp):
                 self._refusing.clear()
                 self._unstamped = 0
                 self._actions_failed = 0
+                self._executed_timeouts = 0
                 self._latency.clear()
                 self._clock_offset_us = None
                 self._status_base = self._sync.stats()
@@ -1069,7 +1087,8 @@ class ReactorRobotApp(ReactorApp):
         holds once the gate drops. A view frame still queued when the gate
         drops is not emitted, and every view frame is stamped with the session
         the loop serves. With ``trigger = "executed"``, a step that sent a
-        chunk holds the next one until the robot reports it.
+        chunk holds the next one until the robot reports it, or until
+        ``executed_timeout_ms`` has passed.
 
         Raises:
             Exception: Whatever :meth:`process_output` raised, which by default
@@ -1119,10 +1138,14 @@ class ReactorRobotApp(ReactorApp):
             while is_open():
                 _raise_failed(readers)
                 if self._reports.awaiting is not None:
-                    # Bounded, so the loop sees the gate drop while it waits.
+                    self._expire_executed_wait()
+                    remaining = self._reports.remaining()
+                    poll = READ_POLL_S if remaining is None else min(READ_POLL_S, remaining)
+                    # Bounded, so the loop sees the gate drop and the timeout while it waits.
                     with contextlib.suppress(TimeoutError):
-                        async with asyncio.timeout(READ_POLL_S):
+                        async with asyncio.timeout(poll):
                             await self._reports.wait()
+                    self._expire_executed_wait()
                     continue
                 if not self._policy_on.is_set():
                     # Bounded, so the loop sees the gate drop while it waits.
@@ -1154,6 +1177,18 @@ class ReactorRobotApp(ReactorApp):
     async def _emit_view(self, output: Output, interval_s: float | None) -> None:
         """Emit one view frame at its camera's rate, dropping it downstream rather than waiting."""
         await self.emit(output, compute_time=interval_s, drop=True)
+
+    def _expire_executed_wait(self) -> None:
+        """End the wait for an ``executed`` report once ``executed_timeout_ms`` has passed."""
+        step = self._reports.expire()
+        if step is None:
+            return
+        self._executed_timeouts += 1
+        logger.warning(
+            "executed report timed out: the loop goes on without it",
+            step=step,
+            timeout_ms=self.executed_timeout_ms,
+        )
 
     async def _policy_step(self, pacer: PolicyPacer) -> bool:
         """Run one step of the policy loop; return whether it ran or was refused."""
@@ -1276,6 +1311,7 @@ class ReactorRobotApp(ReactorApp):
             observe=observe_counts(self._observed.stats()),
             unstamped=self._unstamped,
             actions_failed=self._actions_failed,
+            executed_timeouts=self._executed_timeouts,
             clock_offset_us=self._clock_offset_us,
             capture_to_action_p50_ms=p50,
             capture_to_action_p95_ms=p95,

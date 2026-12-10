@@ -14,11 +14,19 @@ class's ``trigger`` set to ``"executed"``, the policy loop waits for that report
 before it takes its next observation; with ``"tick"`` it never waits. Either
 way, the rows reported reach the next observation as
 :attr:`~reactor_runtime.apps.robot.Observation.executed_rows`.
+
+A robot that never reports would hold an ``"executed"`` loop forever. The
+class's ``executed_timeout_ms`` bounds the wait: once that long has passed
+since the chunk was sent, the loop goes on, the next observation's
+``executed_rows`` is ``None``, a report for that chunk arriving later is
+ignored, and ``robot_status`` counts the miss as ``executed_timeouts``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
+import time
 from typing import Any, Literal
 
 EXECUTED = "executed"
@@ -32,6 +40,31 @@ Trigger = Literal["tick", "executed"]
 
 TRIGGERS: tuple[Trigger, ...] = ("tick", "executed")
 """The values the ``trigger`` setting takes."""
+
+
+def check_executed_timeout(owner: str, timeout_ms: Any) -> None:
+    """Check a class's ``executed_timeout_ms`` setting.
+
+    Args:
+        owner: The class's name, for the error.
+        timeout_ms: The setting's value.
+
+    Raises:
+        TypeError: *timeout_ms* is neither ``None`` nor a finite number of
+            milliseconds above 0.
+    """
+    if timeout_ms is None:
+        return
+    if (
+        isinstance(timeout_ms, bool)
+        or not isinstance(timeout_ms, int | float)
+        or not math.isfinite(timeout_ms)
+        or timeout_ms <= 0
+    ):
+        raise TypeError(
+            f"{owner}.executed_timeout_ms must be None or a finite number of milliseconds "
+            f"above 0, got {timeout_ms!r}"
+        )
 
 
 class ExecutedError(ValueError):
@@ -81,14 +114,25 @@ class ExecutedReports:
     step not sent, is ignored. The rows of a report that counts are held for
     the next observation, which takes them with :meth:`take_rows`.
 
+    With a timeout, a wait not ended by a report within it ends when
+    :meth:`expire` is called past its deadline; that chunk's report no longer
+    counts.
+
     Not thread-safe: it lives on the model's event loop and is touched only
     there.
+
+    Args:
+        timeout_s: How long, in seconds on the runtime's monotonic clock, a
+            wait lasts at most from :meth:`sent`. ``None``, the default,
+            waits until the report comes or the wait is dropped.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, timeout_s: float | None = None) -> None:
         """Create the reports of a session that has sent no chunk."""
+        self._timeout_s = timeout_s
         self._sent: int | None = None
         self._awaiting: int | None = None
+        self._deadline: float | None = None
         self._rows: int | None = None
         # Set exactly while no report is awaited, so a reset wakes every waiter.
         self._reported = asyncio.Event()
@@ -99,33 +143,86 @@ class ExecutedReports:
         """The step whose report the policy loop waits for, or ``None`` when it does not wait."""
         return self._awaiting
 
-    def sent(self, step: int, *, wait: bool) -> None:
+    def sent(self, step: int, *, wait: bool, now: float | None = None) -> None:
         """Note that the chunk of *step* went to the robot, dropping rows not taken yet.
 
         Args:
             step: The step of the ``actions`` message sent.
             wait: Whether the policy loop waits for this chunk's report.
+            now: The runtime's monotonic clock in seconds when it was sent;
+                read from :func:`time.monotonic` when ``None``.
         """
         self._sent = step
         self._rows = None
         self._awaiting = step if wait else None
+        self._deadline = None
         if wait:
             self._reported.clear()
+            if self._timeout_s is not None:
+                self._deadline = (time.monotonic() if now is None else now) + self._timeout_s
         else:
             self._reported.set()
 
-    def report(self, step: int, rows: int) -> bool:
-        """Take the robot's report that it played *rows* rows of *step*'s chunk.
+    def remaining(self, now: float | None = None) -> float | None:
+        """Return the seconds left before the wait times out, at least 0.
+
+        ``None`` when no report is awaited or the wait has no timeout.
+        """
+        if self._awaiting is None or self._deadline is None:
+            return None
+        return max(0.0, self._deadline - (time.monotonic() if now is None else now))
+
+    def expire(self, now: float | None = None) -> int | None:
+        """End the wait if its deadline has passed, and return the step it was for.
+
+        The chunk's report no longer counts once its wait has timed out, so
+        the next observation's rows stay ``None``.
+
+        Args:
+            now: The runtime's monotonic clock in seconds; read from
+                :func:`time.monotonic` when ``None``.
 
         Returns:
-            Whether the report counts: it is for the newest chunk sent. A
-            report that counts ends the wait for that chunk.
+            The step whose wait timed out, or ``None`` when no report is
+            awaited, the wait has no timeout, or its deadline has not passed.
+        """
+        remaining = self.remaining(now)
+        if remaining is None or remaining > 0:
+            return None
+        step = self._awaiting
+        self._sent = None
+        self._awaiting = None
+        self._deadline = None
+        self._rows = None
+        self._reported.set()
+        return step
+
+    def report(self, step: int, rows: int, now: float | None = None) -> bool:
+        """Take the robot's report that it played *rows* rows of *step*'s chunk.
+
+        A report for an awaited chunk that comes at or past the wait's deadline
+        does not count, whether or not :meth:`expire` has run yet: the wait is
+        left for :meth:`expire` to end as timed out.
+
+        Args:
+            step: The step of the chunk played.
+            rows: How many of its rows were played.
+            now: The runtime's monotonic clock in seconds; read from
+                :func:`time.monotonic` when ``None``.
+
+        Returns:
+            Whether the report counts: it is for the newest chunk sent, and
+            within its wait's deadline when it is awaited. A report that counts
+            ends the wait for that chunk.
         """
         if step != self._sent:
+            return False
+        if self._awaiting == step and self.remaining(now) == 0:
             return False
         self._rows = rows
         if self._awaiting == step:
             self._awaiting = None
+            self._deadline = None
             self._reported.set()
         return True
 
@@ -155,5 +252,6 @@ class ExecutedReports:
         """
         self._sent = None
         self._awaiting = None
+        self._deadline = None
         self._rows = None
         self._reported.set()
