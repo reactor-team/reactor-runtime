@@ -23,13 +23,13 @@ from reactor_runtime import session_started
 from reactor_runtime.apps.avatar import AvatarInput, AvatarOutput, ReactorAvatarApp
 
 
-class Aura(ReactorAvatarApp):
+class Talker(ReactorAvatarApp):
     fps = 16
     frames_per_call = 16           # 1.0 s of video per generate() call
     default_portrait = "portrait.jpg"
 
     def load(self, config_path):
-        self.engine = AuraEngine(config_path)
+        self.engine = TalkerEngine(config_path)
 
     def generate(self, input: AvatarInput) -> AvatarOutput:
         if input.portrait is not None:

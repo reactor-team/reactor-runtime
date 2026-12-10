@@ -598,11 +598,12 @@ class _AvatarLoop:
             except Exception as error:
                 return StepCompleted(error=f"{type(error).__name__}: {error}", elapsed=elapsed)
             elapsed += time.perf_counter() - started
-            n = int(rendered.shape[0])
-            if not n:
+            if not rendered.shape[0]:
                 return StepCompleted(error="generate() returned no frames", elapsed=elapsed)
+            # The call the clip ends in keeps only the frames its speech fills.
+            n = min(int(rendered.shape[0]), -(-speech_samples // spf))
             used = min(n * spf, call_samples)
-            frames.append(rendered)
+            frames.append(rendered[:n])
             audio.append(speech[:used])
             pending = pending[min(speech_samples, used) :]
         try:
@@ -643,13 +644,13 @@ class ReactorAvatarApp(ReactorApp):
     and ``generate()``. Each ``generate()`` call gets a fixed length of speech
     and returns the frames of the face saying it::
 
-        class Aura(ReactorAvatarApp):
+        class Talker(ReactorAvatarApp):
             fps = 16
             frames_per_call = 16
             default_portrait = "portrait.jpg"
 
             def load(self, config_path):
-                self.engine = AuraEngine(config_path)
+                self.engine = TalkerEngine(config_path)
 
             def generate(self, input: AvatarInput) -> AvatarOutput:
                 if input.portrait is not None:

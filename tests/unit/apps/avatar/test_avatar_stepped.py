@@ -31,12 +31,25 @@ async def test_a_request_returns_the_video_of_its_whole_clip(stepped: Harness[Fa
     assert report.bundle is not None
     video = report.bundle.tracks["main_video"].data
     audio = report.bundle.tracks["main_audio"].data.reshape(-1)
-    assert video.shape[0] == 15  # three calls of five frames
+    assert video.shape[0] == 13  # 12.5 frames of speech, to the whole frame
+    assert audio.size == 13 * 480
     assert int((audio == 1000).sum()) == round(0.25 * SPEECH_RATE)
-    assert report.data == b'{"frames":15,"seconds":0.3}'
+    assert report.data == b'{"frames":13,"seconds":0.26}'
     assert [i.kind for i in stepped.app.inputs] == ["speech"] * 3
     assert stepped.app.inputs[0].portrait is not None
     assert stepped.chunks == []
+
+
+async def test_a_short_first_call_hands_its_speech_to_the_next(stepped: Harness[Face]) -> None:
+    stepped.app.frames = 3
+    stepped.step("r1", clip(0.1))
+    await stepped.until(lambda: bool(stepped.reports))
+
+    (report,) = stepped.reports
+    assert report.bundle is not None
+    assert report.bundle.tracks["main_video"].data.shape[0] == 5  # three, then the two left
+    assert report.bundle.tracks["main_audio"].data.size == 5 * 480
+    assert len(stepped.app.inputs) == 2
 
 
 async def test_a_second_request_continues_the_session(stepped: Harness[Face]) -> None:
