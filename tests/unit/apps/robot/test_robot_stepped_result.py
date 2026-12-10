@@ -87,6 +87,12 @@ class DataArm(ChunkArm):
         return StepCompleted(data={"mine": True})
 
 
+class ExecutedArm(ChunkArm):
+    """Waits for the robot's executed report before a streamed step."""
+
+    trigger = "executed"
+
+
 class LimitedArm(ChunkArm):
     """Ends each episode at its second step."""
 
@@ -104,7 +110,7 @@ class ErrorArm(ChunkArm):
 def _seed_registries(
     isolate_interface_registries: None, register_model: Callable[[type], None]
 ) -> None:
-    for cls in (ChunkArm, FlakyArm, UnserializableArm, DataArm, ErrorArm, LimitedArm):
+    for cls in (ChunkArm, FlakyArm, UnserializableArm, DataArm, ErrorArm, LimitedArm, ExecutedArm):
         register_model(cls)
 
 
@@ -342,11 +348,19 @@ async def test_the_requester_reads_the_actions_others_got_even_if_process_output
     assert actions_data(message) == _data(step)
 
 
-async def test_a_stepped_chunk_is_not_awaited_for_an_executed_report(stepped: Stepped) -> None:
-    stepped.step("r1", 50_000, 1)
-    await stepped.settle()
+async def test_a_stepped_chunk_is_not_awaited_for_an_executed_report() -> None:
+    # With trigger = "executed", a streamed chunk would be awaited: the
+    # stepped one must not be, as the next request is its own trigger.
+    harness = await _stepped(ExecutedArm())
+    try:
+        harness.step("r1", 50_000, 1)
+        await harness.settle()
+    finally:
+        await harness.stop()
 
-    assert stepped.app._reports.awaiting is None
+    assert harness.refusals == []
+    assert len(harness.steps) == 1
+    assert harness.app._reports.awaiting is None
 
 
 def test_send_to_others_skips_the_requester() -> None:
