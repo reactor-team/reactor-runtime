@@ -149,10 +149,12 @@ class ReactorApp(ReactorCore):
             deployment of it, may be set: today only ``livekit``, the room
             signals. Deployment settings such as ``max_batch`` stay in
             ``reactor.yaml``. A subclass inherits the block, and the runtime
-            lays the layers key by key when the model loads: the base
-            classes first, then each subclass, then ``reactor.yaml``, each
-            replacing the keys it names (``rpc``, ``topics``,
-            ``media_inputs``). The block takes the shapes YAML reads into:
+            lays the layers when the model loads: the base classes first,
+            then each subclass, then ``reactor.yaml``. Each layer adds RPC
+            methods and media inputs to the ones below it, replaces those it
+            names again, and removes those it sets to null (an RPC entry's
+            ``command`` or ``message``, a media input's track); ``topics``
+            is replaced whole. The block takes the shapes YAML reads into:
             the ``livekit`` block, each RPC entry, and ``media_inputs`` are
             ``dict`` objects, and ``rpc`` and ``topics`` are ``list`` objects;
             other mapping and sequence types are refused. A ``manifest`` that

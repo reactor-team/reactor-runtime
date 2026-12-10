@@ -185,7 +185,11 @@ MANIFEST_LIVEKIT = "runtime.livekit"
 """Where the manifest's LiveKit block lives, as its refusals name it."""
 
 LIVEKIT_KEYS = ("rpc", "topics", "media_inputs")
-"""The keys of a LiveKit block, each replaced whole by a layer that names it."""
+"""The keys of a LiveKit block.
+
+A layer merges ``rpc`` by method and ``media_inputs`` by source, and replaces
+``topics`` whole (see :meth:`LiveKitConfig.over`).
+"""
 
 
 @dataclass(frozen=True)
@@ -198,10 +202,11 @@ class LiveKitConfig:
     tracks by name. The block adds the room's own signals on top of that.
 
     A model class can bring the block itself, in its ``manifest`` class
-    attribute. The runtime lays the layers over one another key by key: the
-    base classes first, then each subclass, then ``reactor.yaml``. A layer
-    replaces each key it names, whole, and leaves the others to the layers
-    below it (see :meth:`over`).
+    attribute. The runtime lays the layers over one another: the base classes
+    first, then each subclass, then ``reactor.yaml``. A layer adds its RPC
+    methods and media inputs to the ones below it, replaces the ones it names
+    again, and removes the ones it sets to null; it replaces ``topics`` whole
+    when it names the key (see :meth:`over`).
 
     Attributes:
         rpc: RPC methods connected to commands or messages.
@@ -210,17 +215,23 @@ class LiveKitConfig:
         media_inputs: Byte stream topics or remote track names, each mapped to
             the declared input track it feeds. Held read-only, and left out of
             the hash, so the configuration stays hashable.
-        named: Each key a layer set, mapped to where it was set, such as
-            ``runtime.livekit`` or ``Talker.manifest.livekit``, which its
-            refusals name. A key that holds a value and is not listed is taken
-            as set in ``runtime.livekit``, so every key with a value takes
-            part in the layering; a key listed with no value is one a layer
-            cleared. Left out of the hash and of comparison.
+        removed_rpc: RPC methods this layer removes from the layers below it.
+        removed_media_inputs: Media input sources this layer removes from the
+            layers below it.
+        named: Where each key, RPC method (``rpc.<method>``) and media input
+            (``media_inputs.<source>``) was set, such as ``runtime.livekit`` or
+            ``Talker.manifest.livekit``, which its refusals name. A key that
+            holds a value and is not listed is taken as set in
+            ``runtime.livekit``, so every key with a value takes part in the
+            layering; a key listed with no value is one a layer cleared. Left
+            out of the hash and of comparison.
     """
 
     rpc: tuple[LiveKitRpcMethod, ...] = ()
     topics: tuple[str, ...] = ()
     media_inputs: Mapping[str, str] = field(default_factory=dict, hash=False)
+    removed_rpc: frozenset[str] = frozenset()
+    removed_media_inputs: frozenset[str] = frozenset()
     named: Mapping[str, str] = field(default_factory=dict, hash=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -243,6 +254,11 @@ class LiveKitConfig:
         way. Unknown keys are ignored so a manifest can carry forward-looking
         settings.
 
+        An RPC entry whose ``command`` or ``message`` is null, and a media
+        input whose track is null, removes that method or source from the
+        layers below this one. An empty ``rpc`` list or ``media_inputs``
+        mapping adds nothing and removes nothing.
+
         Args:
             block: The block, as YAML reads it.
             where: Where the block lives, such as ``runtime.livekit``, which
@@ -250,32 +266,56 @@ class LiveKitConfig:
 
         Raises:
             LiveKitBlockError: The block, or one of its entries, has the wrong
-                shape, or an inbound method is listed twice.
+                shape, an inbound method is listed twice, or a method or
+                source is both removed and set.
         """
         if not isinstance(block, dict):
             raise LiveKitBlockError(f"{where} must be a mapping")
+        rpc, removed_rpc = _livekit_rpc(block["rpc"], where) if "rpc" in block else ((), set())
+        media_inputs, removed_media_inputs = (
+            _livekit_media_inputs(block["media_inputs"], where)
+            if "media_inputs" in block
+            else ({}, set())
+        )
+        named = {key: where for key in LIVEKIT_KEYS if key in block}
+        named.update({f"rpc.{m}": where for m in {e.method for e in rpc} | removed_rpc})
+        named.update({f"media_inputs.{s}": where for s in {*media_inputs, *removed_media_inputs}})
         return cls(
-            rpc=_livekit_rpc(block["rpc"], where) if "rpc" in block else (),
+            rpc=rpc,
             topics=_livekit_topics(block["topics"], where) if "topics" in block else (),
-            media_inputs=(
-                _livekit_media_inputs(block["media_inputs"], where)
-                if "media_inputs" in block
-                else {}
-            ),
-            named={key: where for key in LIVEKIT_KEYS if key in block},
+            media_inputs=media_inputs,
+            removed_rpc=frozenset(removed_rpc),
+            removed_media_inputs=frozenset(removed_media_inputs),
+            named=named,
         )
 
     def over(self, base: LiveKitConfig) -> LiveKitConfig:
-        """Return this layer laid over *base*: each key it names, and every other key of *base*."""
+        """Return this layer laid over *base*.
 
-        def layer(key: str) -> LiveKitConfig:
-            return self if key in self.named else base
-
+        The RPC methods and media inputs of *base* stay, except the ones this
+        layer names again or removes. A method this layer names replaces every
+        entry *base* has for it, so an inbound method keeps one handler.
+        ``topics`` is replaced whole when this layer names the key.
+        """
+        mine = {entry.method for entry in self.rpc}
+        gone = mine | self.removed_rpc
+        rpc = (*(e for e in base.rpc if e.method not in gone), *self.rpc)
+        media_inputs = {
+            source: track
+            for source, track in base.media_inputs.items()
+            if source not in self.removed_media_inputs
+        }
+        media_inputs.update(self.media_inputs)
+        named: dict[str, str] = {**base.named, **self.named}
+        for method in self.removed_rpc:
+            named.pop(f"rpc.{method}", None)
+        for source in self.removed_media_inputs:
+            named.pop(f"media_inputs.{source}", None)
         return LiveKitConfig(
-            rpc=layer("rpc").rpc,
-            topics=layer("topics").topics,
-            media_inputs=layer("media_inputs").media_inputs,
-            named={**base.named, **self.named},
+            rpc=rpc,
+            topics=self.topics if "topics" in self.named else base.topics,
+            media_inputs=media_inputs,
+            named=named,
         )
 
     def check(
@@ -297,32 +337,35 @@ class LiveKitConfig:
                 the model does not declare, and where it was set.
         """
         for entry in self.rpc:
+            where = self._where("rpc", entry.method)
             if entry.command is not None and entry.command not in commands:
                 raise LiveKitBlockError(
-                    f"{self._where('rpc')}.rpc: method {entry.method!r} runs command "
+                    f"{where}.rpc: method {entry.method!r} runs command "
                     f"{entry.command!r}, which the model does not declare"
                 )
             if entry.message is not None and entry.message not in messages:
                 raise LiveKitBlockError(
-                    f"{self._where('rpc')}.rpc: method {entry.method!r} is called for message "
+                    f"{where}.rpc: method {entry.method!r} is called for message "
                     f"{entry.message!r}, which the model does not declare"
                 )
         for source, track in self.media_inputs.items():
             if track not in input_tracks:
                 raise LiveKitBlockError(
-                    f"{self._where('media_inputs')}.media_inputs: {source!r} feeds input "
-                    f"track {track!r}, which the model does not declare"
+                    f"{self._where('media_inputs', source)}.media_inputs: {source!r} feeds "
+                    f"input track {track!r}, which the model does not declare"
                 )
 
-    def _where(self, key: str) -> str:
-        return self.named.get(key, MANIFEST_LIVEKIT)
+    def _where(self, key: str, entry: str) -> str:
+        return self.named.get(f"{key}.{entry}") or self.named.get(key, MANIFEST_LIVEKIT)
 
 
-def _livekit_rpc(raw: Any, where: str) -> tuple[LiveKitRpcMethod, ...]:
+def _livekit_rpc(raw: Any, where: str) -> tuple[tuple[LiveKitRpcMethod, ...], set[str]]:
+    """Read an ``rpc`` list into its entries and the methods it removes."""
     if not isinstance(raw, list):
         raise LiveKitBlockError(f"{where}.rpc must be a list")
     entries: list[LiveKitRpcMethod] = []
     inbound: set[str] = set()
+    removed: set[str] = set()
     for index, item in enumerate(raw):
         at = f"{where}.rpc[{index}]"
         if not isinstance(item, dict):
@@ -334,8 +377,11 @@ def _livekit_rpc(raw: Any, where: str) -> tuple[LiveKitRpcMethod, ...]:
             raise LiveKitBlockError(f"{at} needs exactly one of 'command' and 'message'")
         key = "command" if "command" in item else "message"
         target = item.get(key)
+        if target is None:
+            removed.add(method)
+            continue
         if not isinstance(target, str) or not target:
-            raise LiveKitBlockError(f"{at}.{key} must be a non-empty string")
+            raise LiveKitBlockError(f"{at}.{key} must be a non-empty string, or null")
         if key == "message":
             entries.append(LiveKitRpcMethod(method=method, message=target))
             continue
@@ -344,7 +390,10 @@ def _livekit_rpc(raw: Any, where: str) -> tuple[LiveKitRpcMethod, ...]:
             raise LiveKitBlockError(f"{at}: method {method!r} already runs a command")
         inbound.add(method)
         entries.append(LiveKitRpcMethod(method=method, command=target))
-    return tuple(entries)
+    both = removed & {entry.method for entry in entries}
+    if both:
+        raise LiveKitBlockError(f"{where}.rpc: method {min(both)!r} is both removed and set")
+    return tuple(entries), removed
 
 
 def _livekit_topics(raw: Any, where: str) -> tuple[str, ...]:
@@ -353,14 +402,19 @@ def _livekit_topics(raw: Any, where: str) -> tuple[str, ...]:
     return tuple(raw)
 
 
-def _livekit_media_inputs(raw: Any, where: str) -> dict[str, str]:
+def _livekit_media_inputs(raw: Any, where: str) -> tuple[dict[str, str], set[str]]:
+    """Read a ``media_inputs`` mapping into its sources and the sources it removes."""
     if not isinstance(raw, dict) or not all(
-        isinstance(k, str) and k and isinstance(v, str) and v for k, v in raw.items()
+        isinstance(k, str) and k and (v is None or (isinstance(v, str) and v))
+        for k, v in raw.items()
     ):
         raise LiveKitBlockError(
-            f"{where}.media_inputs must map non-empty source names to input track names"
+            f"{where}.media_inputs must map non-empty source names to input track names, or null"
         )
-    return dict(raw)
+    return (
+        {k: v for k, v in raw.items() if v is not None},
+        {k for k, v in raw.items() if v is None},
+    )
 
 
 DEFAULT_SHM_INPUT_BYTES = 1 << 20

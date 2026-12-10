@@ -72,6 +72,9 @@ def render(path: Path, version: str = _DEFAULT_VERSION) -> dict[str, Any]:
             command, message, or input track the model does not declare.
         SystemExit: If the directory holds no manifest, or the manifest names no
             model — the same way the runtime's own manifest reader answers.
+        TypeError: If the model class, imported, brings a malformed
+            ``manifest``: one that is not a mapping, sets a key a class cannot
+            set, or holds a LiveKit block of the wrong shape.
         Exception: Whatever importing the model's own module raises, with its
             traceback, which is what names the line that failed.
     """
@@ -124,6 +127,8 @@ def main() -> None:
             manifest, the manifest names no model, its ``runtime.livekit``
             block is malformed, or the block it lays over the model class's
             names something the model does not declare.
+        TypeError: If the model class, imported, brings a malformed
+            ``manifest``.
         Exception: Whatever importing the model's own module raises.
     """
     parser = argparse.ArgumentParser(

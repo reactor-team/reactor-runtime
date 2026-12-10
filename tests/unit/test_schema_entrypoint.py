@@ -220,11 +220,25 @@ def test_render_refuses_a_class_livekit_block_naming_what_the_model_lacks(
         render(model_dir)
 
 
-def test_render_lets_the_manifest_replace_a_class_livekit_key(model_dir: Path) -> None:
+def test_render_lets_the_manifest_remove_a_class_livekit_method(model_dir: Path) -> None:
+    _with_class_livekit_block(model_dir, "{'method': 'lk.stop', 'command': 'stop'}")
+    _with_livekit_block(
+        model_dir,
+        "    rpc:\n      - {method: lk.stop, command: null}\n"
+        "      - {method: lk.level, command: set_level}\n",
+    )
+
+    assert render(model_dir)["openapi"] == "3.1.0"
+
+
+def test_render_keeps_a_class_livekit_method_the_manifest_does_not_name(
+    model_dir: Path,
+) -> None:
     _with_class_livekit_block(model_dir, "{'method': 'lk.stop', 'command': 'stop'}")
     _with_livekit_block(model_dir, "    rpc:\n      - {method: lk.level, command: set_level}\n")
 
-    assert render(model_dir)["openapi"] == "3.1.0"
+    with pytest.raises(LiveKitBlockError, match=r"^Mapped\.manifest\.livekit\.rpc: .*'stop'"):
+        render(model_dir)
 
 
 def test_main_reports_a_livekit_block_of_the_wrong_shape(

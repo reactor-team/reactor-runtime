@@ -546,8 +546,10 @@ def resolve_livekit(model_cls: type, manifest: LiveKitConfig) -> LiveKitConfig:
     Each class in the MRO may set a ``livekit`` block in its own ``manifest``
     class attribute. The base classes are laid down first, then each subclass,
     then *manifest*, the ``runtime.livekit`` block of ``reactor.yaml``. Each
-    layer replaces the keys it names (``rpc``, ``topics``, ``media_inputs``),
-    whole, and leaves the others to the layers below.
+    layer adds its RPC methods and media inputs to the ones below, replaces
+    the ones it names again, and removes the ones it sets to null; it
+    replaces ``topics`` whole when it names the key (see
+    :meth:`LiveKitConfig.over`).
 
     Raises:
         TypeError: A class's ``manifest`` is malformed, as
