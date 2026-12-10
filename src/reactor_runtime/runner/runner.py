@@ -1864,7 +1864,10 @@ class Runner(ServiceComponent, ConnectionSink):
             # session-end hook, say, after the next session started) still
             # plays out, but it is not this session's output.
             self._model_output.emitted(track, chunk.n_frames, chunk.session)
-        generation = self._media_generation
+        # A chunk is judged by the flushes the model had asked for when it
+        # emitted it, not when it got here: one emitted just before a flush can
+        # reach this point after the flush, and must not play.
+        generation = self._media_generation if chunk.flushes is None else chunk.flushes
         sent = self._connections.broadcast_media(
             chunk, abort=lambda: self._media_generation != generation
         )

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from reactor_runtime.transport.webrtc.frames import (
-    InboundAudioConverter,
+    AudioRateConverter,
     bgra_to_rgb,
     inbound_audio_to_mono,
     rgb_to_bgra,
@@ -97,15 +97,15 @@ def _tone(rate: int, frames: int, hz: float = 440.0) -> list[np.ndarray]:
     return [tone[i * size : (i + 1) * size].reshape(1, -1) for i in range(frames)]
 
 
-def test_samples_at_the_declared_rate_pass_through_untouched() -> None:
-    converter = InboundAudioConverter(48_000)
+def test_samples_at_the_target_rate_pass_through_untouched() -> None:
+    converter = AudioRateConverter(48_000)
     [samples] = _tone(48_000, 1)
 
     assert converter.convert(samples, 48_000) is samples
 
 
-def test_samples_at_another_rate_are_resampled_to_the_declared_rate() -> None:
-    converter = InboundAudioConverter(24_000)
+def test_samples_at_another_rate_are_resampled_to_the_target_rate() -> None:
+    converter = AudioRateConverter(24_000)
 
     out = np.concatenate(
         [converter.convert(chunk, 48_000).reshape(-1) for chunk in _tone(48_000, 100)]
@@ -118,7 +118,7 @@ def test_samples_at_another_rate_are_resampled_to_the_declared_rate() -> None:
 
 
 def test_a_change_of_arriving_rate_rebuilds_the_resampler() -> None:
-    converter = InboundAudioConverter(24_000)
+    converter = AudioRateConverter(24_000)
     before = sum(converter.convert(chunk, 48_000).size for chunk in _tone(48_000, 50))
     after = sum(converter.convert(chunk, 16_000).size for chunk in _tone(16_000, 50))
 
@@ -126,8 +126,8 @@ def test_a_change_of_arriving_rate_rebuilds_the_resampler() -> None:
     assert abs(after - 12_000) <= 48
 
 
-def test_audio_after_a_stretch_at_the_declared_rate_is_resampled_afresh() -> None:
-    converter = InboundAudioConverter(24_000)
+def test_audio_after_a_stretch_at_the_target_rate_is_resampled_afresh() -> None:
+    converter = AudioRateConverter(24_000)
     for chunk in _tone(48_000, 5):
         converter.convert(chunk, 48_000)
     for chunk in _tone(24_000, 5):
@@ -135,8 +135,16 @@ def test_audio_after_a_stretch_at_the_declared_rate_is_resampled_afresh() -> Non
 
     later = _tone(48_000, 3, hz=880)
     resumed = [converter.convert(chunk, 48_000) for chunk in later]
-    fresh = InboundAudioConverter(24_000)
+    fresh = AudioRateConverter(24_000)
     expected = [fresh.convert(chunk, 48_000) for chunk in later]
 
-    # Nothing from before the declared-rate stretch is carried into the new audio.
+    # Nothing from before the target-rate stretch is carried into the new audio.
     assert all(np.array_equal(a, b) for a, b in zip(resumed, expected, strict=True))
+
+
+def test_empty_samples_come_back_as_they_are_and_start_no_resampler() -> None:
+    converter = AudioRateConverter(48_000)
+    empty = np.empty((1, 0), dtype=np.int16)
+
+    assert converter.convert(empty, 24_000) is empty
+    assert converter._resampler is None

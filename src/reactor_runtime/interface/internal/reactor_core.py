@@ -219,6 +219,7 @@ class OutputStream:
                 wait=not drop,
                 session=core._sessions_started if session is None else session,
                 emitted_at=emitted_at,
+                flushes=core._flushes,
             )
             await asyncio.to_thread(core._out_media, chunk)
         await asyncio.sleep(0)
@@ -228,7 +229,9 @@ class OutputStream:
 
         Call it when generation resets or restarts, so nothing of the old
         content plays after the cut. Releases a producer blocked in
-        :meth:`emit` and discards the rest of its chunk. The audio a
+        :meth:`emit` and discards the rest of its chunk, and a chunk an
+        :meth:`emit` started before the flush handed over, which may still be
+        on its way to the connections, does not play either. The audio a
         transport holds for its wire is dropped too, so the sound stops at
         the cut. The session recording is not flushed — a playout cut is not
         an archive boundary.
@@ -241,6 +244,7 @@ class OutputStream:
         """
         ops = self._core._media_ops
         if ops is not None:
+            self._core._flushes += 1
             ops.flush(hold)
 
 
@@ -396,6 +400,7 @@ class ReactorCore:
     _sessions_started: int
     _last_emit_fps: float | None
     _media_ops: MediaOps | None
+    _flushes: int
     _on_failure: FailureSink | None
     _crash: BaseException | None
     _crash_closed: bool
@@ -455,6 +460,10 @@ class ReactorCore:
         # complete_step() is saved at.
         self._last_emit_fps = None
         self._media_ops = None
+        # How many flushes the model has asked for since its outbound ops were
+        # bound. Each emitted chunk carries it, so a flush cuts a chunk the
+        # model emitted before it even while the chunk is on its way.
+        self._flushes = 0
         self._on_failure = None
         self._crash = None
         # Set with the lifecycle's last read of _crash: a crash() after it

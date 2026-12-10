@@ -521,6 +521,11 @@ class MediaChunk:
         emitted_at: When the model called ``emit`` for the chunk, on
             :func:`time.perf_counter`, or ``None`` when not timed. A consumer
             times its ``emit`` stage from it.
+        flushes: How many flushes the model had asked for when it called
+            ``emit`` for the chunk, counted on the model's side, or ``None``
+            when the emitter does not count them. A consumer that has seen
+            more flushes than that drops the chunk: a flush the model asked
+            for after emitting it cut it, even while it was still on its way.
     """
 
     bundle: MediaBundle
@@ -529,6 +534,7 @@ class MediaChunk:
     wait: bool = False
     session: int | None = None
     emitted_at: float | None = None
+    flushes: int | None = None
 
     def frames(self) -> list[MediaBundle]:
         """Split the chunk into one single-frame bundle per carried frame."""
