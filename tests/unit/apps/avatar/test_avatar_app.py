@@ -337,14 +337,14 @@ async def test_a_model_adds_controls_of_its_own() -> None:
 
 
 def test_the_output_must_be_frames_the_class_can_play() -> None:
-    from reactor_runtime.apps.avatar.loop import _checked_frames
+    from reactor_runtime.apps.avatar.loop import _checked_output
 
     with pytest.raises(TypeError):
-        _checked_frames(np.zeros((1, 2, 2, 3), np.uint8), 5)
+        _checked_output(np.zeros((1, 2, 2, 3), np.uint8), 5)
     with pytest.raises(ValueError, match="uint8"):
-        _checked_frames(AvatarOutput(frames=np.zeros((1, 2, 2, 3), np.float32)), 5)
+        _checked_output(AvatarOutput(frames=np.zeros((1, 2, 2, 3), np.float32)), 5)
     with pytest.raises(ValueError, match="chunk_frames"):
-        _checked_frames(AvatarOutput(frames=np.zeros((6, 2, 2, 3), np.uint8)), 5)
+        _checked_output(AvatarOutput(frames=np.zeros((6, 2, 2, 3), np.uint8)), 5)
 
 
 async def test_clear_buffer_reports_every_reply_it_cuts_once(face: Harness[Face]) -> None:

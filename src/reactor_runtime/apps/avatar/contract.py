@@ -36,6 +36,9 @@ reply has played, with no limit on a reply's length or on how many replies
 are queued. The sending agent bounds both.
 """
 
+MAX_DELAY_CALLS = 4
+"""The most silent calls a stepped clip adds for frames a model returns later, with ``audio``."""
+
 CallKind = Literal["speech", "silent", "listening"]
 """What a ``generate()`` call renders: a reply's speech, silence, or listening."""
 
@@ -121,19 +124,43 @@ class AvatarInput:
 class AvatarOutput:
     """What one ``generate()`` call rendered.
 
+    A model that renders in a pipeline finishes a call's frames during a
+    later call. It returns them with ``audio``, the speech they show, and the
+    class plays the two together::
+
+        def generate(self, input: AvatarInput) -> AvatarOutput:
+            frames = self.pipeline.push(input.audio)  # the frames of the speech pushed before
+            audio, self.previous = self.previous, input.audio
+            return AvatarOutput(frames=frames, audio=audio)
+
     Attributes:
         frames: ``(N, height, width, 3)`` uint8 RGB, with ``N`` at most
-            ``chunk_frames``. The frames play with the first ``N`` frames'
-            worth of the call's speech; a call that returns fewer, as some
-            models do on the first call of a clip, gets the unshown speech
-            back at the front of the next call. ``N`` may be 0 only for a call
-            the model stopped early after an interrupt (see
-            ``ReactorAvatarApp.on_interrupt``); any other empty result sends
-            ``avatar_failed`` and the session renders nothing more. The frame
-            size may change from one portrait to the next.
+            ``chunk_frames``. Without ``audio``, the frames play with the
+            first ``N`` frames' worth of the call's speech; a call that
+            returns fewer, as some models do on the first call of a clip, gets
+            the unshown speech back at the front of the next call. ``N`` may
+            be 0 only for a call the model stopped early after an interrupt
+            (see ``ReactorAvatarApp.on_interrupt``), or with an empty
+            ``audio``; any other empty result sends ``avatar_failed`` and the
+            session renders nothing more. The frame size may change from one
+            portrait to the next.
+        audio: The speech the frames show, or ``None`` for the call's own.
+            It must be the ``audio`` of the earliest call whose frames have
+            not been returned yet, unchanged, and the frames must show all of
+            it. The class keeps each call's speech until its frames come back,
+            so its playback reports, interrupts and ``avatar_state`` follow
+            the speech the frames show. An empty array returns no frames yet,
+            as on a pipeline's first call. A call whose speech an interrupt
+            cut is dropped when its frames come back; one the model stopped
+            early may return no frames and no ``audio``, while earlier calls
+            are still due. In a stepped session,
+            the class adds silent calls after the clip until every frame of
+            the clip is back, at most :data:`MAX_DELAY_CALLS`. Anything else
+            sends ``avatar_failed``.
     """
 
     frames: npt.NDArray[np.uint8]
+    audio: npt.NDArray[np.int16] | None = None
 
 
 @dataclass(frozen=True)

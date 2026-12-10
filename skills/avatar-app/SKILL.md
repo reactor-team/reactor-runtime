@@ -77,6 +77,19 @@ It returns a `reactor_runtime.apps.avatar.AvatarOutput` with up to
 the next call. A raise fails the session: it sends `avatar_failed`, holds the
 last frame and renders nothing more until the session ends.
 
+A model that renders in a pipeline, finishing a call's frames during a later
+call, returns them with `audio`: the `input.audio` of the call they show, the
+earliest still due, unchanged. Its first call returns no frames and an empty
+`audio`. The class plays each frame with the speech it shows, and drops the
+frames of speech an interrupt cut:
+
+```python
+def generate(self, input: AvatarInput) -> AvatarOutput:
+    frames = self.pipeline.push(input.audio)  # the frames of the speech pushed before
+    audio, self.previous = self.previous, input.audio
+    return AvatarOutput(frames=frames, audio=audio)
+```
+
 ## Controls
 
 Every avatar has `action`. A model adds its own by subclassing

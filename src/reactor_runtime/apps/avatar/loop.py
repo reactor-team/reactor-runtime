@@ -29,6 +29,7 @@ import numpy as np
 import numpy.typing as npt
 
 from reactor_runtime.apps.avatar.contract import (
+    MAX_DELAY_CALLS,
     SPEECH_RATE,
     AvatarControls,
     AvatarFailed,
@@ -99,6 +100,21 @@ class _Call:
     epoch: int
     controls: dict[str, Any]
     elapsed: float = 0.0
+    # When the call was handed to the model, on perf_counter: its frames may
+    # come back with a later call.
+    handed: float = 0.0
+
+
+@dataclass
+class _Clipped:
+    """A stepped clip's call whose frames come back with a later call."""
+
+    input: AvatarInput
+    speech: npt.NDArray[np.int16]
+    speech_samples: int
+    # Whether the call carries the clip's speech; the silent calls added after
+    # a clip are rendered only to bring its last frames back.
+    shown: bool
 
 
 @dataclass
@@ -116,6 +132,9 @@ class _Session:
     failed: bool = False
     rendering: _Call | None = None
     preroll: tuple[_Call, asyncio.Future[AvatarOutput]] | None = None
+    # Calls handed to the model whose frames come back with a later call, earliest first.
+    waiting: deque[_Call] = field(default_factory=deque)
+    clip_waiting: deque[_Clipped] = field(default_factory=deque)
     shown: deque[_Shown] = field(default_factory=deque)
     on_screen: tuple[str, dict[str, Any]] | None = None
     warned_unstreamed: bool = False
@@ -147,7 +166,13 @@ class _AvatarLoop:
         s = self.session
         if s is None:
             return 0
-        return len(s.replies) + (s.rendering is not None) + (s.preroll is not None)
+        return (
+            len(s.replies)
+            + (s.rendering is not None)
+            + (s.preroll is not None)
+            + len(s.waiting)
+            + len(s.clip_waiting)
+        )
 
     def loop_ready(self) -> None:
         self.wake = asyncio.Event()
@@ -250,7 +275,9 @@ class _AvatarLoop:
                     call, future = planned, self._start_render(planned)
                 output = await self._finish_render(call, future)
                 if output is not None:
-                    await self._land(call, output)
+                    shown = await self._match(call, *output)
+                    if shown is not None:
+                        await self._land(*shown)
         finally:
             for task in tasks:
                 task.cancel()
@@ -337,18 +364,18 @@ class _AvatarLoop:
 
     def _start_render(self, call: _Call) -> asyncio.Future[AvatarOutput]:
         call.session.rendering = call
-        call.elapsed = time.perf_counter()
+        call.elapsed = call.handed = time.perf_counter()
         loop = asyncio.get_running_loop()
         return loop.run_in_executor(self.render_pool, self.app.generate, call.input)
 
     async def _finish_render(
         self, call: _Call, future: asyncio.Future[AvatarOutput]
-    ) -> npt.NDArray[np.uint8] | None:
-        """Wait for a call to render; the frames, or ``None`` when the model failed."""
+    ) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.int16] | None] | None:
+        """Wait for a call to render; its frames and audio, or ``None`` when the model failed."""
         s = call.session
         try:
             output = await future
-            frames = _checked_frames(output, self.pacing.chunk_frames)
+            checked = _checked_output(output, self.pacing.chunk_frames)
         except _LOST_MODEL:
             raise
         except Exception as error:
@@ -358,12 +385,38 @@ class _AvatarLoop:
             if s.rendering is call:
                 s.rendering = None
         call.elapsed = time.perf_counter() - call.elapsed
-        s.planner.rendered(call.elapsed)
-        return frames
+        return checked
+
+    async def _match(
+        self, call: _Call, frames: npt.NDArray[np.uint8], audio: npt.NDArray[np.int16] | None
+    ) -> tuple[_Call, npt.NDArray[np.uint8]] | None:
+        """The call whose speech the frames show, with them; ``None`` when none is shown yet."""
+        s = call.session
+        if audio is None:
+            # A call an interrupt stopped early may return nothing, as on_interrupt
+            # allows; _land drops it, and the calls still due keep waiting.
+            stopped = not frames.shape[0] and call.reply is not None and call.epoch != self.epoch
+            if s.waiting and not stopped:
+                await self._fail(s, "generate() returned no audio while earlier frames are due")
+                return None
+            return call, frames
+        s.waiting.append(call)
+        if not audio.size:
+            if frames.shape[0]:
+                await self._fail(s, "generate() returned frames with an empty audio")
+            return None
+        earliest = s.waiting.popleft()
+        reason = _mismatch(audio, frames, earliest.input, earliest.speech_samples, self.pacing)
+        if reason is not None:
+            await self._fail(s, reason)
+            return None
+        return earliest, frames
 
     async def _land(self, call: _Call, frames: npt.NDArray[np.uint8]) -> None:
         """Pair a call's frames with their speech, put it on the clock, emit and report it."""
         s = call.session
+        if s is self.session:
+            s.planner.rendered(time.perf_counter() - call.handed)
         reply = call.reply
         if reply is not None:
             reply.rendering -= call.speech_samples
@@ -570,7 +623,11 @@ class _AvatarLoop:
         return None
 
     async def render_clip(self, clip: npt.NDArray[np.int16]) -> StepCompleted:
-        """Render a step request's speech call after call, as one result."""
+        """Render a step request's speech call after call, as one result.
+
+        A model that returns its frames later, with ``audio``, gets silent
+        calls after the clip until every frame of the clip is back.
+        """
         s = self.session
         assert s is not None
         loop = asyncio.get_running_loop()
@@ -580,7 +637,16 @@ class _AvatarLoop:
         audio: list[npt.NDArray[np.int16]] = []
         elapsed = 0.0
         pending = clip
-        while pending.size:
+        due = 0
+        added = 0
+        while pending.size or due:
+            if not pending.size:
+                if added == MAX_DELAY_CALLS:
+                    return StepCompleted(
+                        error=f"the clip's last frames did not come back within {added} calls",
+                        elapsed=elapsed,
+                    )
+                added += 1
             speech_samples = min(chunk_samples, pending.size)
             speech = np.zeros(chunk_samples, dtype=np.int16)
             speech[:speech_samples] = pending[:speech_samples]
@@ -589,11 +655,11 @@ class _AvatarLoop:
                 ahead = pending[chunk_samples : 2 * chunk_samples]
                 next_speech = np.zeros(chunk_samples, dtype=np.int16)
                 next_speech[: ahead.size] = ahead
-            input = self._input(s, speech, next_speech, "speech")
+            input = self._input(s, speech, next_speech, "speech" if speech_samples else "silent")
             started = time.perf_counter()
             try:
                 output = await loop.run_in_executor(self.render_pool, self.app.generate, input)
-                rendered = _checked_frames(output, self.pacing.chunk_frames)
+                rendered, returned = _checked_output(output, self.pacing.chunk_frames)
             except _LOST_MODEL:
                 raise
             except Exception as error:
@@ -601,14 +667,38 @@ class _AvatarLoop:
                 await self._fail(s, reason, error)
                 return StepCompleted(error=reason, elapsed=elapsed)
             elapsed += time.perf_counter() - started
+            if returned is None:
+                if s.clip_waiting:
+                    reason = "generate() returned no audio while earlier frames are due"
+                    return StepCompleted(error=reason, elapsed=elapsed)
+                shown = _Clipped(input, speech, speech_samples, shown=True)
+            else:
+                s.clip_waiting.append(_Clipped(input, speech, speech_samples, bool(speech_samples)))
+                due += bool(speech_samples)
+                pending = pending[speech_samples:]
+                if not returned.size:
+                    if rendered.shape[0]:
+                        reason = "generate() returned frames with an empty audio"
+                        return StepCompleted(error=reason, elapsed=elapsed)
+                    continue
+                shown = s.clip_waiting.popleft()
+                reason = _mismatch(
+                    returned, rendered, shown.input, shown.speech_samples, self.pacing
+                )
+                if reason is not None:
+                    return StepCompleted(error=reason, elapsed=elapsed)
+                if not shown.shown:
+                    continue
+                due -= 1
             if not rendered.shape[0]:
                 return StepCompleted(error="generate() returned no frames", elapsed=elapsed)
             # The call the clip ends in keeps only the frames its speech fills.
-            n = min(int(rendered.shape[0]), -(-speech_samples // spf))
+            n = min(int(rendered.shape[0]), -(-shown.speech_samples // spf))
             used = min(n * spf, chunk_samples)
             frames.append(rendered[:n])
-            audio.append(speech[:used])
-            pending = pending[min(speech_samples, used) :]
+            audio.append(shown.speech[:used])
+            if returned is None:
+                pending = pending[min(shown.speech_samples, used) :]
         try:
             video = np.concatenate(frames)
         except ValueError:
@@ -653,8 +743,10 @@ def _default_portrait(cls: type[ReactorAvatarApp]) -> npt.NDArray[np.uint8] | No
         raise ValueError(f"{cls.__name__}.default_portrait {path}: {error}") from error
 
 
-def _checked_frames(output: object, chunk_frames: int) -> npt.NDArray[np.uint8]:
-    """The frames of a ``generate()`` result, or a raise saying why they cannot play."""
+def _checked_output(
+    output: object, chunk_frames: int
+) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.int16] | None]:
+    """The frames and audio of a ``generate()`` result, or a raise saying why they cannot play."""
     if not isinstance(output, AvatarOutput):
         raise TypeError(f"generate() must return AvatarOutput, not {type(output).__name__}")
     frames = np.asarray(output.frames)
@@ -667,7 +759,35 @@ def _checked_frames(output: object, chunk_frames: int) -> npt.NDArray[np.uint8]:
         raise ValueError(
             f"generate() returned {frames.shape[0]} frames, more than chunk_frames ({chunk_frames})"
         )
-    return frames
+    if output.audio is None:
+        return frames, None
+    audio = np.asarray(output.audio)
+    if audio.dtype != np.int16 or audio.ndim != 1:
+        raise ValueError(
+            f"AvatarOutput.audio must be int16 (samples,), not {audio.dtype} {audio.shape}"
+        )
+    return frames, audio
+
+
+def _mismatch(
+    audio: npt.NDArray[np.int16],
+    frames: npt.NDArray[np.uint8],
+    earliest: AvatarInput,
+    speech_samples: int,
+    pacing: Pacing,
+) -> str | None:
+    """Why returned frames and audio cannot show the earliest call still due, or ``None``."""
+    if not np.array_equal(audio, earliest.audio):
+        return (
+            f"generate() returned audio that is not the audio of call {earliest.call}, the "
+            "earliest whose frames are due"
+        )
+    if int(frames.shape[0]) * pacing.samples_per_frame < speech_samples:
+        return (
+            f"generate() returned {frames.shape[0]} frames for call {earliest.call}, fewer than "
+            "its speech fills"
+        )
+    return None
 
 
 def _resample(
