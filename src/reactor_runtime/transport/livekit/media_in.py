@@ -148,10 +148,11 @@ class RoomInputs:
 
         The stream feeds the input track its topic maps to, and streams already
         open on that track go on feeding it. A stream whose topic maps to no
-        input track, or that :class:`InputStreams` refuses, is closed.
+        audio input track, or that :class:`InputStreams` refuses, is closed.
         """
         track = self._mapped.get(reader.info.topic)
-        if track is None:
+        info = self._inputs.get(track or "")
+        if track is None or info is None or info.kind is not TrackKind.AUDIO:
             reader.close()
             return
         stream_id = reader.info.stream_id

@@ -285,8 +285,13 @@ class InputStreams:
         return [stream for streams in self._open.values() for stream in streams.values()]
 
     def _end(self, stream: _Stream) -> None:
-        streams = self._open[stream.track]
-        del streams[(stream.conn_id, stream.stream_id)]
+        # An end callback may end a sibling while end_from() or close() walks
+        # its snapshot; the sibling is then already gone.
+        streams = self._open.get(stream.track)
+        key = (stream.conn_id, stream.stream_id)
+        if streams is None or streams.get(key) is not stream:
+            return
+        del streams[key]
         if not streams:
             del self._open[stream.track]
         if stream.on_end is not None:

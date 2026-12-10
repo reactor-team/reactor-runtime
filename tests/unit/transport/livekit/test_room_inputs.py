@@ -244,6 +244,38 @@ async def test_a_stream_past_the_open_bound_is_refused_until_an_open_one_ends() 
     room.close()
 
 
+async def test_two_topics_on_one_track_share_its_open_bound() -> None:
+    sink = Sink()
+    room = RoomInputs(
+        {"agent_audio": AGENT},
+        {"lk.audio_a": "agent_audio", "lk.audio_b": "agent_audio"},
+        sink,
+        Claims().claim,
+        Claims().release,
+    )
+    readers = [LiveReader(f"AUDIO_{i}", topic="lk.audio_a") for i in range(MAX_OPEN_INPUT_STREAMS)]
+    for reader in readers:
+        room.on_byte_stream(cast(Any, reader), "agent", ConnId(5120))
+    refused = LiveReader("AUDIO_FULL", topic="lk.audio_b")
+    room.on_byte_stream(cast(Any, refused), "agent", ConnId(5120))
+    await _settle()
+
+    assert refused.closed
+    assert not any(reader.closed for reader in readers)
+
+    readers[0].finish()
+    await _settle()
+    replacement = LiveReader("AUDIO_REPLACEMENT", topic="lk.audio_b")
+    room.on_byte_stream(cast(Any, replacement), "agent", ConnId(5120))
+    replacement.send(pcm(np.full(240, 7, np.int16)))
+    await _settle()
+
+    assert not replacement.closed
+    assert ("AUDIO_REPLACEMENT", 7) in frames_by_stream(sink)
+    room.close()
+    assert all(reader.closed for reader in [*readers, replacement])
+
+
 async def test_a_stream_ends_once_however_many_ways_it_is_ended() -> None:
     sink = Sink()
     room = inputs(sink)

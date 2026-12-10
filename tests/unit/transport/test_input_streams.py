@@ -85,18 +85,53 @@ def test_a_stream_that_ends_before_any_audio_leaves_nothing() -> None:
     assert StreamFramer(24_000, 48_000, 1).flush() == []
 
 
-def test_a_stream_resampled_in_odd_sized_chunks_stays_continuous() -> None:
-    t = np.arange(48_000) / 48_000
-    data = pcm((8000 * np.sin(2 * np.pi * 440 * t)).astype(np.int16))
-    framer = StreamFramer(24_000, 48_000, 1)
-
-    frames = [f for i in range(0, len(data), 997) for f in framer.push(data[i : i + 997])]
+def _resampled(data: bytes, stream_rate: int, rate: int, chunk: int) -> np.ndarray:
+    framer = StreamFramer(rate, stream_rate, 1)
+    frames = [f for i in range(0, len(data), chunk) for f in framer.push(data[i : i + chunk])]
     frames += framer.flush()
-    out = np.concatenate(frames, axis=1)[0]
+    return np.concatenate(frames, axis=1)[0]
 
-    assert abs(out.size - 24_000) <= 240
-    spectrum = np.abs(np.fft.rfft(out.astype(np.float64)))
-    assert abs(np.fft.rfftfreq(out.size, 1 / 24_000)[spectrum.argmax()] - 440) < 3
+
+def _tones(freqs: list[float], rate: int, samples: int) -> np.ndarray:
+    t = np.arange(samples) / rate
+    return 2500 * np.sin(2 * np.pi * np.outer(freqs, t)).sum(axis=0)
+
+
+def test_a_resampled_stream_is_the_same_however_its_bytes_are_chunked() -> None:
+    data = pcm(_tones([300, 1000, 3000, 9000], 48_000, 48_000).astype(np.int16))
+
+    outputs = [_resampled(data, 48_000, 24_000, chunk) for chunk in (len(data), 2, 997, 15_000)]
+
+    assert all(np.array_equal(output, outputs[0]) for output in outputs[1:])
+
+
+@pytest.mark.parametrize(
+    ("stream_rate", "rate"), [(48_000, 24_000), (44_100, 24_000), (16_000, 48_000)]
+)
+def test_a_resampled_stream_matches_its_tones_rendered_at_the_tracks_rate(
+    stream_rate: int, rate: int
+) -> None:
+    freqs = [300, 1000, 3000, 0.4 * min(stream_rate, rate)]
+    data = pcm(_tones(freqs, stream_rate, stream_rate).astype(np.int16))
+
+    out = _resampled(data, stream_rate, rate, len(data)).astype(np.float64)
+    reference = _tones(freqs, rate, out.size)
+
+    # The first and last few milliseconds hold the filter's start and end.
+    edge = rate // 50
+    signal, error = reference[edge:-edge], (out - reference)[edge:-edge]
+    assert 10 * np.log10(np.sum(signal**2) / np.sum(error**2)) > 60
+
+
+def test_a_tone_above_the_tracks_band_is_filtered_out_not_folded_back() -> None:
+    t = np.arange(48_000) / 48_000
+    data = pcm((8000 * np.sin(2 * np.pi * 15_000 * t)).astype(np.int16))
+
+    out = _resampled(data, 48_000, 24_000, len(data)).astype(np.float64)
+
+    edge = 24_000 // 50
+    level = np.sqrt(np.mean(out[edge:-edge] ** 2)) / (8000 / np.sqrt(2))
+    assert level < 10 ** (-60 / 20)
 
 
 def test_a_stream_at_a_lower_rate_is_upsampled_to_the_tracks() -> None:
@@ -258,6 +293,40 @@ def test_a_stream_without_an_id_is_refused() -> None:
     assert "stream_id" in refused
     inputs.feed(ALICE, "", pcm(np.ones(240, np.int16)))
     assert sink.frames == []
+
+
+def test_a_stream_id_is_unique_among_its_senders_streams_on_every_track() -> None:
+    second = TrackInfo(
+        name="second_audio", kind=TrackKind.AUDIO, rate=24_000, direction=TrackDirection.IN
+    )
+    inputs = InputStreams({"agent_audio": AGENT, "second_audio": second}, Sink(), lambda *_: True)
+    assert inputs.open(ALICE, "reply", "agent_audio", {}) is None
+
+    refused = inputs.open(ALICE, "reply", "second_audio", {})
+
+    assert refused is not None
+    assert "already open" in refused
+
+
+def test_an_end_callback_that_ends_another_stream_leaves_teardown_whole() -> None:
+    sink = Sink()
+    inputs = streams(sink)
+    ended: list[str] = []
+
+    def end_a() -> None:
+        ended.append("a")
+        inputs.end(ALICE, "b")
+
+    inputs.open(ALICE, "a", "agent_audio", {}, on_end=end_a)
+    inputs.open(ALICE, "b", "agent_audio", {}, on_end=lambda: ended.append("b"))
+    inputs.open(ALICE, "c", "agent_audio", {}, on_end=lambda: ended.append("c"))
+
+    inputs.close()
+
+    inputs.close()
+
+    assert ended == ["a", "b", "c"]
+    assert sorted(m["stream_id"] for m in sink.metadata()) == ["a", "b", "c"]
 
 
 def test_a_second_stream_with_an_id_its_sender_has_open_is_refused() -> None:
