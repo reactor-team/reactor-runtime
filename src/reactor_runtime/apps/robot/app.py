@@ -29,7 +29,11 @@ from reactor_runtime.interface.app.reactor_app import _REFUSED_SLEEP, _step_repo
 from reactor_runtime.interface.app.step_completed import StepCompleted
 from reactor_runtime.interface.events.decorators import event
 from reactor_runtime.interface.events.errors import ApplicationError
-from reactor_runtime.interface.internal.reactor_core import STEP_SESSION
+from reactor_runtime.interface.internal.reactor_core import (
+    STEP_SESSION,
+    CommandEnvelope,
+    Inbound,
+)
 from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.interface.tracks import MediaInput, Output
 from reactor_runtime.log import get_logger
@@ -83,7 +87,12 @@ class ReactorRobotApp(ReactorApp):
     step lock as on a ``ReactorApp``, and the output and report of each step
     as on a ``ReactorApp``. ``generate()`` runs on a worker thread, so the
     readers keep taking frames meanwhile; command handlers and lifecycle
-    hooks still wait for the step to end. A stop that lands while
+    hooks still wait for the step to end. An ``observe`` is the exception:
+    in a streamed session it runs as soon as it arrives, ahead of the
+    commands and events queued before it and without the step lock, as the
+    camera frames do, so a state reaches the synchronizer with the frames of
+    its capture however long ``generate()`` takes. One sent as a call of a
+    step request keeps its place in the queue. A stop that lands while
     ``generate()`` runs waits for that call to return before the loop ends,
     so the model is never left running behind a stopped loop.
 
@@ -155,6 +164,7 @@ class ReactorRobotApp(ReactorApp):
         self._policy_steps = 0
         self._pushed = asyncio.Event()
         self._gate_dropped = asyncio.Event()
+        self._observing: set[asyncio.Task[None]] = set()
 
     def _update_live(self) -> None:
         """Reconcile the live gate as a ``ReactorApp`` does, waking the policy loop on a drop."""
@@ -244,6 +254,37 @@ class ReactorRobotApp(ReactorApp):
         self._observed.push(entry)
         self._sync.push(STATE_TRACK, entry.capture_time_us, entry.state)
         self._pushed.set()
+
+    def _put(self, queue: asyncio.Queue[Inbound], item: Inbound) -> None:
+        """Queue *item* as a ``ReactorApp`` does, but run a streamed ``observe`` now.
+
+        An ``observe`` that is not a call of a step request, in a session that
+        is not stepped, skips the queue and the step lock: its handler only
+        hands the state to the synchronizer on the event loop, as a camera
+        reader hands a frame, so it need not wait for a ``generate()`` that
+        holds the lock, nor for the commands queued behind one. The states run
+        in the order they arrive.
+        """
+        if (
+            isinstance(item, CommandEnvelope)
+            and item.step_request_id is None
+            and not self._stepped
+            and type(item.command).name == "observe"
+        ):
+            task = asyncio.get_running_loop().create_task(self._observe_now(item))
+            self._observing.add(task)
+            task.add_done_callback(self._observing.discard)
+            return
+        super()._put(queue, item)
+
+    async def _observe_now(self, envelope: CommandEnvelope) -> None:
+        """Run one ``observe`` outside the queue and the step lock, timed as any command."""
+        taken = time.monotonic()
+        session = self._sessions_started
+        try:
+            await self._run_command(envelope)
+        finally:
+            self._report_command_timing(envelope, session, taken, taken, time.monotonic())
 
     async def _dispatch_reactor_event(self, event: ReactorEvent) -> None:
         """Run the lifecycle as a ``ReactorApp`` does, then drop the inputs it ends."""

@@ -8,6 +8,8 @@ and robot states arrive as ``observe`` commands; the policy records what each
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import logging
 import threading
 import time
@@ -30,7 +32,10 @@ from reactor_runtime.core.model import (
     SessionStarted,
 )
 from reactor_runtime.core.values import CompletedStep, ConnId, InputFrame
+from reactor_runtime.interface.events.decorators import event
 from reactor_runtime.interface.events.errors import ApplicationError
+from reactor_runtime.interface.internal.reactor_core import CommandEnvelope, Inbound
+from reactor_runtime.interface.model.contract import ModelContract
 
 CONN = ConnId(1001)
 
@@ -93,6 +98,14 @@ class BlockingPolicy(RecordingPolicy):
             return super().generate(input)
         finally:
             self.returned.set()
+
+
+class BlockingPolicyWithCommand(BlockingPolicy):
+    """A blocking policy with a command of its own, which waits for the step lock."""
+
+    @event(name="hold", description="A command that does nothing.")
+    def _hold(self) -> None:
+        return None
 
 
 @pytest.fixture(autouse=True)
@@ -416,3 +429,58 @@ async def test_a_pacer_without_a_rate_never_waits() -> None:
 def test_a_pacer_refuses_a_rate_that_is_not_positive() -> None:
     with pytest.raises(ValueError, match="greater than zero"):
         PolicyPacer(0)
+
+
+def _envelope(app: ReactorRobotApp, name: str, request_id: str, **data: object) -> CommandEnvelope:
+    command = ModelContract.of(type(app)).validate(name, data)
+    return CommandEnvelope(command, CONN, request_id)
+
+
+async def test_a_streamed_observe_reaches_the_synchronizer_while_generate_runs() -> None:
+    app = BlockingPolicyWithCommand()
+    replies: list[object] = []
+    app._on_loop_ready()
+    app.bind_output(
+        broadcast=lambda message: None,
+        addressed=lambda conn, message, request: replies.append(request),
+        media=lambda chunk: None,
+        step=lambda step: None,
+    )
+    queue: asyncio.Queue[Inbound] = asyncio.Queue()
+    app._inbound_q = queue
+    inbound = asyncio.create_task(app._inbound_loop())
+    await _go_live(app)
+    try:
+        async with _running(app):
+            _capture(app, 0)
+            await _until(app.entered.is_set)
+            # generate() holds the step lock; a command queued now waits for it,
+            # and so does everything queued behind it, but not an observe.
+            app._put(queue, _envelope(app, "hold", "h"))
+            await asyncio.sleep(0.01)
+            app._put(queue, _envelope(app, "observe", "o", capture_time_us=2_000, state={"n": 1}))
+            await _until(lambda: "o" in replies)
+
+            assert app._sync.stats().buffered["state"] == 1
+            assert [e.capture_time_us for e in app._observed.entries()][-1] == 2_000
+            assert "h" not in replies, "the queued command ran inside the step"
+            app.release.set()
+            await _until(lambda: "h" in replies)
+    finally:
+        app.release.set()
+        inbound.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await inbound
+
+
+async def test_an_observe_that_is_a_call_of_a_step_request_keeps_its_place_in_the_queue() -> None:
+    app = RecordingPolicy()
+    _ready(app)
+    queue: asyncio.Queue[Inbound] = asyncio.Queue()
+    envelope = _envelope(app, "observe", "o", capture_time_us=2_000, state={})
+    envelope = dataclasses.replace(envelope, step_request_id="r1")
+
+    app._put(queue, envelope)
+
+    assert queue.qsize() == 1
+    assert app._observed.entries() == ()
