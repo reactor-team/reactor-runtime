@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 rw = pytest.importorskip("reactor_webrtc")
@@ -35,6 +36,7 @@ from reactor_runtime.transport.webrtc.config import (  # noqa: E402
     IceTransportPolicy,
     WebRtcConfig,
 )
+from reactor_runtime.transport.webrtc.frames import AudioRateConverter  # noqa: E402
 from reactor_runtime.transport.webrtc.peer import (  # noqa: E402
     _AUDIO_BUFFER_MAX_SAMPLES,
     _AUDIO_FRAME_SAMPLES,
@@ -509,6 +511,126 @@ def test_push_bundle_buffers_audio_for_the_feeder() -> None:
     bundle = MediaBundle(tracks={"a": TrackData(info=info, data=np.zeros((1, 240), np.int16))})
     peer._push_bundle(bundle)
     assert peer._audio_bufs["a"].size == 240
+
+
+def _audio_tone_bundles(rate: int, bundles: int, hz: float = 440.0) -> list[MediaBundle]:
+    """*bundles* bundles of 10 ms each of a tone, on track ``a`` declared at *rate*."""
+    info = TrackInfo(name="a", kind=TrackKind.AUDIO, direction=TrackDirection.OUT, rate=rate)
+    size = rate // 100
+    tone = (8_000 * np.sin(2 * np.pi * hz * np.arange(bundles * size) / rate)).astype(np.int16)
+    return [
+        MediaBundle(tracks={"a": TrackData(info=info, data=tone[i * size : (i + 1) * size])})
+        for i in range(bundles)
+    ]
+
+
+@pytest.mark.parametrize("rate", [16_000, 24_000])
+def test_push_bundle_resamples_audio_declared_at_another_rate_to_48_khz(rate: int) -> None:
+    peer = WebRTCPeer()
+    peer._out_tracks["a"] = cast(Any, _FakeAudioTrack())
+
+    for bundle in _audio_tone_bundles(rate, 10):
+        peer._push_bundle(bundle)
+
+    # 100 ms in, 100 ms out at 48 kHz, give or take the resampler's delay.
+    buffered = peer._audio_bufs["a"]
+    assert abs(buffered.size - 4_800) <= 96
+    peak = np.fft.rfftfreq(buffered.size, 1 / 48_000)[int(np.abs(np.fft.rfft(buffered)).argmax())]
+    assert abs(peak - 440.0) < 15
+
+
+def test_push_bundle_keeps_audio_declared_at_48_khz_as_it_is() -> None:
+    peer = WebRTCPeer()
+    peer._out_tracks["a"] = cast(Any, _FakeAudioTrack())
+    [bundle] = _audio_tone_bundles(48_000, 1)
+
+    peer._push_bundle(bundle)
+
+    assert np.array_equal(peer._audio_bufs["a"], bundle.tracks["a"].data)
+    assert peer._audio_converters == {}
+
+
+def test_a_flush_starts_each_tracks_resampling_afresh() -> None:
+    peer = WebRTCPeer()
+    peer._out_tracks["a"] = cast(Any, _FakeAudioTrack())
+    first, second = _audio_tone_bundles(24_000, 2)
+    peer._push_bundle(first)
+    held = peer._audio_converters["a"]
+
+    peer.flush_media()
+    assert peer._audio_converters == {}
+
+    peer._push_bundle(second)
+    assert peer._audio_converters["a"] is not held
+
+
+def test_a_bundle_a_flush_made_stale_leaves_no_resampling_state() -> None:
+    peer = WebRTCPeer()
+    peer._out_tracks["a"] = cast(Any, _FakeAudioTrack())
+    queued_under = peer._flushes
+    peer.flush_media()
+
+    peer._enqueue_audio("a", np.ones(240, np.int16), queued_under, rate=24_000)
+
+    assert peer._audio_converters == {}
+    assert peer._audio_bufs == {}
+
+
+def test_empty_audio_at_another_rate_reaches_no_resampler() -> None:
+    peer = WebRTCPeer()
+    peer._out_tracks["a"] = cast(Any, _FakeAudioTrack())
+    info = TrackInfo(name="a", kind=TrackKind.AUDIO, direction=TrackDirection.OUT, rate=24_000)
+
+    peer._push_bundle(
+        MediaBundle(tracks={"a": TrackData(info=info, data=np.zeros((1, 0), np.int16))})
+    )
+
+    assert peer._audio_converters == {}
+    assert peer._audio_bufs == {}
+
+    for bundle in _audio_tone_bundles(24_000, 10):
+        peer._push_bundle(bundle)
+    assert abs(peer._audio_bufs["a"].size - 4_800) <= 96
+
+
+@pytest.mark.parametrize("cut", ["flush", "teardown"])
+def test_audio_resampling_when_a_cut_lands_leaves_no_samples_or_resampler_state(
+    monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    peer = WebRTCPeer()
+    peer._out_tracks["a"] = cast(Any, _FakeAudioTrack())
+    converting = threading.Event()
+    release = threading.Event()
+    convert = AudioRateConverter.convert
+
+    def slow_convert(
+        self: AudioRateConverter, samples: npt.NDArray[np.int16], sample_rate: int
+    ) -> npt.NDArray[np.int16]:
+        converting.set()
+        release.wait(timeout=5.0)
+        return convert(self, samples, sample_rate)
+
+    monkeypatch.setattr(AudioRateConverter, "convert", slow_convert)
+    [bundle] = _audio_tone_bundles(24_000, 1)
+    pusher = threading.Thread(target=peer._push_bundle, args=(bundle, None, peer._flushes))
+    pusher.start()
+    assert converting.wait(timeout=5.0)
+
+    if cut == "flush":
+        cutter = threading.Thread(target=peer.flush_media)
+    else:
+        cutter = threading.Thread(target=peer._teardown, kwargs={"drain": False})
+    cutter.start()
+    # The conversion holds the audio lock, so the cut waits for it.
+    cutter.join(timeout=0.1)
+    assert cutter.is_alive()
+
+    release.set()
+    pusher.join(timeout=5.0)
+    cutter.join(timeout=5.0)
+
+    assert peer._audio_converters == {}
+    assert peer._audio_bufs.get("a") is None
 
 
 def test_push_bundle_ignores_a_track_the_wire_does_not_hold() -> None:

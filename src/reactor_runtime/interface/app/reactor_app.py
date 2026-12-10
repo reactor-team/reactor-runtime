@@ -52,8 +52,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Any, ClassVar, get_type_hints
 
 from reactor_runtime.codes import INTERNAL_ERROR
@@ -74,6 +75,7 @@ from reactor_runtime.core.values import (
     StepRefusal,
     StepRefusalKind,
 )
+from reactor_runtime.interface.app.class_manifest import class_livekit_layers
 from reactor_runtime.interface.app.input_state import InputState
 from reactor_runtime.interface.app.outcome import StepOutcome
 from reactor_runtime.interface.app.step_completed import StepCompleted
@@ -141,6 +143,34 @@ class ReactorApp(ReactorCore):
             ``@event`` of the same name wins over the generated one. A subclass
             that names its own state class gets setters for that class, so a
             field declared again there is set with its new constraints.
+        manifest: Optional. The settings of ``reactor.yaml``'s ``runtime``
+            section that the class brings itself, written as the manifest
+            writes them. Only settings that describe the model, and not one
+            deployment of it, may be set: today only ``livekit``, the room
+            signals. Deployment settings such as ``max_batch`` stay in
+            ``reactor.yaml``. A subclass inherits the block, and the runtime
+            lays the layers when the model loads: the base classes first,
+            then each subclass, then ``reactor.yaml``. Each layer adds RPC
+            methods and media inputs to the ones below it, replaces those it
+            names again, and removes those it sets to null (an RPC entry's
+            ``command`` or ``message``, a media input's track); ``topics``
+            is replaced whole. The block takes the shapes YAML reads into:
+            the ``livekit`` block, each RPC entry, and ``media_inputs`` are
+            ``dict`` objects, and ``rpc`` and ``topics`` are ``list`` objects;
+            other mapping and sequence types are refused. A ``manifest`` that
+            is not a mapping (``None`` included), a key the class cannot set,
+            or a block of the wrong shape raises :class:`TypeError` when the
+            class is defined; a block that names a command, message, or input
+            track the model lacks stops the model from loading, as the
+            manifest's does::
+
+                class Talker(ReactorApp):
+                    manifest: ClassVar[Mapping[str, Any]] = {
+                        "livekit": {
+                            "rpc": [{"method": "lk.clear_buffer", "command": "clear_buffer"}],
+                            "media_inputs": {"lk.audio_stream": "agent_audio"},
+                        },
+                    }
 
     Lifecycle:
         connected: An :class:`asyncio.Event` set while at least one client is
@@ -155,6 +185,7 @@ class ReactorApp(ReactorCore):
     __reactor_contract__: ClassVar[ModelContract]
     __app_state__: ClassVar[type[InputState] | None] = None
 
+    manifest: ClassVar[Mapping[str, Any]] = MappingProxyType({})
     state: Any = None
     connected: asyncio.Event
     _clients: dict[ConnId, ClientInfo]
@@ -170,9 +201,12 @@ class ReactorApp(ReactorCore):
     _pending_step: tuple[StepEnvelope, asyncio.Future[None]] | None
     _failed_step_calls: dict[tuple[ConnId, str], StepRefusal]
     _step_posted: asyncio.Event
+    _fps_pinned: bool
+    _last_refusal: str | None
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
+        class_livekit_layers(cls)
         # Stamp the state's auto-setters before the contract is built, so they
         # are discovered as ordinary commands.
         state_cls = _resolve_state_class(cls)
@@ -328,8 +362,7 @@ class ReactorApp(ReactorCore):
                 does not start the loop again. A model that expects an error
                 recovers from it in :meth:`process_output` instead.
         """
-        fps_pinned = _fps_is_author_pinned(type(self))
-        last_refusal: str | None = None
+        self._fps_pinned = _fps_is_author_pinned(type(self))
         self._step_requested.set()
         while True:
             await self._next_turn()
@@ -346,90 +379,110 @@ class ReactorApp(ReactorCore):
                     if not done.done():
                         done.set_result(None)
                 continue
-            drops = self._gate_drops
-            # The session this run serves. The next one can start before the
+            # The session this turn serves. The next one can start before the
             # reset below, and its frames must survive it.
             served = self._sessions_started
             try:
-                while self._live.is_set() and self._gate_drops == drops:
-                    # 1. Wait for a step request. While this await is pending the
-                    #    event loop runs the handlers that arrived; each takes the
-                    #    step lock, so none can run once the lock below is held.
-                    await self._step_requested.wait()
-                    self._step_requested.clear()
-
-                    # The step lock is held from the first line of process_input()
-                    # to the return of process_output(). Both hooks are async and
-                    # may await; the lock is what stops a handler, a lifecycle
-                    # hook, or the session boundary's write to self.state from
-                    # landing in one of those gaps.
-                    async with self._step_lock:
-                        # The step belongs to the session it began in, even if
-                        # that session ends while it emits.
-                        session = self._sessions_started
-                        # 2. The application gate.
-                        input_started = time.perf_counter()
-                        try:
-                            input = await self.process_input()
-                        except ApplicationError as refused:
-                            # Frames a refused turn read belong to no step.
-                            self._report_input_waits(session, report=False)
-                            # One record per change of reason, not one per turn.
-                            reason = f"{type(refused).__name__}: {refused}"
-                            if reason != last_refusal:
-                                logger.debug(
-                                    "step refused",
-                                    reason=str(refused),
-                                    kind=type(refused).__name__,
-                                )
-                                last_refusal = reason
-                            returned = None
-                            outcome = None
-                        else:
-                            last_refusal = None
-                            input_ms = (time.perf_counter() - input_started) * 1000.0
-                            self._report_input_waits(session)
-                            # 3. The model.
-                            outcome = self._generate(input)
-
-                            # 4. The application collects the outcome into media,
-                            #    sends its messages, or recovers. A raise ends the
-                            #    loop.
-                            output_started = time.perf_counter()
-                            returned = await self.process_output(outcome)
-                            stages = self._step_stages(
-                                input_ms,
-                                outcome.elapsed,
-                                (time.perf_counter() - output_started) * 1000.0,
-                            )
-
-                    # 5. Emit outside the lock, so a handler can run while the
-                    #    wire is full, then report the step that ran.
-                    if outcome is not None:
-                        report = _step_report(returned, outcome)
-                        rate = None
-                        if report.output is not None:
-                            pace = None if fps_pinned else outcome.elapsed
-                            # The media is the step's, so it carries the
-                            # session the step began in, as the report does.
-                            token = STEP_SESSION.set(session)
-                            try:
-                                await self.emit(report.output, compute_time=pace)
-                            finally:
-                                STEP_SESSION.reset(token)
-                            frames = self._to_bundle(report.output).frame_count
-                            rate = self._playout_rate(frames, pace)
-                        report, files = await self._take_returned_files(report)
-                        self._report_step(report, session, rate, stages, files=files)
-
-                    # A refused turn waits a little before asking again; a
-                    # productive turn yields once so handler tasks already
-                    # runnable get their turn, then asks again right away.
-                    await asyncio.sleep(_REFUSED_SLEEP if outcome is None else 0)
-                    self._step_requested.set()
+                await self._run_streamed()
             finally:
                 for buffer in self._input_buffers.values():
                     buffer.reset(through_session=served)
+
+    async def _run_streamed(self) -> None:
+        """Run steps back to back while the gate stays open.
+
+        The streamed half of :meth:`run`, called each time the gate opens.
+        :meth:`run` resets the input buffers once it returns, so the next
+        session or client starts from empty tracks.
+
+        A class built on :class:`ReactorApp` inside this package that drives
+        a streamed session differently overrides this method rather than
+        :meth:`run`, so it keeps serving stepped sessions. An override must
+        return once the gate drops, which it reads as :attr:`_gate_drops`
+        changing from its value on entry, and must hold :attr:`_step_lock`
+        wherever it reads or writes what a command handler or a lifecycle
+        hook also touches. Overriding :meth:`_run_requested_step` as well is
+        optional: without it, a stepped session runs the three step hooks
+        once per request. An author overrides :meth:`run` or the three step
+        hooks, never this.
+        """
+        drops = self._gate_drops
+        while self._live.is_set() and self._gate_drops == drops:
+            # 1. Wait for a step request. While this await is pending the
+            #    event loop runs the handlers that arrived; each takes the
+            #    step lock, so none can run once the lock below is held.
+            await self._step_requested.wait()
+            self._step_requested.clear()
+
+            # The step lock is held from the first line of process_input()
+            # to the return of process_output(). Both hooks are async and
+            # may await; the lock is what stops a handler, a lifecycle
+            # hook, or the session boundary's write to self.state from
+            # landing in one of those gaps.
+            async with self._step_lock:
+                # The step belongs to the session it began in, even if
+                # that session ends while it emits.
+                session = self._sessions_started
+                # 2. The application gate.
+                input_started = time.perf_counter()
+                try:
+                    input = await self.process_input()
+                except ApplicationError as refused:
+                    # Frames a refused turn read belong to no step.
+                    self._report_input_waits(session, report=False)
+                    # One record per change of reason, not one per turn.
+                    reason = f"{type(refused).__name__}: {refused}"
+                    if reason != self._last_refusal:
+                        logger.debug(
+                            "step refused",
+                            reason=str(refused),
+                            kind=type(refused).__name__,
+                        )
+                        self._last_refusal = reason
+                    returned = None
+                    outcome = None
+                else:
+                    self._last_refusal = None
+                    input_ms = (time.perf_counter() - input_started) * 1000.0
+                    self._report_input_waits(session)
+                    # 3. The model.
+                    outcome = self._generate(input)
+
+                    # 4. The application collects the outcome into media,
+                    #    sends its messages, or recovers. A raise ends the
+                    #    loop.
+                    output_started = time.perf_counter()
+                    returned = await self.process_output(outcome)
+                    stages = self._step_stages(
+                        input_ms,
+                        outcome.elapsed,
+                        (time.perf_counter() - output_started) * 1000.0,
+                    )
+
+            # 5. Emit outside the lock, so a handler can run while the
+            #    wire is full, then report the step that ran.
+            if outcome is not None:
+                report = _step_report(returned, outcome)
+                rate = None
+                if report.output is not None:
+                    pace = None if self._fps_pinned else outcome.elapsed
+                    # The media is the step's, so it carries the
+                    # session the step began in, as the report does.
+                    token = STEP_SESSION.set(session)
+                    try:
+                        await self.emit(report.output, compute_time=pace)
+                    finally:
+                        STEP_SESSION.reset(token)
+                    frames = self._to_bundle(report.output).frame_count
+                    rate = self._playout_rate(frames, pace)
+                report, files = await self._take_returned_files(report)
+                self._report_step(report, session, rate, stages, files=files)
+
+            # A refused turn waits a little before asking again; a
+            # productive turn yields once so handler tasks already
+            # runnable get their turn, then asks again right away.
+            await asyncio.sleep(_REFUSED_SLEEP if outcome is None else 0)
+            self._step_requested.set()
 
     @staticmethod
     def _step_stages(
@@ -458,12 +511,12 @@ class ReactorApp(ReactorCore):
 
     @classmethod
     def supports_stepped(cls) -> bool:
-        """Return whether the class runs the default step loop a stepped session needs.
+        """Return whether the class runs a step when a client requests one.
 
         A class that overrides ``run()`` drives its own loop, so it has no step
         to run on request. A class that overrides ``submit_command()`` takes a
         command without the step request that carries it, so a failed handler
-        could not stop its step.
+        could not stop its step. A class that keeps both runs one.
         """
         return cls.run is ReactorApp.run and cls.submit_command is ReactorCore.submit_command
 
@@ -502,28 +555,36 @@ class ReactorApp(ReactorCore):
         """
         async with self._step_lock:
             session = self._sessions_started
-            for track, frames in request.media_input.items():
-                buffer = self._input_buffers.get(track)
-                if buffer is not None:
-                    for decode in frames:
-                        buffer.push(decode(), request.conn_id, session)
+            self._write_step_media(request, session)
             try:
                 input = await self.process_input()
             except ApplicationError as refused:
                 self._refuse_step(request, session, str(refused) or type(refused).__name__)
                 return
-            self._steps_accepted += 1
-            accepted = RequestedStep(
-                request.conn_id,
-                request.request_id,
-                self._steps_accepted,
-                max_message_size=request.max_message_size,
-                stream_generation=request.stream_generation,
-            )
+            accepted = self._accept_step(request)
             outcome = self._generate(input)
             returned = await self.process_output(outcome)
         report, files = await self._take_returned_files(_step_report(returned, outcome))
         self._report_step(report, session, request=accepted, files=files)
+
+    def _write_step_media(self, request: StepEnvelope, session: int) -> None:
+        """Write a step request's frames to their input tracks. The caller holds the step lock."""
+        for track, frames in request.media_input.items():
+            buffer = self._input_buffers.get(track)
+            if buffer is not None:
+                for decode in frames:
+                    buffer.push(decode(), request.conn_id, session)
+
+    def _accept_step(self, request: StepEnvelope) -> RequestedStep:
+        """Give a step request that will run the next step number in the session."""
+        self._steps_accepted += 1
+        return RequestedStep(
+            request.conn_id,
+            request.request_id,
+            self._steps_accepted,
+            max_message_size=request.max_message_size,
+            stream_generation=request.stream_generation,
+        )
 
     async def _take_returned_files(
         self, report: StepCompleted
@@ -586,6 +647,10 @@ class ReactorApp(ReactorCore):
         self._pending_step = None
         self._step_posted = asyncio.Event()
         self._failed_step_calls = {}
+        # Meaningful only once run() starts, which reads whether fps is pinned.
+        self._fps_pinned = False
+        # The reason last logged for a refused step, kept across gate openings.
+        self._last_refusal = None
 
     def _background_coros(self) -> list[Coroutine[Any, Any, None]]:
         """Run the inbound drain loop alongside ``run()``."""

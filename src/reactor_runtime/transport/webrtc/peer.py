@@ -163,7 +163,7 @@ from reactor_runtime.transport.step_codecs import (
 from reactor_runtime.transport.webrtc.config import WebRtcConfig
 from reactor_runtime.transport.webrtc.frame_stages import FrameStageWindow
 from reactor_runtime.transport.webrtc.frames import (
-    InboundAudioConverter,
+    AudioRateConverter,
     bgra_to_rgb,
     inbound_audio_to_mono,
     rgb_to_bgra,
@@ -208,9 +208,10 @@ _FRAME_QUEUE_MAX = 10
 # bound only stops one that floods before opening from growing memory.
 _MAX_EARLY_FRAMES = 64
 
-# Outbound audio is 48 kHz mono, matching the runtime's audio frames and the
-# rate the synthetic audio device plays out at. The device takes one 10 ms frame
-# (480 samples) per push, so audio is fed in 480-sample frames on a 10 ms clock.
+# Outbound audio reaches libwebrtc as 48 kHz mono, the rate the synthetic audio
+# device plays out at; a track declared at another rate is resampled to it before
+# it is buffered. The device takes one 10 ms frame (480 samples) per push, so
+# audio is fed in 480-sample frames on a 10 ms clock.
 _AUDIO_SAMPLE_RATE = 48_000
 _AUDIO_FRAME_SAMPLES = 480
 _AUDIO_FRAME_SECONDS = 0.010
@@ -559,6 +560,9 @@ class WebRTCPeer:
         # in _out_tracks with the video ones; holding a second reference to
         # them here is how the two views drift apart.
         self._audio_bufs: dict[str, npt.NDArray[np.int16]] = {}
+        # Each outbound audio track declared at another rate than the wire's,
+        # and the converter that brings it to 48 kHz before it is buffered.
+        self._audio_converters: dict[str, AudioRateConverter] = {}
         self._audio_lock = threading.Lock()
         self._audio_thread: threading.Thread | None = None
 
@@ -1042,7 +1046,7 @@ class WebRTCPeer:
             ),
             None,
         )
-        converter = InboundAudioConverter(declared) if declared is not None else None
+        converter = AudioRateConverter(declared) if declared is not None else None
 
         def sink(pcm: bytes, sample_rate: int, channels: int, frames: int) -> None:
             if self._stop_event.is_set():
@@ -1263,8 +1267,9 @@ class WebRTCPeer:
         """Push a bundle's video and buffer its audio for the feeder thread.
 
         Video crosses the boundary immediately, carrying the frame's metadata
-        into the encoded packet's trailer. Audio is appended to the shallow
-        buffer the feeder drains in 10 ms frames via ``track.push_pcm()``.
+        into the encoded packet's trailer. Audio is brought to 48 kHz and
+        appended to the shallow buffer the feeder drains in 10 ms frames via
+        ``track.push_pcm()``.
 
         A bundle queued under an earlier flush count was queued before a
         flush that has since landed, and is dropped whole; the count is checked
@@ -1305,7 +1310,26 @@ class WebRTCPeer:
                     ):
                         self.frame_stages.add(name, stage, ms * 1000.0)
             else:
-                self._enqueue_audio(name, to_int16_mono(data.data), flushes)
+                self._enqueue_audio(name, to_int16_mono(data.data), flushes, rate=info.rate)
+
+    def _at_wire_rate(
+        self, name: str, rate: float, samples: npt.NDArray[np.int16]
+    ) -> npt.NDArray[np.int16]:
+        """Bring an outbound audio track's samples from its declared *rate* to 48 kHz.
+
+        The feeder hands libwebrtc 48 kHz frames whatever rate the track
+        declares, so samples at any other rate are resampled first, by a
+        converter kept per track so the stream stays continuous across
+        bundles. A track that declares no rate is taken to be at 48 kHz.
+        Called under ``_audio_lock``, which a flush clears the converters under.
+        """
+        rate = int(rate)
+        if rate <= 0 or rate == _AUDIO_SAMPLE_RATE:
+            return samples
+        converter = self._audio_converters.get(name)
+        if converter is None:
+            converter = self._audio_converters[name] = AudioRateConverter(_AUDIO_SAMPLE_RATE)
+        return converter.convert(samples.reshape(1, -1), rate).reshape(-1)
 
     def _attached_name(self, track_name: str, info: TrackInfo) -> str | None:
         """Resolve a bundle entry to the name its outbound track is held under.
@@ -1320,9 +1344,18 @@ class WebRTCPeer:
         return None
 
     def _enqueue_audio(
-        self, name: str, samples: npt.NDArray[np.int16], flushes: int | None = None
+        self,
+        name: str,
+        samples: npt.NDArray[np.int16],
+        flushes: int | None = None,
+        *,
+        rate: float = 0.0,
     ) -> None:
-        """Append mono samples to *name*'s outbound buffer, capping its depth.
+        """Append mono samples to *name*'s outbound buffer at 48 kHz, capping its depth.
+
+        Samples at another declared *rate* are resampled to 48 kHz first, under
+        the same lock and after the same checks as the buffer, so a bundle a
+        flush made stale leaves no state behind in the track's converter.
 
         Trimming an overfull buffer discards the oldest samples, which the wire
         can only express by pulling everything after them earlier. The count is
@@ -1341,6 +1374,7 @@ class WebRTCPeer:
                 return
             if self._stop_event.is_set():
                 return
+            samples = self._at_wire_rate(name, rate, samples)
             buf = self._audio_bufs.get(name, _EMPTY_AUDIO)
             buf = np.concatenate([buf, samples])
             overflow = buf.size - _AUDIO_BUFFER_MAX_SAMPLES
@@ -1487,6 +1521,9 @@ class WebRTCPeer:
             self._flushes += 1
             self._empty_frame_queue()
             self._audio_bufs.clear()
+            # Audio after the cut is a new stretch: nothing the resampler holds
+            # from before it may reach the wire.
+            self._audio_converters.clear()
 
     def _drop_outbound_media(self) -> None:
         """Drop what the pumps had not taken yet, once the peer is done.
@@ -1501,6 +1538,7 @@ class WebRTCPeer:
         # dropped here, and one after this sees the stop and adds nothing.
         with self._audio_lock:
             self._audio_bufs.clear()
+            self._audio_converters.clear()
 
     def _empty_frame_queue(self) -> None:
         """Drop every bundle waiting for the drain thread."""

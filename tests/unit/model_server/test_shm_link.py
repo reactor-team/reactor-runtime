@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import logging
 import os
 import pickle
+import re
 import socket
 import threading
 import time
@@ -14,8 +16,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from reactor_runtime.core import SHM_PAGE_BYTES
 from reactor_runtime.ipc import Block, SharedSlotAllocationFailed, blocks
 from reactor_runtime.ipc import slot as slot_module
+from reactor_runtime.manifest import load_config
 from reactor_runtime.model_server import (
     ModelServerLink,
     ModelServerUnreachable,
@@ -30,6 +34,7 @@ from reactor_runtime.model_server.protocol import (
     Closed,
     Hello,
     ProtocolError,
+    Reset,
     Result,
     Signal,
     Step,
@@ -212,8 +217,9 @@ def test_a_request_larger_than_its_block_is_refused_and_the_link_goes_on(root: P
         with pytest.raises(PayloadTooLarge) as refused:
             session.send(Step(request_id=1, timeout=None, payload=np.ones(5000, dtype=np.uint8)))
         assert str(refused.value) == (
-            "a request's arrays hold 5000 bytes, above the 4096 bytes of its shared-memory "
-            "block: raise model.resources.workers.shared_memory.input in reactor.yaml"
+            "a request's arrays hold 5000 bytes (4.9 KiB), above the 4096 bytes (4.0 KiB) of its "
+            "shared-memory block: set model.resources.sessions.shared_memory.input to 64Ki or "
+            "more in reactor.yaml"
         )
 
         session.send(Step(request_id=2, timeout=None, payload=np.ones(4096, dtype=np.uint8)))
@@ -231,7 +237,7 @@ def test_a_result_larger_than_its_block_is_refused_naming_the_output_size(root: 
     session, server = pair.open()
     try:
         with pytest.raises(
-            PayloadTooLarge, match=r"model\.resources\.workers\.shared_memory\.output"
+            PayloadTooLarge, match=r"model\.resources\.sessions\.shared_memory\.output"
         ):
             server.send(Result(request_id=1, output=np.ones(5000, dtype=np.uint8)))
 
@@ -891,3 +897,281 @@ def test_closing_the_session_end_ends_a_blocked_receive(root: Path) -> None:
 
     assert len(outcome) == 1
     assert isinstance(outcome[0], Closed)
+
+
+@pytest.mark.parametrize(
+    ("arrays", "key"),
+    [
+        # One array, several arrays (the error counts them all, not just the
+        # one that overflowed), and a size past 1 MiB.
+        ([np.ones(5000, dtype=np.uint8)], "input"),
+        ([np.ones(3000, dtype=np.uint8), np.ones(3000, dtype=np.uint8)], "input"),
+        ([np.ones(5000, dtype=np.uint8), np.ones((3, 4000), dtype=np.float32)], "output"),
+        ([np.ones(3 << 20, dtype=np.uint8)], "output"),
+    ],
+)
+def test_the_size_a_refusal_suggests_holds_the_message_it_refused(
+    root: Path, arrays: list[np.ndarray], key: str
+) -> None:
+    # The value the error names, read the way reactor.yaml is read, gives a
+    # block the same message fits in.
+    message = (
+        Step(request_id=1, timeout=None, payload=arrays)
+        if key == "input"
+        else Result(request_id=1, output=arrays)
+    )
+    for name in ("small", "large"):
+        (root / name / "s0").mkdir(parents=True)
+    pair = Pair(root / "small", _transport(root / "small"))
+    session, server = pair.open()
+    try:
+        with pytest.raises(PayloadTooLarge) as refused:
+            (session if key == "input" else server).send(message)
+    finally:
+        session.close()
+        server.close()
+        pair.listener.close()
+    match = re.search(
+        rf"set model\.resources\.sessions\.shared_memory\.{key} to (\S+) or more",
+        str(refused.value),
+    )
+    assert match is not None, str(refused.value)
+    manifest = root / "reactor.yaml"
+    manifest.write_text(
+        "model:\n  resources:\n    sessions:\n      shared_memory:\n"
+        f"        {key}: {match.group(1)}\nruntime:\n  import: m:M\n"
+    )
+    size = getattr(load_config(manifest).shared_memory, f"{key}_bytes")
+    needed = sum(a.nbytes for a in arrays)
+    assert size > needed
+
+    pair = Pair(root / "large", _transport(root / "large", size=size))
+    session, server = pair.open()
+    try:
+        if key == "input":
+            session.send(message)
+            got = server.receive().payload
+        else:
+            server.send(message)
+            got = session.receive().output
+        for sent, received in zip(arrays, got, strict=True):
+            np.testing.assert_array_equal(sent, received)
+    finally:
+        session.close()
+        server.close()
+        pair.listener.close()
+
+
+@pytest.mark.parametrize(
+    ("size", "suggested"),
+    [
+        (0, "64Ki"),
+        (1, "64Ki"),
+        (52_428, "64Ki"),  # a quarter more is 65535 bytes: one page
+        (52_429, "128Ki"),  # a quarter more passes one page
+        (65_536, "128Ki"),
+        (196_608, "256Ki"),  # one 256x256 RGB frame
+        (838_860, "1Mi"),  # a quarter more is just under 1 MiB, in whole pages 1 MiB
+        (1 << 20, "2Mi"),
+        (2_764_800, "4Mi"),  # one 1280x720 RGB frame
+        (40 << 20, "50Mi"),
+        ((32 << 20) + 1, "41Mi"),
+    ],
+)
+def test_suggested_shm_size(size: int, suggested: str) -> None:
+    assert shm_link.suggested_shm_size(size) == suggested
+
+
+@pytest.mark.parametrize("size", [0, 1, 4095, 65_535, 65_536, 999_999, 1 << 20, (1 << 30) + 7])
+def test_a_suggested_size_is_whole_pages_above_the_size_with_a_quarter_more(
+    tmp_path: Path, size: int
+) -> None:
+    value = shm_link.suggested_shm_size(size)
+    manifest = tmp_path / "reactor.yaml"
+    manifest.write_text(
+        "model:\n  resources:\n    sessions:\n      shared_memory:\n"
+        f"        output: {value}\nruntime:\n  import: m:M\n"
+    )
+    read = load_config(manifest).shared_memory.output_bytes
+    assert read > size
+    assert read * 4 >= size * 5
+    assert read % SHM_PAGE_BYTES == 0
+
+
+def _use_records(caplog: pytest.LogCaptureFixture, message: str) -> list[dict[str, object]]:
+    return [getattr(r, "reactor_fields", {}) for r in caplog.records if r.getMessage() == message]
+
+
+def test_each_end_reports_its_largest_message_once_when_the_link_closes(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # 4096-byte blocks: requests of 100, 1000 and 300 bytes, results of 2000
+    # and 50. Each end reports what it wrote, against its own block and key.
+    pair = Pair(root, _transport(root))
+    session, server = pair.open(slot=0)
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.model_server.shm_link"):
+        try:
+            for request_id, (sent, returned) in enumerate([(100, 2000), (1000, 50), (300, 50)]):
+                session.send(
+                    Step(request_id=request_id, timeout=None, payload=np.ones(sent, dtype=np.uint8))
+                )
+                assert server.receive().request_id == request_id
+                server.send(Result(request_id=request_id, output=np.ones(returned, dtype=np.uint8)))
+                assert session.receive().request_id == request_id
+            session.send(Signal(signal=np.ones(8, dtype=np.uint8)))  # not in a block
+            server.receive()
+        finally:
+            session.close()
+            server.close()
+            session.close()  # closing twice reports once
+            pair.listener.close()
+
+    records = _use_records(caplog, "shared memory use")
+    by_key = {r["key"]: r for r in records}
+    assert len(records) == 2
+    assert by_key["model.resources.sessions.shared_memory.input"] == {
+        "key": "model.resources.sessions.shared_memory.input",
+        "messages": 3,
+        "largest_bytes": 1000,
+        "block_bytes": 4096,
+        "used": "1000 bytes of 4.0 KiB (24%)",
+        "suggested": "64Ki",
+        "slot": 0,
+        "session_id": None,
+    }
+    output = by_key["model.resources.sessions.shared_memory.output"]
+    assert (output["messages"], output["largest_bytes"], output["block_bytes"], output["slot"]) == (
+        3,
+        2000,
+        4096,
+        0,
+    )
+    assert not _use_records(
+        caplog, "shared memory block nearly full: a larger message fails its step"
+    )
+
+
+def test_a_link_that_carried_no_step_reports_nothing(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    pair = Pair(root, _transport(root))
+    session, server = pair.open()
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.model_server.shm_link"):
+        session.close()
+        server.close()
+        pair.listener.close()
+    assert not _use_records(caplog, "shared memory use")
+
+
+def test_a_message_past_nine_tenths_of_its_block_warns_once_naming_a_size(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    near_full = "shared memory block nearly full: a larger message fails its step"
+    pair = Pair(root, _transport(root))
+    session, server = pair.open(slot=0)
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.model_server.shm_link"):
+        try:
+            # 3686 bytes is nine tenths of 4096 rounded down: not past it.
+            session.send(Step(request_id=1, timeout=None, payload=np.ones(3686, dtype=np.uint8)))
+            server.receive()
+            assert not _use_records(caplog, near_full)
+            for request_id in (2, 3):
+                session.send(
+                    Step(
+                        request_id=request_id,
+                        timeout=None,
+                        payload=np.ones(3687 + request_id, dtype=np.uint8),
+                    )
+                )
+                server.receive()
+            # A refused message is not counted: it was never written whole.
+            with pytest.raises(PayloadTooLarge):
+                session.send(
+                    Step(request_id=4, timeout=None, payload=np.ones(5000, dtype=np.uint8))
+                )
+        finally:
+            session.close()
+            server.close()
+            pair.listener.close()
+
+    [warning] = _use_records(caplog, near_full)
+    assert warning == {
+        "key": "model.resources.sessions.shared_memory.input",
+        "used_bytes": 3689,
+        "block_bytes": 4096,
+        "used": "3.6 KiB of 4.0 KiB",
+        "suggested": "64Ki",
+        "slot": 0,
+        "session_id": None,
+    }
+    [use] = [
+        r for r in _use_records(caplog, "shared memory use") if str(r["key"]).endswith(".input")
+    ]
+    assert (use["messages"], use["largest_bytes"]) == (3, 3690)
+
+
+def test_each_session_on_a_link_gets_its_own_report_at_the_next_reset(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A session runtime keeps its link across sessions: each reset ends one
+    # session's counts and starts the next one's from zero.
+    pair = Pair(root, _transport(root))
+    session, server = pair.open(slot=0)
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.model_server.shm_link"):
+        try:
+            request_id = 10
+            for session_id, (sent, returned) in (("first", (1000, 3000)), ("second", (200, 500))):
+                session.send(Reset(request_id=request_id, session_id=session_id))
+                server.receive()
+                request_id += 1
+                for size in (sent, sent // 2):
+                    session.send(
+                        Step(
+                            request_id=request_id,
+                            timeout=None,
+                            payload=np.ones(size, dtype=np.uint8),
+                        )
+                    )
+                    server.receive()
+                    server.send(
+                        Result(request_id=request_id, output=np.ones(returned, dtype=np.uint8))
+                    )
+                    session.receive()
+                    request_id += 1
+            records = _use_records(caplog, "shared memory use")
+            # The second reset reported the first session, on both ends.
+            assert sorted((r["key"], r["session_id"], r["largest_bytes"]) for r in records) == [
+                ("model.resources.sessions.shared_memory.input", "first", 1000),
+                ("model.resources.sessions.shared_memory.output", "first", 3000),
+            ]
+        finally:
+            session.close()
+            server.close()
+            pair.listener.close()
+
+    records = _use_records(caplog, "shared memory use")
+    assert sorted(
+        (r["key"], r["session_id"], r["largest_bytes"], r["messages"]) for r in records
+    ) == [
+        ("model.resources.sessions.shared_memory.input", "first", 1000, 2),
+        ("model.resources.sessions.shared_memory.input", "second", 200, 2),
+        ("model.resources.sessions.shared_memory.output", "first", 3000, 2),
+        ("model.resources.sessions.shared_memory.output", "second", 500, 2),
+    ]
+
+
+def test_a_reset_with_no_step_since_the_last_reports_nothing(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    pair = Pair(root, _transport(root))
+    session, server = pair.open()
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.model_server.shm_link"):
+        try:
+            for request_id, session_id in ((1, "a"), (2, "b")):
+                session.send(Reset(request_id=request_id, session_id=session_id))
+                server.receive()
+        finally:
+            session.close()
+            server.close()
+            pair.listener.close()
+    assert not _use_records(caplog, "shared memory use")

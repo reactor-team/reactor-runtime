@@ -29,14 +29,14 @@ Each end creates the blocks it writes, and their pages count toward the memory
 of the process that creates them: the session creates its request block when it
 connects (:meth:`UnixShmTransport.connect`), the model server creates the slot's
 output block when it sets the link up. A block is created at the size
-``reactor.yaml`` declares, ``model.resources.workers.shared_memory.input`` for a
-request and ``model.resources.workers.shared_memory.output`` for a result, and
+``reactor.yaml`` declares, ``model.resources.sessions.shared_memory.input`` for a
+request and ``model.resources.sessions.shared_memory.output`` for a result, and
 never grows. A message
 whose arrays do not fit its block is refused before anything is sent, with
-:class:`~reactor_runtime.model_server.PayloadTooLarge` naming both sizes and
-the key to raise, and so is one whose header, the part pickle keeps inline
-(a torch tensor, a non-contiguous array), passes the frame limit; the request
-fails alone and the link goes on.
+:class:`~reactor_runtime.model_server.PayloadTooLarge` naming both sizes, the
+key to raise and a value for it (:func:`suggested_shm_size`), and so is one
+whose header, the part pickle keeps inline (a torch tensor, a non-contiguous
+array), passes the frame limit; the request fails alone and the link goes on.
 
 A slot holds a second request block in one case. When the session sends a
 :class:`~reactor_runtime.model_server.protocol.Cancel`, it moves to a fresh
@@ -59,6 +59,18 @@ before the session allocates its first request block. A slot's directory
 therefore holds at most two request blocks and one output block, in whole
 64 KiB pages: :func:`~reactor_runtime.core.shm_slot_bytes`, the size a
 deployment gives each slot's volume.
+
+Each end reports how much of its block a model uses, so an author can size the
+blocks from a real run. A link serves one session after another, each opened
+by a :class:`~reactor_runtime.model_server.protocol.Reset`. When the next
+reset arrives, or the link closes, each end logs ``shared memory use`` for the
+session that ends, if it carried a step or a result: the key that sizes its
+block, the number of messages written into it, the largest of them, the
+block's size, a value that holds the largest (:func:`suggested_shm_size`), the
+slot and the session's id. The session's end logs the request block, the model
+server's end the output block. The first message of a session that fills more
+than nine tenths of a block also logs a warning at once, since a somewhat
+larger one fails its step.
 
 Blocks are named by who writes them: ``<prefix>s<slot>_`` for a session's
 requests and ``<prefix>m<slot>_`` for the model server's outputs, where the
@@ -91,7 +103,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from reactor_runtime.core import DEFAULT_SHM_INPUT_BYTES, DEFAULT_SHM_OUTPUT_BYTES
+from reactor_runtime.core import DEFAULT_SHM_INPUT_BYTES, DEFAULT_SHM_OUTPUT_BYTES, SHM_PAGE_BYTES
 from reactor_runtime.ipc import (
     SharedSlot,
     SharedSlotAllocationFailed,
@@ -112,6 +124,7 @@ from reactor_runtime.model_server.protocol import (
     Cancel,
     Closed,
     ProtocolError,
+    Reset,
     Result,
     Step,
     check_message,
@@ -188,6 +201,7 @@ class ShmLink:
         writer: SharedSlot | None,
         directory: Path | None,
         server: UnixShmTransport | None = None,
+        slot: int | None = None,
     ) -> None:
         """Hold the stream and the blocks; use the transport to build one."""
         self._stream = stream
@@ -200,8 +214,15 @@ class ShmLink:
         self._server = server
         self._peer_prefix: str | None = None
         self._probe: str | None = None
-        self._slot: int | None = None
+        self._slot: int | None = slot
         self._released = False
+        # The most bytes one message wrote into this end's block, how many
+        # messages did, and whether the warning for a nearly full block was given.
+        self._largest = 0
+        self._written = 0
+        self._near_full_reported = False
+        # The session the counts belong to: the one the last reset opened.
+        self._session_id: str | None = None
         self._lock = threading.Lock()
         # Held while a message's arrays are copied out, so a release from
         # another thread never unmaps a block mid-copy.
@@ -232,9 +253,10 @@ class ShmLink:
                 raise Closed(
                     "the link is closed" if self._released else "the link is not set up yet"
                 )
+            writer = self._writer
             uses_block = isinstance(message, Step | Result)
             try:
-                header = pack(message, self._writer if uses_block else None)
+                header = pack(message, writer if uses_block else None)
             except SharedSlotLimitExceeded as exc:
                 raise PayloadTooLarge(self._arrays_too_large(exc)) from None
             limit = self._stream.frame_limit
@@ -244,6 +266,10 @@ class ShmLink:
                 self._send_cancel(header)
             else:
                 self._stream.send_bytes(header)
+            if uses_block:
+                self._record_use(writer.used, writer.capacity)
+            elif isinstance(message, Reset):
+                self._next_session(message, writer.capacity)
 
     def _send_cancel(self, header: bytes) -> None:
         writer = self._writer
@@ -310,7 +336,12 @@ class ShmLink:
                 raise ProtocolError(f"a message's arrays cannot be read: {exc}") from None
             except pickle.UnpicklingError as exc:
                 raise ProtocolError(f"a frame does not hold a message: {exc}") from None
-            return check_message(message)
+            message = check_message(message)
+            if self._server is not None and isinstance(message, Reset):
+                with self._lock:
+                    if self._writer is not None:
+                        self._next_session(message, self._writer.capacity)
+            return message
 
     def close(self) -> None:
         """Close the socket and release this end's blocks. Idempotent.
@@ -333,6 +364,7 @@ class ShmLink:
             writer, self._writer = self._writer, None
             retired, self._retired = self._retired, None
             self._released = True
+        capacity = writer.capacity if writer is not None else 0
         for block in (writer, retired):
             if block is not None:
                 block.close()
@@ -346,6 +378,55 @@ class ShmLink:
             unlink_blocks(self._peer_prefix, self._directory)
         if self._server is not None and self._slot is not None:
             self._server._let_go(self._slot, self)
+        if writer is not None and self._written:
+            self._report_use(capacity)
+
+    def _key(self) -> str:
+        """The ``reactor.yaml`` key that sizes this end's block."""
+        end = "output" if self._server is not None else "input"
+        return f"model.resources.sessions.shared_memory.{end}"
+
+    def _record_use(self, used: int, capacity: int) -> None:
+        """Count one message's *used* bytes, and warn once when it nearly fills the block."""
+        self._written += 1
+        self._largest = max(self._largest, used)
+        if self._near_full_reported or used * 10 <= capacity * 9:
+            return
+        self._near_full_reported = True
+        logger.warning(
+            "shared memory block nearly full: a larger message fails its step",
+            key=self._key(),
+            used_bytes=used,
+            block_bytes=capacity,
+            used=f"{_human_bytes(used)} of {_human_bytes(capacity)}",
+            suggested=suggested_shm_size(used),
+            slot=self._slot,
+            session_id=self._session_id,
+        )
+
+    def _next_session(self, reset: Reset, capacity: int) -> None:
+        """Report the session that a reset ends, and count the next one from zero."""
+        if self._written:
+            self._report_use(capacity)
+        self._largest = 0
+        self._written = 0
+        self._near_full_reported = False
+        self._session_id = reset.session_id
+
+    def _report_use(self, capacity: int) -> None:
+        """Log the largest message this end wrote into its block for one session."""
+        logger.info(
+            "shared memory use",
+            key=self._key(),
+            messages=self._written,
+            largest_bytes=self._largest,
+            block_bytes=capacity,
+            used=f"{_human_bytes(self._largest)} of {_human_bytes(capacity)} "
+            f"({100 * self._largest // capacity}%)",
+            suggested=suggested_shm_size(self._largest),
+            slot=self._slot,
+            session_id=self._session_id,
+        )
 
     def _arrays_too_large(self, exc: SharedSlotLimitExceeded) -> str:
         if self._server is not None:
@@ -353,9 +434,10 @@ class ShmLink:
         else:
             what, key = "request", "input"
         return (
-            f"a {what}'s arrays hold {exc.needed} bytes, above the {exc.limit} bytes of its "
-            f"shared-memory block: raise model.resources.workers.shared_memory.{key} in "
-            "reactor.yaml"
+            f"a {what}'s arrays hold {exc.needed} bytes ({_human_bytes(exc.needed)}), above the "
+            f"{exc.limit} bytes ({_human_bytes(exc.limit)}) of its shared-memory block: set "
+            f"model.resources.sessions.shared_memory.{key} to {suggested_shm_size(exc.needed)} "
+            "or more in reactor.yaml"
         )
 
     def _header_too_large(self, message: Any, size: int, limit: int) -> str:
@@ -505,10 +587,10 @@ class UnixShmTransport:
             omitted. It is the same memory as the model server's directory for
             the session's slot, which the link checks when it opens.
         input_bytes: The size of each request block,
-            ``model.resources.workers.shared_memory.input``. A request whose
+            ``model.resources.sessions.shared_memory.input``. A request whose
             arrays need more is refused.
         output_bytes: The size of each output block,
-            ``model.resources.workers.shared_memory.output``. A result whose
+            ``model.resources.sessions.shared_memory.output``. A result whose
             arrays need more is refused.
         frame_limit: The longest frame a link sends or accepts on the socket;
             the same on both ends of a deployment.
@@ -671,14 +753,14 @@ class UnixShmTransport:
                 raise ModelServerUnreachable(
                     f"slot {slot}'s shared-memory directory {directory} has no room for a "
                     f"{setup.input_bytes}-byte request block: size the session's volume to at "
-                    "least 2 * input + output of model.resources.workers.shared_memory, in "
+                    "least 2 * input + output of model.resources.sessions.shared_memory, in "
                     "whole 64 KiB pages"
                 ) from None
         except BaseException:
             stream.close()
             raise
         sock.settimeout(None)
-        return ShmLink(stream, writer=writer, directory=directory)
+        return ShmLink(stream, writer=writer, directory=directory, slot=slot)
 
     def _handshake(
         self,
@@ -764,6 +846,31 @@ def _accepts(address: str) -> bool:
     finally:
         probe.close()
     return True
+
+
+def suggested_shm_size(size: int) -> str:
+    """Return a ``shared_memory`` size, as ``reactor.yaml`` takes it, that holds *size* bytes.
+
+    The value is *size* and a quarter more, since a model's next request or
+    result can be somewhat larger than the one measured, rounded up to whole
+    MiB (``"50Mi"``), or, below 1 MiB, to whole 64 KiB pages (``"256Ki"``),
+    the unit a block is reserved in. It is always above *size*.
+
+    Args:
+        size: The bytes a request's or a result's arrays hold, at least 0.
+    """
+    wanted = -(-max(size + 1, -(-size * 5 // 4)) // SHM_PAGE_BYTES) * SHM_PAGE_BYTES
+    if wanted < 1 << 20:
+        return f"{wanted >> 10}Ki"
+    return f"{-(-wanted // (1 << 20))}Mi"
+
+
+def _human_bytes(size: int) -> str:
+    """*size* in the largest binary unit it reaches, to one decimal place."""
+    for unit, shift in (("GiB", 30), ("MiB", 20), ("KiB", 10)):
+        if size >= 1 << shift:
+            return f"{size / (1 << shift):.1f} {unit}"
+    return f"{size} bytes"
 
 
 def _fixed_slot(prefix: str, size: int, directory: Path | None) -> SharedSlot:

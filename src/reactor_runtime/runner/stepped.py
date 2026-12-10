@@ -15,7 +15,9 @@ the connection's stream starts over.
 
 A client can also push input frames outside any step (``PushFrames``). They
 are never refused: each frame its track can take is written to the track's
-input buffer, and any other is dropped without a word.
+input buffer, and any other is dropped without a word. A pushed entry that
+belongs to a stream goes to the runner's streams instead, in a streamed
+session as in a stepped one, still in its place in the connection's order.
 
 A connection's step requests, its pushed frames, and in a stepped session its
 commands, are submitted one at a time in the order they arrived
@@ -254,6 +256,7 @@ class StepHost:
         command_label: A command name made safe to label a metric with.
         codec_for: The codec for a connection's protocol version.
         spawn: Run a coroutine as a task the runner tracks.
+        push_streams: Take the stream entries of a push, in any session.
     """
 
     bridge: Callable[[], StepBridge | None]
@@ -270,6 +273,7 @@ class StepHost:
     command_label: Callable[[str], str]
     codec_for: Callable[[ProtocolVersion], Codec]
     spawn: Callable[[Coroutine[Any, Any, None]], None]
+    push_streams: Callable[[InboundPush], None]
 
 
 class StepOrder:
@@ -640,20 +644,27 @@ class StepRequests:
     def push(self, push: InboundPush) -> None:
         """Hand the frames a client pushed to the model, every one its tracks can take.
 
-        A push is never refused and never answered. Outside a running stepped
-        session its frames are dropped. In one, each frame is written to its
-        input track's buffer, which keeps the newest frames when it is full; a
-        frame for a track that is not one of the model's input tracks, of a
-        kind the track is not, that cannot be decoded, or that the transport
-        could not decode, is dropped, and the frames beside it go on.
+        The entries that belong to a stream go to the host's ``push_streams``
+        in any running session, streamed or stepped. The others are never
+        refused and never answered. Outside a running stepped session their
+        frames are dropped. In one, each frame is written to its input track's
+        buffer, which keeps the newest frames when it is full; a frame for a
+        track that is not one of the model's input tracks, of a kind the track
+        is not, that cannot be decoded, or that the transport could not decode,
+        is dropped, and the frames beside it go on.
         """
         bridge = self._host.bridge()
         if bridge is None:
             return
-        if not self._host.session_running() or self._host.generation() is not Generation.STEPPED:
-            logger.debug(
-                "pushed frames dropped: no stepped session is running", conn_id=push.conn_id
-            )
+        if not self._host.session_running():
+            logger.debug("pushed frames dropped: no session is running", conn_id=push.conn_id)
+            return
+        self._host.push_streams(push)
+        if self._host.generation() is not Generation.STEPPED:
+            if not all(entry.HasField("stream_id") for entry in push.tracks):
+                logger.debug(
+                    "pushed frames dropped: no stepped session is running", conn_id=push.conn_id
+                )
             return
         media_input = self._pushed_frames(bridge, push)
         if media_input:
@@ -669,6 +680,8 @@ class StepRequests:
         taken: dict[str, list[FrameSource]] = {}
         dropped: list[str] = []
         for index, entry in enumerate(push.tracks):
+            if entry.HasField("stream_id"):
+                continue
             info = tracks.get(entry.track)
             kind = _WIRE_TRACK_KINDS.get(entry.kind)
             if info is None or (
@@ -711,8 +724,9 @@ class StepRequests:
 
         Raises:
             StepInputError: An entry names a track the model does not take, a
-                track twice, or a kind the track is not, holds a frame that
-                cannot be decoded, or holds more than the track's buffer does.
+                track twice, a kind the track is not, or a stream, holds a
+                frame that cannot be decoded, or holds more than the track's
+                buffer does.
         """
         bridge = self._host.bridge()
         assert bridge is not None
@@ -732,6 +746,10 @@ class StepRequests:
                 )
             if entry.track in checked:
                 raise StepInputError(where, f"{where} names {entry.track!r} a second time")
+            if entry.HasField("stream_id"):
+                raise StepInputError(
+                    where, f"{where} names a stream: a stream's frames travel in PushFrames"
+                )
             kind = _WIRE_TRACK_KINDS.get(entry.kind)
             if entry.kind != platform_pb2.TRACK_KIND_UNSPECIFIED and kind is not info.kind:
                 raise StepInputError(

@@ -5,7 +5,9 @@ from typing import Any
 import pytest
 
 from reactor_runtime import (
+    Audio,
     InputField,
+    MediaInput,
     ModelMessage,
     Output,
     ReactorApp,
@@ -186,6 +188,22 @@ def test_a_command_returning_nothing_renders_accepted() -> None:
 def test_tracks_ride_on_the_x_reactor_extension() -> None:
     tracks = schema()["x-reactor"]["tracks"]
     assert tracks == [{"name": "main_video", "kind": "video", "direction": "out"}]
+
+
+def test_every_input_track_says_it_takes_streams(register_model: Callable[[type], None]) -> None:
+    class Microphone(MediaInput):
+        mic: Audio
+
+    class Listener(ReactorApp):
+        media: Microphone
+        out: Out
+
+    register_model(Listener)
+
+    tracks = ModelContract.of(Listener).render_schema().to_openapi()["x-reactor"]["tracks"]
+
+    assert {"name": "mic", "kind": "audio", "direction": "in", "streams": True} in tracks
+    assert {"name": "main_video", "kind": "video", "direction": "out"} in tracks
 
 
 def test_upload_reference_is_a_shared_component() -> None:

@@ -681,7 +681,9 @@ def decode_pushed_frames(
     Each track's frames continue the stream its decoder in *decoders* holds,
     the same stream a step request's frames continue, and a track without one
     gets a new one, which starts at a keyframe. Frames for a track not named in
-    *video_inputs* are not decoded.
+    *video_inputs* are not decoded, and neither are a stream's entries (those
+    that set ``stream_id``): a stream carries raw frames only, and refuses
+    any other.
 
     Every frame that can decode does, whether or not the model will read it, so
     a track's stream stays whole. A frame that cannot (an encoding this process
@@ -695,7 +697,7 @@ def decode_pushed_frames(
     """
     work: dict[str, list[tuple[int, int, step_pb2.Frame]]] = {}
     for index, entry in enumerate(message.push_frames.tracks):
-        if entry.track not in video_inputs:
+        if entry.track not in video_inputs or entry.HasField("stream_id"):
             continue
         for position, frame in enumerate(entry.frames):
             if frame.encoding not in _PASSTHROUGH:

@@ -1,0 +1,12 @@
+$schema: reactor/v2
+
+# The endurance suite's avatar: a ReactorAvatarApp whose generate() renders
+# solid frames at once, so a scenario runs on a CPU. The class maps the LiveKit
+# avatar protocol itself, so there is no runtime.livekit block.
+model:
+  name: avatar-endurance
+  version: v0.0.1
+  description: A fake talking avatar, for the endurance suite.
+
+runtime:
+  import: talker:Talker

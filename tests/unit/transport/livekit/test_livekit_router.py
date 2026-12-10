@@ -454,7 +454,7 @@ def test_a_room_connection_that_cannot_start_releases_its_id(
     assert runner.claims == {}
 
 
-def test_the_room_connection_maps_the_rooms_signals_as_the_manifest_says(
+def test_the_room_connection_maps_the_rooms_signals_as_the_router_was_given_them(
     rooms: list[FakeRoomSession],
 ) -> None:
     signals = LiveKitConfig(rpc=(LiveKitRpcMethod(method="lk.stop", command="stop"),))
@@ -462,6 +462,22 @@ def test_the_room_connection_maps_the_rooms_signals_as_the_manifest_says(
     _client(FakeRunner(), signals).post(_CONNECTIONS, json=_ROOM)
 
     assert rooms[0].config is signals
+
+
+def test_the_room_connection_reads_the_signals_when_it_opens(
+    rooms: list[FakeRoomSession],
+) -> None:
+    # The runner resolves the signals once it imports the model, after the router is mounted.
+    signals = [LiveKitConfig()]
+    fixed = LiveKitConfig(topics=("ignored",))
+    app = FastAPI()
+    LiveKitRouter(fixed, livekit_config=lambda: signals[0]).mount(app, FakeRunner())
+    resolved = LiveKitConfig(topics=("avatar",))
+    signals[0] = resolved
+
+    TestClient(app).post(_CONNECTIONS, json=_ROOM)
+
+    assert rooms[0].config is resolved
 
 
 def test_a_second_room_connection_is_refused_while_one_is_active(

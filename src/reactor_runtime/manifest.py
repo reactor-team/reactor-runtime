@@ -8,8 +8,8 @@ The ``reactor.yaml`` manifest is the runtime's one configuration file:
 ``runtime.livekit`` block says how a LiveKit room reaches the model, the
 ``runtime.webrtc`` block sizes the largest message a WebRTC connection carries,
 the ``runtime.model_server`` block names the model half of a model split in two,
-and ``model.resources.workers.shared_memory`` sizes the shared memory each of
-that model's workers exchanges with its model server. This module turns that
+and ``model.resources.sessions.shared_memory`` sizes the shared memory each of
+that model's sessions exchanges with its model server. This module turns that
 file into a :class:`~reactor_runtime.core.RuntimeConfig` and the reference into
 the model class — and it is the only code that does either, so every entry
 point resolves the same model from the same directory.
@@ -33,11 +33,10 @@ import yaml
 
 from reactor_runtime.core import (
     DEFAULT_MAX_MESSAGE_BYTES,
+    MANIFEST_LIVEKIT,
     MAX_MAX_MESSAGE_BYTES,
     MIN_MAX_MESSAGE_BYTES,
-    LiveKitBlockError,
     LiveKitConfig,
-    LiveKitRpcMethod,
     ModelServerConfig,
     RecordingConfig,
     RuntimeConfig,
@@ -45,12 +44,22 @@ from reactor_runtime.core import (
     StepResultsConfig,
     TrackDirection,
 )
+from reactor_runtime.interface.app.class_manifest import class_livekit_layers
 from reactor_runtime.interface.internal.reactor_core import ReactorCore
+from reactor_runtime.log import get_logger
 
 if TYPE_CHECKING:
     from reactor_runtime.interface.model.contract import ModelContract
 
 MANIFEST = "reactor.yaml"
+
+WORKERS_KEY_REFUSED_IN = "3.13.0"
+"""The reactor-runtime release that refuses ``model.resources.workers``, the
+former name of ``model.resources.sessions``. Until then the runtime reads it
+the same way and logs a deprecation warning; a model pinned to an earlier
+release keeps working as it does."""
+
+logger = get_logger(__name__)
 
 
 def load_config(manifest: Path) -> RuntimeConfig:
@@ -63,7 +72,7 @@ def load_config(manifest: Path) -> RuntimeConfig:
     ``runtime.step_results`` block configures step results, the
     ``runtime.livekit`` block configures room sessions, the ``runtime.webrtc``
     block sizes WebRTC messages, and the
-    ``runtime.model_server`` block with ``model.resources.workers.shared_memory``
+    ``runtime.model_server`` block with ``model.resources.sessions.shared_memory``
     configures a model split in two; the rest of the manifest, the rest of
     ``model.resources`` included, describes the model to the platform and is
     not the runtime's concern. The config path is passed to the model verbatim
@@ -86,7 +95,9 @@ def load_config(manifest: Path) -> RuntimeConfig:
             wrong shape: a ``step_results.queue`` below 1, a malformed
             ``livekit`` block, a malformed ``webrtc`` block, a malformed
             ``model_server`` block, or a malformed
-            ``model.resources.workers.shared_memory`` block.
+            ``model.resources.sessions.shared_memory`` block, or a
+            ``model.resources`` that sets both ``sessions`` and its former
+            name, ``workers``.
     """
     try:
         document = yaml.safe_load(manifest.read_text())
@@ -172,7 +183,7 @@ def _model_server_from_manifest(runtime: dict[str, Any]) -> ModelServerConfig | 
             batch_window: 0.005
 
     An unknown key is refused rather than ignored: a misspelt setting would
-    otherwise leave the model server at its class's value without a word.
+    otherwise leave the model server at its default without a word.
 
     Args:
         runtime: The manifest's ``runtime`` section.
@@ -203,28 +214,32 @@ def _model_server_from_manifest(runtime: dict[str, Any]) -> ModelServerConfig | 
     return ModelServerConfig(**{_MODEL_SERVER_KEYS[key]: value for key, value in block.items()})
 
 
-_SHARED_MEMORY = "model.resources.workers.shared_memory"
+_SESSIONS_KEYS = ("sessions", "workers")
 _SHARED_MEMORY_KEYS = {"input": "input_bytes", "output": "output_bytes"}
 
 
 def _shared_memory_from_manifest(model: Any) -> SharedMemoryConfig:
-    """Parse ``model.resources.workers.shared_memory`` into a :class:`SharedMemoryConfig`.
+    """Parse ``model.resources.sessions.shared_memory`` into a :class:`SharedMemoryConfig`.
 
-    The block sizes the two shared-memory blocks of each worker of a split
+    The block sizes the two shared-memory blocks of each session of a split
     model, as Kubernetes resource quantities (see :func:`_byte_quantity`)::
 
         model:
           resources:
-            workers:
+            sessions:
               shared_memory:
                 input: 1Mi
                 output: 24Mi
 
-    Only ``shared_memory`` is read. Every other key under ``model.resources``
-    and ``model.resources.workers`` sizes the deployment, not the runtime, and
-    is ignored, as is a ``resources`` or ``workers`` that is not a mapping.
-    Inside ``shared_memory`` an unknown key is refused: a misspelt size would
-    otherwise leave a worker's memory at its default without a word.
+    ``model.resources.workers`` is the block's former name. It is read the
+    same way, with a deprecation warning, until reactor-runtime
+    :data:`WORKERS_KEY_REFUSED_IN` refuses it; a manifest that sets both is
+    refused. Only ``shared_memory`` is
+    read. Every other key under ``model.resources`` and its ``sessions`` block
+    sizes the deployment, not the runtime, and is ignored, as is a
+    ``resources`` or ``sessions`` that is not a mapping. Inside
+    ``shared_memory`` an unknown key is refused: a misspelt size would
+    otherwise leave a session's memory at its default without a word.
 
     Args:
         model: The raw ``model:`` value from the manifest, if any.
@@ -235,29 +250,42 @@ def _shared_memory_from_manifest(model: Any) -> SharedMemoryConfig:
         block leaves out or when there is no block.
 
     Raises:
-        ValueError: ``shared_memory`` is not a mapping (an empty
-            ``shared_memory:`` included), names a key other than ``input`` and
-            ``output``, or holds a size that is not a quantity of whole bytes,
-            at least 1.
+        ValueError: ``model.resources`` sets both ``sessions`` and ``workers``;
+            or ``shared_memory`` is not a mapping (an empty ``shared_memory:``
+            included), names a key other than ``input`` and ``output``, or
+            holds a size that is not a quantity of whole bytes, at least 1.
     """
     resources = model.get("resources") if isinstance(model, dict) else None
-    workers = resources.get("workers") if isinstance(resources, dict) else None
-    if not isinstance(workers, dict) or "shared_memory" not in workers:
+    if not isinstance(resources, dict):
         return SharedMemoryConfig()
-    block = workers["shared_memory"]
-    if not isinstance(block, dict):
+    present = [key for key in _SESSIONS_KEYS if key in resources]
+    if len(present) > 1:
         raise ValueError(
-            f"{_SHARED_MEMORY} must be a block with `input` and `output` sizes, got {block!r}"
+            "model.resources sets both `sessions` and `workers`: they are one block, "
+            "keep `sessions`"
         )
+    if not present:
+        return SharedMemoryConfig()
+    if present[0] == "workers":
+        logger.warning(
+            "model.resources.workers is deprecated: rename it to model.resources.sessions; "
+            f"reactor-runtime {WORKERS_KEY_REFUSED_IN} refuses it"
+        )
+    sessions = resources[present[0]]
+    if not isinstance(sessions, dict) or "shared_memory" not in sessions:
+        return SharedMemoryConfig()
+    where = f"model.resources.{present[0]}.shared_memory"
+    block = sessions["shared_memory"]
+    if not isinstance(block, dict):
+        raise ValueError(f"{where} must be a block with `input` and `output` sizes, got {block!r}")
     unknown = sorted(set(block) - set(_SHARED_MEMORY_KEYS), key=str)
     if unknown:
         raise ValueError(
-            f"{_SHARED_MEMORY} has unknown keys {unknown}; it takes "
-            f"{', '.join(_SHARED_MEMORY_KEYS)}"
+            f"{where} has unknown keys {unknown}; it takes {', '.join(_SHARED_MEMORY_KEYS)}"
         )
     return SharedMemoryConfig(
         **{
-            _SHARED_MEMORY_KEYS[key]: _byte_quantity(f"{_SHARED_MEMORY}.{key}", value)
+            _SHARED_MEMORY_KEYS[key]: _byte_quantity(f"{where}.{key}", value)
             for key, value in block.items()
         }
     )
@@ -500,19 +528,8 @@ def _step_results_from_manifest(runtime: dict[str, Any]) -> StepResultsConfig:
 def _livekit_from_manifest(runtime: dict[str, Any]) -> LiveKitConfig:
     """Parse the manifest's ``runtime.livekit`` block into a :class:`LiveKitConfig`.
 
-    A missing block, or a missing key in it, leaves that part empty. Unlike
-    the recording and step-results blocks, a block of the wrong shape is
-    refused rather than tolerated: every entry connects a room signal to the
-    model, and one that is silently dropped is a signal the model never
-    receives. A key present with no value (``livekit:`` or ``rpc:`` left
-    empty) is refused the same way. Unknown keys are ignored so a manifest
-    can carry forward-looking settings.
-
-    Args:
-        runtime: The manifest's ``runtime`` section.
-
-    Returns:
-        The parsed LiveKit configuration.
+    A missing block names no key, so a model class's own block applies whole.
+    See :meth:`LiveKitConfig.parse` for the shape it takes.
 
     Raises:
         LiveKitBlockError: The block, or one of its entries, has the wrong shape, or
@@ -520,27 +537,40 @@ def _livekit_from_manifest(runtime: dict[str, Any]) -> LiveKitConfig:
     """
     if "livekit" not in runtime:
         return LiveKitConfig()
-    block = runtime["livekit"]
-    if not isinstance(block, dict):
-        raise LiveKitBlockError("runtime.livekit must be a mapping")
-    return LiveKitConfig(
-        rpc=_livekit_rpc(block["rpc"]) if "rpc" in block else (),
-        topics=_livekit_topics(block["topics"]) if "topics" in block else (),
-        media_inputs=(
-            _livekit_media_inputs(block["media_inputs"]) if "media_inputs" in block else {}
-        ),
-    )
+    return LiveKitConfig.parse(runtime["livekit"], MANIFEST_LIVEKIT)
+
+
+def resolve_livekit(model_cls: type, manifest: LiveKitConfig) -> LiveKitConfig:
+    """Lay the manifest's LiveKit block over the blocks *model_cls* and its bases bring.
+
+    Each class in the MRO may set a ``livekit`` block in its own ``manifest``
+    class attribute. The base classes are laid down first, then each subclass,
+    then *manifest*, the ``runtime.livekit`` block of ``reactor.yaml``. Each
+    layer adds its RPC methods and media inputs to the ones below, replaces
+    the ones it names again, and removes the ones it sets to null; it
+    replaces ``topics`` whole when it names the key (see
+    :meth:`LiveKitConfig.over`).
+
+    Raises:
+        TypeError: A class's ``manifest`` is malformed, as
+            :func:`class_livekit_layers` refuses it.
+    """
+    resolved = LiveKitConfig()
+    for layer in class_livekit_layers(model_cls):
+        resolved = layer.over(resolved)
+    return manifest.over(resolved)
 
 
 def check_livekit_block(config: LiveKitConfig, contract: ModelContract) -> None:
-    """Refuse a ``runtime.livekit`` block that names something *contract* does not declare.
+    """Refuse a LiveKit block that names something *contract* does not declare.
 
-    The runtime runs this when the model loads, so a wrong block stops the
-    model from loading instead of failing in a session.
+    The runtime runs this when the model loads, on the block
+    :func:`resolve_livekit` resolves, so a wrong block stops the model from
+    loading instead of failing in a session.
 
     Raises:
         LiveKitBlockError: Naming the first command, message, or input track
-            the block refers to that the model lacks.
+            the block refers to that the model lacks, and where it was set.
     """
     config.check(
         commands=contract.commands.keys(),
@@ -549,51 +579,6 @@ def check_livekit_block(config: LiveKitConfig, contract: ModelContract) -> None:
             name for name, info in contract.tracks.items() if info.direction is TrackDirection.IN
         ],
     )
-
-
-def _livekit_rpc(raw: Any) -> tuple[LiveKitRpcMethod, ...]:
-    if not isinstance(raw, list):
-        raise LiveKitBlockError("runtime.livekit.rpc must be a list")
-    entries: list[LiveKitRpcMethod] = []
-    inbound: set[str] = set()
-    for index, item in enumerate(raw):
-        where = f"runtime.livekit.rpc[{index}]"
-        if not isinstance(item, dict):
-            raise LiveKitBlockError(f"{where} must be a mapping")
-        method = item.get("method")
-        if not isinstance(method, str) or not method:
-            raise LiveKitBlockError(f"{where}.method must be a non-empty string")
-        if ("command" in item) == ("message" in item):
-            raise LiveKitBlockError(f"{where} needs exactly one of 'command' and 'message'")
-        key = "command" if "command" in item else "message"
-        target = item.get(key)
-        if not isinstance(target, str) or not target:
-            raise LiveKitBlockError(f"{where}.{key} must be a non-empty string")
-        if key == "message":
-            entries.append(LiveKitRpcMethod(method=method, message=target))
-            continue
-        # A participant keeps one handler per method name.
-        if method in inbound:
-            raise LiveKitBlockError(f"{where}: method {method!r} already runs a command")
-        inbound.add(method)
-        entries.append(LiveKitRpcMethod(method=method, command=target))
-    return tuple(entries)
-
-
-def _livekit_topics(raw: Any) -> tuple[str, ...]:
-    if not isinstance(raw, list) or not all(isinstance(t, str) and t for t in raw):
-        raise LiveKitBlockError("runtime.livekit.topics must be a list of non-empty strings")
-    return tuple(raw)
-
-
-def _livekit_media_inputs(raw: Any) -> dict[str, str]:
-    if not isinstance(raw, dict) or not all(
-        isinstance(k, str) and k and isinstance(v, str) and v for k, v in raw.items()
-    ):
-        raise LiveKitBlockError(
-            "runtime.livekit.media_inputs must map non-empty source names to input track names"
-        )
-    return dict(raw)
 
 
 def _optional_int(value: Any) -> int | None:

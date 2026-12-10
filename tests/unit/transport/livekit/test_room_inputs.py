@@ -9,11 +9,11 @@ import pytest
 from livekit import rtc
 
 from reactor_runtime.core import ConnId, InputFrame, TrackDirection, TrackInfo, TrackKind
+from reactor_runtime.transport.input_streams import MAX_OPEN_INPUT_STREAMS
 from reactor_runtime.transport.livekit.media_in import (
     AUDIO_QUEUE_FRAMES,
     VIDEO_QUEUE_FRAMES,
     RoomInputs,
-    StreamFramer,
 )
 
 AGENT = TrackInfo(
@@ -25,55 +25,6 @@ MIC = TrackInfo(name="mic", kind=TrackKind.AUDIO, rate=48_000, direction=TrackDi
 
 def pcm(samples: np.ndarray) -> bytes:
     return samples.astype("<i2").tobytes()
-
-
-# --- framing a stream's PCM ------------------------------------------------
-
-
-@pytest.mark.parametrize("chunk", [1, 7, 480, 1000, 15_000])
-def test_a_stream_at_the_tracks_rate_is_cut_sample_for_sample(chunk: int) -> None:
-    samples = (np.arange(24_000) % 20_000 - 10_000).astype(np.int16)
-    data = pcm(samples)
-    framer = StreamFramer(24_000, 24_000, 1)
-
-    frames = [f for i in range(0, len(data), chunk) for f in framer.push(data[i : i + chunk])]
-    frames += framer.flush()
-
-    assert all(f.shape == (1, 240) for f in frames)
-    assert np.array_equal(np.concatenate(frames, axis=1)[0], samples)
-
-
-def test_the_last_frame_of_a_stream_is_what_is_left() -> None:
-    framer = StreamFramer(24_000, 24_000, 1)
-    framer.push(pcm(np.ones(500, np.int16)))
-
-    (last,) = framer.flush()
-
-    assert last.shape == (1, 20)
-
-
-def test_a_stereo_stream_is_mixed_down_to_mono() -> None:
-    left = np.full(240, 1000, np.int16)
-    right = np.full(240, 3000, np.int16)
-    framer = StreamFramer(24_000, 24_000, 2)
-
-    (frame,) = framer.push(pcm(np.stack([left, right], axis=1).reshape(-1)))
-
-    assert frame.shape == (1, 240)
-    assert (frame == 2000).all()
-
-
-def test_a_stream_at_another_rate_is_resampled_to_the_tracks() -> None:
-    t = np.arange(48_000) / 48_000
-    tone = (8000 * np.sin(2 * np.pi * 440 * t)).astype(np.int16)
-    framer = StreamFramer(24_000, 48_000, 1)
-
-    frames = framer.push(pcm(tone)) + framer.flush()
-    out = np.concatenate(frames, axis=1)[0]
-
-    assert abs(out.size - 24_000) <= 240
-    spectrum = np.abs(np.fft.rfft(out.astype(np.float64)))
-    assert abs(np.fft.rfftfreq(out.size, 1 / 24_000)[spectrum.argmax()] - 440) < 3
 
 
 # --- feeding input tracks ---------------------------------------------------
@@ -184,26 +135,159 @@ async def test_a_stream_feeds_its_track_and_ends_with_an_empty_frame() -> None:
     ]
 
 
-async def test_a_new_stream_on_the_topic_ends_the_open_one() -> None:
+class LiveReader:
+    """A byte stream whose chunks arrive one at a time, as the test sends them."""
+
+    def __init__(self, stream_id: str, **info: Any) -> None:
+        self.info = Info(stream_id, **info)
+        self._chunks: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.closed = False
+
+    def send(self, chunk: bytes) -> None:
+        self._chunks.put_nowait(chunk)
+
+    def finish(self) -> None:
+        self._chunks.put_nowait(None)
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._iter()
+
+    async def _iter(self) -> AsyncIterator[bytes]:
+        while not self.closed and (chunk := await self._chunks.get()) is not None:
+            yield chunk
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def frames_by_stream(sink: Sink) -> list[tuple[str, int | str]]:
+    """Each frame as its stream id and first sample, or "end" for an end frame."""
+    out: list[tuple[str, int | str]] = []
+    for (_, _, frame), meta in zip(sink.frames, sink.metadata(), strict=True):
+        out.append((meta["stream_id"], "end" if meta.get("ended") else int(frame.data[0, 0])))
+    return out
+
+
+async def test_a_new_stream_on_the_topic_leaves_the_open_one_feeding() -> None:
     sink = Sink()
     room = inputs(sink)
-    first = Reader("AUDIO_1", [pcm(np.ones(240, np.int16))])
+    first, second = LiveReader("AUDIO_1"), LiveReader("AUDIO_2")
     room.on_byte_stream(cast(Any, first), "agent", ConnId(5120))
-    second = Reader("AUDIO_2", [pcm(np.full(240, 2, np.int16))])
+    first.send(pcm(np.full(240, 1, np.int16)))
+    await _settle()
 
     room.on_byte_stream(cast(Any, second), "agent", ConnId(5120))
+    second.send(pcm(np.full(240, 2, np.int16)))
+    await _settle()
+    first.send(pcm(np.full(240, 3, np.int16)))
+    first.finish()
+    await _settle()
+    second.send(pcm(np.full(240, 4, np.int16)))
+    second.finish()
+    await _settle()
+
+    assert frames_by_stream(sink) == [
+        ("AUDIO_1", 1),
+        ("AUDIO_2", 2),
+        ("AUDIO_1", 3),
+        ("AUDIO_1", "end"),
+        ("AUDIO_2", 4),
+        ("AUDIO_2", "end"),
+    ]
+
+
+async def test_a_stream_still_queued_when_the_next_opens_is_read_to_its_end() -> None:
+    sink = Sink()
+    room = inputs(sink)
+    first = Reader("AUDIO_1", [pcm(np.full(240, 1, np.int16)), pcm(np.full(240, 2, np.int16))])
+    room.on_byte_stream(cast(Any, first), "agent", ConnId(5120))
     first.released.set()
+    second = Reader("AUDIO_2", [pcm(np.full(240, 3, np.int16))])
+
+    # The first stream's chunks and end have arrived, but nothing has read them yet.
+    room.on_byte_stream(cast(Any, second), "agent", ConnId(5120))
     second.released.set()
     await _settle()
 
-    assert [(m["stream_id"], m.get("ended", False)) for m in sink.metadata()] == [
-        ("AUDIO_1", True),
-        ("AUDIO_2", False),
-        ("AUDIO_2", True),
+    assert frames_by_stream(sink) == [
+        ("AUDIO_1", 1),
+        ("AUDIO_1", 2),
+        ("AUDIO_1", "end"),
+        ("AUDIO_2", 3),
+        ("AUDIO_2", "end"),
     ]
-    # The superseded stream is closed, so its chunks stop arriving.
-    assert first.closed
-    assert first.read == []
+
+
+async def test_a_stream_past_the_open_bound_is_refused_until_an_open_one_ends() -> None:
+    sink = Sink()
+    room = inputs(sink)
+    readers = [LiveReader(f"AUDIO_{i}") for i in range(MAX_OPEN_INPUT_STREAMS + 1)]
+    for reader in readers:
+        room.on_byte_stream(cast(Any, reader), "agent", ConnId(5120))
+    for i, reader in enumerate(readers):
+        reader.send(pcm(np.full(240, i, np.int16)))
+    await _settle()
+
+    refused = readers[-1]
+    assert refused.closed
+    assert frames_by_stream(sink) == [(f"AUDIO_{i}", i) for i in range(MAX_OPEN_INPUT_STREAMS)]
+
+    readers[0].finish()
+    await _settle()
+    replacement = LiveReader("AUDIO_REPLACEMENT")
+    room.on_byte_stream(cast(Any, replacement), "agent", ConnId(5120))
+    replacement.send(pcm(np.full(240, 99, np.int16)))
+    await _settle()
+
+    assert not replacement.closed
+    assert ("AUDIO_REPLACEMENT", 99) in frames_by_stream(sink)
+    room.close()
+
+
+async def test_two_topics_on_one_track_share_its_open_bound() -> None:
+    sink = Sink()
+    room = RoomInputs(
+        {"agent_audio": AGENT},
+        {"lk.audio_a": "agent_audio", "lk.audio_b": "agent_audio"},
+        sink,
+        Claims().claim,
+        Claims().release,
+    )
+    readers = [LiveReader(f"AUDIO_{i}", topic="lk.audio_a") for i in range(MAX_OPEN_INPUT_STREAMS)]
+    for reader in readers:
+        room.on_byte_stream(cast(Any, reader), "agent", ConnId(5120))
+    refused = LiveReader("AUDIO_FULL", topic="lk.audio_b")
+    room.on_byte_stream(cast(Any, refused), "agent", ConnId(5120))
+    await _settle()
+
+    assert refused.closed
+    assert not any(reader.closed for reader in readers)
+
+    readers[0].finish()
+    await _settle()
+    replacement = LiveReader("AUDIO_REPLACEMENT", topic="lk.audio_b")
+    room.on_byte_stream(cast(Any, replacement), "agent", ConnId(5120))
+    replacement.send(pcm(np.full(240, 7, np.int16)))
+    await _settle()
+
+    assert not replacement.closed
+    assert ("AUDIO_REPLACEMENT", 7) in frames_by_stream(sink)
+    room.close()
+    assert all(reader.closed for reader in [*readers, replacement])
+
+
+async def test_a_stream_ends_once_however_many_ways_it_is_ended() -> None:
+    sink = Sink()
+    room = inputs(sink)
+    reader = LiveReader("AUDIO_1")
+    room.on_byte_stream(cast(Any, reader), "agent", ConnId(5120))
+
+    room.release("agent", ConnId(5120))
+    reader.finish()
+    await _settle()
+    room.close()
+
+    assert frames_by_stream(sink) == [("AUDIO_1", "end")]
 
 
 async def test_the_first_participant_to_send_holds_the_track() -> None:
@@ -223,26 +307,28 @@ async def test_the_first_participant_to_send_holds_the_track() -> None:
     assert other.read == []
 
 
-async def test_a_participant_that_leaves_ends_its_stream_and_frees_the_track() -> None:
+async def test_a_participant_that_leaves_ends_its_streams_and_frees_the_track() -> None:
     sink = Sink()
     claims = Claims()
     room = inputs(sink, claims)
-    stuck = Reader("AUDIO_1", [])
-    room.on_byte_stream(cast(Any, stuck), "agent", ConnId(5120))
+    stuck = [LiveReader("AUDIO_1"), LiveReader("AUDIO_2")]
+    for reader in stuck:
+        room.on_byte_stream(cast(Any, reader), "agent", ConnId(5120))
 
     room.release("agent", ConnId(5120))
     claims.connection_closed(ConnId(5120))
-    nxt = Reader("AUDIO_2", [pcm(np.ones(240, np.int16))])
+    nxt = Reader("AUDIO_3", [pcm(np.ones(240, np.int16))])
     room.on_byte_stream(cast(Any, nxt), "newcomer", ConnId(10_001))
     nxt.released.set()
     await _settle()
 
     assert [(m["stream_id"], m.get("ended", False)) for m in sink.metadata()] == [
         ("AUDIO_1", True),
-        ("AUDIO_2", False),
         ("AUDIO_2", True),
+        ("AUDIO_3", False),
+        ("AUDIO_3", True),
     ]
-    assert stuck.closed
+    assert all(reader.closed for reader in stuck)
 
 
 async def test_a_stream_mapped_to_a_video_track_is_refused() -> None:
@@ -296,14 +382,6 @@ async def test_a_stream_without_format_attributes_is_taken_at_the_tracks_rate_in
     await _settle()
 
     assert [f.data.shape for _, _, f in sink.frames] == [(1, 240), (1, 240), (1, 0)]
-
-
-def test_stream_samples_are_read_as_little_endian() -> None:
-    framer = StreamFramer(rate=200, stream_rate=200, channels=1)
-
-    (frame,) = framer.push(b"\x01\x00\x00\x01")
-
-    assert frame.tolist() == [[1, 256]]
 
 
 def test_a_protocol_topic_cannot_feed_an_input_track() -> None:
@@ -512,10 +590,14 @@ async def test_an_input_another_transport_holds_is_not_fed_from_the_room() -> No
 async def test_closing_ends_each_open_stream_and_closes_readers_that_never_ran() -> None:
     sink = Sink()
     room = inputs(sink)
-    reader = Reader("AUDIO_1", [pcm(np.ones(240, np.int16))])
-    room.on_byte_stream(cast(Any, reader), "agent", ConnId(5120))
+    readers = [Reader(f"AUDIO_{i}", [pcm(np.ones(240, np.int16))]) for i in (1, 2)]
+    for reader in readers:
+        room.on_byte_stream(cast(Any, reader), "agent", ConnId(5120))
 
     room.close()
 
-    assert reader.closed
-    assert sink.metadata() == [{"stream_id": "AUDIO_1", "ended": True}]
+    assert all(reader.closed for reader in readers)
+    assert sink.metadata() == [
+        {"stream_id": "AUDIO_1", "ended": True},
+        {"stream_id": "AUDIO_2", "ended": True},
+    ]

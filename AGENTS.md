@@ -66,7 +66,8 @@ falls behind.
 ## Skills
 
 `skills/` teaches agents to write models on this runtime:
-`application-model-isolation` (the application/model split),
+`application-model-isolation` (the application/model split), `avatar-app`
+(talking-avatar models on `ReactorAvatarApp`),
 `maintaining-examples` (the examples and their pins), `port-model-e2e`
 (porting a research model end to end, with the command standard in its
 `patterns/`), `port-model-without-gpu` (the same goal with the platform as the

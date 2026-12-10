@@ -88,17 +88,18 @@ def inbound_audio_to_mono(pcm: bytes, channels: int) -> npt.NDArray[np.int16]:
     return samples.reshape(1, -1)
 
 
-class InboundAudioConverter:
-    """Bring one inbound track's mono samples to the track's declared sample rate.
+class AudioRateConverter:
+    """Bring one track's mono samples to a fixed sample rate.
 
-    Samples that arrive at the declared rate pass through untouched. Any other
-    rate is resampled, by a resampler that keeps its state from one frame to
-    the next so the stream stays continuous, and that starts again whenever
-    the arriving rate changes, a return to the declared rate included. Used
-    from one thread at a time.
+    An inbound track is brought to the rate it declares; an outbound track to
+    the rate the wire carries. Samples already at the target rate pass through
+    untouched. Any other rate is resampled, by a resampler that keeps its state
+    from one frame to the next so the stream stays continuous, and that starts
+    again whenever the arriving rate changes, a return to the target rate
+    included. Used from one thread at a time.
 
     Args:
-        target_rate: The sample rate the track declares, in Hz.
+        target_rate: The sample rate every converted frame comes out at, in Hz.
     """
 
     def __init__(self, target_rate: int) -> None:
@@ -107,11 +108,14 @@ class InboundAudioConverter:
         self._resampler: av.AudioResampler | None = None
 
     def convert(self, samples: npt.NDArray[np.int16], sample_rate: int) -> npt.NDArray[np.int16]:
-        """Return *samples*, ``(1, M)`` at *sample_rate*, as ``(1, K)`` at the declared rate.
+        """Return *samples*, ``(1, M)`` at *sample_rate*, as ``(1, K)`` at the target rate.
 
         A resampled frame can come out empty while the resampler fills its
-        delay line.
+        delay line. Empty *samples* come back as they are, and leave the
+        resampler untouched.
         """
+        if not samples.size:
+            return samples
         if sample_rate == self._target_rate:
             # The next resampled frame belongs to a new stretch of audio.
             self._resampler = None

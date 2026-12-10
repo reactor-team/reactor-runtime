@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -37,9 +39,11 @@ from reactor_runtime.core.values import (  # noqa: E402
     TrackKind,
 )
 from reactor_runtime.protocol import Channel, ProtocolVersion  # noqa: E402
+from reactor_runtime.serve import _webrtc_config_from_env  # noqa: E402
 from reactor_runtime.transport.webrtc import peer as peer_module  # noqa: E402
 from reactor_runtime.transport.webrtc.config import (  # noqa: E402
     IceCredentials,
+    IceServer,
     WebRtcConfig,
 )
 from reactor_runtime.transport.webrtc.frames import rgb_to_bgra  # noqa: E402
@@ -134,8 +138,10 @@ class _Client:
         self.ice: list[rw.IceCandidate] = []
         self.received_video = 0
         self.received_audio = 0
+        self.received_pcm: list[tuple[bytes, int, int]] = []
         self.received_metadata: list[bytes] = []
         self.video_track_seen = threading.Event()
+        self.audio_track_seen = threading.Event()
         self._recv_tracks: list[rw.Track] = []
 
         observer = rw.PeerConnectionObserver()
@@ -188,17 +194,19 @@ class _Client:
             self.video_track_seen.set()
         elif kind == rw.MediaKind.Audio:
 
-            def _count_audio(_pcm: bytes, _sr: int, _ch: int, _frames: int) -> None:
+            def _count_audio(pcm: bytes, sample_rate: int, channels: int, _frames: int) -> None:
                 self.received_audio += 1
+                self.received_pcm.append((pcm, sample_rate, channels))
 
             track.on_audio_frame(_count_audio)
+            self.audio_track_seen.set()
 
     async def create_offer(self) -> str:
         offer = await self.pc.create_offer()
         await self.pc.set_local_description(offer)
         return offer.sdp
 
-    def track_map(self) -> TrackMap:
+    def track_map(self, audio_rate: float = 0.0) -> TrackMap:
         return TrackMap(
             tracks=(
                 MappedTrack(
@@ -210,7 +218,10 @@ class _Client:
                 MappedTrack(
                     mid=self.recv_audio.mid() or "1",
                     info=TrackInfo(
-                        name="out_audio", kind=TrackKind.AUDIO, direction=TrackDirection.OUT
+                        name="out_audio",
+                        kind=TrackKind.AUDIO,
+                        direction=TrackDirection.OUT,
+                        rate=audio_rate,
                     ),
                 ),
                 MappedTrack(
@@ -421,6 +432,137 @@ async def test_a_connection_without_supplied_credentials_still_connects() -> Non
             await trickle_task
         await peer.close()
         client.pc = None  # type: ignore[assignment]
+
+
+async def test_stun_none_answers_without_waiting_out_the_gathering_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``STUN_SERVERS=none`` answers once host candidates are in, then connects.
+
+    The gathering timeout is set far above the bound asserted on the answer, so
+    an answer that waited on gathering it could never finish fails the bound
+    instead of passing slowly.
+    """
+    monkeypatch.setenv("STUN_SERVERS", "none")
+    monkeypatch.delenv("TURN_SERVERS", raising=False)
+    config = dataclasses.replace(_webrtc_config_from_env(), ice_gathering_timeout_ms=10_000)
+    assert config.ice_servers == ()
+
+    factory = _get_factory(WebRtcConfig())
+    client = await _Client.create(factory)
+    offer_sdp = await client.create_offer()
+    connected = asyncio.Event()
+
+    started = time.monotonic()
+    peer, answer = await libwebrtc_peer_factory(
+        ConnId(4),
+        SdpOffer(sdp=offer_sdp),
+        client.track_map(),
+        config,
+        ProtocolVersion.V0,
+    )
+    answered_in = time.monotonic() - started
+    peer.on_message(lambda *_: None)
+    peer.on_media(lambda *_: None)
+    peer.on_ping(lambda: None)
+    peer.on_connected(connected.set)
+    peer.on_disconnect(lambda: None)
+
+    stop_trickle = asyncio.Event()
+    trickle_task = asyncio.create_task(_trickle_until(client, peer, stop_trickle))
+    try:
+        assert answered_in < 5.0, f"answer took {answered_in:.2f} s"
+        assert "a=candidate:" in answer.sdp, "the answer must carry host candidates"
+        assert "typ srflx" not in answer.sdp
+        await client.accept_answer(answer.sdp)
+        assert await _reached(connected), "host candidates alone must connect over loopback"
+    finally:
+        stop_trickle.set()
+        trickle_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await trickle_task
+        await peer.close()
+        client.pc = None  # type: ignore[assignment]
+
+
+async def _engine_negotiates(config: WebRtcConfig) -> None:
+    """Have the libwebrtc factory answer an offer under *config*, then close the peer.
+
+    Raises whatever the factory raises when the engine refuses the config.
+    """
+    factory = _get_factory(WebRtcConfig())
+    client = await _Client.create(factory)
+    offer_sdp = await client.create_offer()
+    try:
+        peer, answer = await libwebrtc_peer_factory(
+            ConnId(5),
+            SdpOffer(sdp=offer_sdp),
+            client.track_map(),
+            config,
+            ProtocolVersion.V0,
+        )
+        assert answer.sdp.startswith("v=0")
+        await peer.close()
+    finally:
+        client.pc = None  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize(
+    ("stun", "turn"),
+    [
+        ("stun:127.0.0.1:3478", ""),
+        ("stuns:127.0.0.1:5349", ""),
+        ("stun:127.0.0.1", ""),
+        ("stun:[::1]:3478", ""),
+        ("stun:127.0.0.1:3478,stuns:127.0.0.1:5349", ""),
+        ("none", "user;secret;turn:127.0.0.1:3478"),
+        ("none", "user;secret;turns:127.0.0.1:5349?transport=tcp"),
+        ("none", "user;secret;stun:127.0.0.1:3478"),
+    ],
+)
+async def test_every_ice_server_the_env_accepts_is_one_the_engine_negotiates_with(
+    monkeypatch: pytest.MonkeyPatch, stun: str, turn: str
+) -> None:
+    """A value that passes the boot check builds a peer that answers.
+
+    Nothing listens on the URLs, so gathering runs to its short timeout and the
+    answer carries host candidates.
+    """
+    monkeypatch.setenv("STUN_SERVERS", stun)
+    monkeypatch.setenv("TURN_SERVERS", turn)
+    config = dataclasses.replace(_webrtc_config_from_env(), ice_gathering_timeout_ms=200)
+
+    await _engine_negotiates(config)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "off",
+        "not-a-url",
+        "stun.l.google.com:19302",
+        "http://127.0.0.1:3478",
+        "STUN:127.0.0.1:3478",
+        "Stun:127.0.0.1:3478",
+        "turn:127.0.0.1:3478",
+        "turns:127.0.0.1:5349",
+    ],
+)
+async def test_every_stun_entry_the_env_refuses_is_one_the_engine_refuses(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    """The boot check refuses no STUN entry a connection could have used.
+
+    Each entry it refuses also makes the engine fail the peer it is given to, so
+    refusing it at boot turns a failure on every connection into one at start.
+    """
+    monkeypatch.setenv("STUN_SERVERS", url)
+    with pytest.raises(SystemExit, match="STUN_SERVERS"):
+        _webrtc_config_from_env()
+
+    config = WebRtcConfig(ice_servers=(IceServer(urls=(url,)),), ice_gathering_timeout_ms=200)
+    with pytest.raises(RuntimeError, match="ICE server parsing failed"):
+        await _engine_negotiates(config)
 
 
 async def test_a_frame_sent_from_the_connected_callback_reaches_the_client() -> None:
@@ -933,6 +1075,70 @@ async def test_loopback_carries_media_and_messages() -> None:
         assert version is ProtocolVersion.V0
         assert isinstance(payload, str)
         assert "hello" in payload
+    finally:
+        stop_trickle.set()
+        trickle_task.cancel()
+        await peer.close()
+        client.pc = None  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize("rate", [16_000, 24_000])
+async def test_outbound_audio_plays_at_its_pitch_whatever_rate_its_track_declares(
+    rate: int,
+) -> None:
+    factory = _get_factory(WebRtcConfig())
+    client = await _Client.create(factory)
+    offer_sdp = await client.create_offer()
+    tracks = client.track_map(audio_rate=rate)
+    connected = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    peer, answer = await libwebrtc_peer_factory(
+        ConnId(1),
+        SdpOffer(sdp=offer_sdp),
+        tracks,
+        WebRtcConfig(ice_gathering_timeout_ms=4000),
+        ProtocolVersion.V0,
+    )
+    peer.on_message(lambda *_: None)
+    peer.on_media(lambda *_: None)
+    peer.on_ping(lambda: None)
+    peer.on_connected(connected.set)
+    peer.on_disconnect(lambda: None)
+
+    stop_trickle = asyncio.Event()
+    trickle_task = asyncio.create_task(_trickle_until(client, peer, stop_trickle))
+    try:
+        await client.accept_answer(answer.sdp)
+        assert await _reached(connected), "peer connection never reached connected"
+        assert await asyncio.to_thread(client.audio_track_seen.wait, _TIMEOUT_S), (
+            "the model's outbound audio track never reached the client"
+        )
+        peer.resume_track("out_audio")
+
+        # Two seconds of a 440 Hz tone at the declared rate, in real time, 10 ms
+        # per bundle, as a model emits it.
+        audio_info = tracks.tracks[1].info
+        size = rate // 100
+        started = loop.time()
+        for index in range(200):
+            t = np.arange(index * size, (index + 1) * size) / rate
+            tone = (8_000 * np.sin(2 * np.pi * 440.0 * t)).astype(np.int16).reshape(1, -1)
+            peer.send_media(
+                MediaBundle(tracks={"out_audio": TrackData(info=audio_info, data=tone)})
+            )
+            await asyncio.sleep(max(0.0, started + (index + 1) * 0.01 - loop.time()))
+        await asyncio.sleep(0.3)
+
+        # The last second the client decoded, which the tone fills end to end.
+        _, sample_rate, channels = client.received_pcm[-1]
+        pcm = np.frombuffer(b"".join(p for p, _, _ in client.received_pcm), dtype=np.int16)
+        mono = pcm.reshape(-1, channels)[:, 0]
+        heard = mono[-sample_rate:][: sample_rate // 2]
+        assert np.abs(heard).max() > 1_000, "the client heard no tone"
+        spectrum = np.abs(np.fft.rfft(heard))
+        peak = np.fft.rfftfreq(heard.size, 1 / sample_rate)[int(spectrum.argmax())]
+        assert abs(peak - 440.0) < 10, f"heard {peak:.0f} Hz for a 440 Hz tone at {rate} Hz"
     finally:
         stop_trickle.set()
         trickle_task.cancel()

@@ -436,6 +436,10 @@ class ConnectionManager:
         for conn in conns:
             await conn.close()
 
+    def publisher(self, name: str) -> ConnId | None:
+        """Return the connection that holds the publisher slot for track *name*, if any."""
+        return self._publishers.get(name)
+
     def publish_track(self, cid: ConnId, name: str) -> bool:
         """Claim the publisher slot for a track on behalf of a connection.
 

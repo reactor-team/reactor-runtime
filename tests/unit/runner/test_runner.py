@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 import pytest
@@ -394,12 +394,57 @@ async def test_start_refuses_a_livekit_block_naming_what_the_model_lacks(
     assert created_models == []
     # A manifest mistake is reported as one, not as a model that failed to load.
     assert load_failures == []
-    assert any("runtime.livekit block does not match" in r.getMessage() for r in caplog.records)
+    assert any("a LiveKit block does not match" in r.getMessage() for r in caplog.records)
     assert not any("model failed to load" in r.getMessage() for r in caplog.records)
     # The journal names the mismatch, so a consumer sees it without the log.
     (failed,) = _moves(runner, SessionEvent.INITIALIZATION_FAIL)
     assert set(failed.detail) == {"error"}
     assert failed.detail["error"].startswith("runtime.livekit.")
+
+
+async def test_start_refuses_a_class_livekit_block_naming_what_the_model_lacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created_models.clear()
+
+    class Mapped(FakeModel):
+        manifest: ClassVar[Mapping[str, Any]] = {
+            "livekit": {"rpc": [{"method": "lk.stop", "command": "stop"}]}
+        }
+
+    monkeypatch.setattr("reactor_runtime.runner.runner.import_model_class", lambda ref: Mapped)
+    runner = Runner(RuntimeConfig(model_ref="fake:Model"))
+
+    await runner.start()
+
+    assert runner._sm.current_state is SessionState.TERMINATED
+    assert created_models == []
+    (failed,) = _moves(runner, SessionEvent.INITIALIZATION_FAIL)
+    assert failed.detail["error"].startswith("Mapped.manifest.livekit.rpc: method 'lk.stop'")
+
+
+async def test_the_runner_hands_out_the_manifests_livekit_block_over_the_classs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Mapped(FakeModel):
+        manifest: ClassVar[Mapping[str, Any]] = {
+            "livekit": {
+                "rpc": [{"method": "lk.mode", "command": "set_mode"}],
+                "topics": ["lk.class"],
+            }
+        }
+
+    monkeypatch.setattr("reactor_runtime.runner.runner.import_model_class", lambda ref: Mapped)
+    manifest = LiveKitConfig.parse({"topics": ["lk.manifest"]}, "runtime.livekit")
+    runner = Runner(RuntimeConfig(model_ref="fake:Model", livekit=manifest))
+
+    await runner.start()
+    try:
+        livekit = runner.livekit_config()
+        assert livekit.rpc == (LiveKitRpcMethod(method="lk.mode", command="set_mode"),)
+        assert livekit.topics == ("lk.manifest",)
+    finally:
+        await runner.stop()
 
 
 async def test_a_livekit_block_error_from_the_model_itself_is_a_load_failure(
@@ -421,7 +466,7 @@ async def test_a_livekit_block_error_from_the_model_itself_is_a_load_failure(
 
     assert runner._sm.current_state is SessionState.TERMINATED
     assert len(load_failures) == 1
-    assert not any("runtime.livekit block does not match" in r.getMessage() for r in caplog.records)
+    assert not any("a LiveKit block does not match" in r.getMessage() for r in caplog.records)
 
 
 def test_every_session_state_has_a_lifecycle_word() -> None:
@@ -4090,6 +4135,33 @@ async def test_a_flush_that_cuts_the_broadcast_short_still_records_the_chunk(
     started_runner._emit_media(chunk)
 
     assert recorded == [chunk]
+
+
+async def test_a_chunk_emitted_before_a_flush_reaches_no_connection_once_it_lands(
+    started_runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # emit() hands its chunk over on a worker thread, so a flush the model asks
+    # for right after it can land first. The chunk carries the flushes the
+    # model had asked for when it emitted it, and that flush cut it.
+    played: list[MediaChunk] = []
+
+    class Playing(FakeConnection):
+        def send_media(self, chunk: MediaChunk) -> None:
+            played.append(chunk)
+
+    started_runner.start_session({})
+    started_runner.connection_opened(Playing(1))
+    recorded: list[MediaChunk] = []
+    monkeypatch.setattr(started_runner._recorder, "on_chunk", lambda c: recorded.append(c))
+    before = MediaChunk(bundle=_video_bundle(), fps=30.0, n_frames=1, flushes=0)
+
+    started_runner._flush_media(True)
+    started_runner._emit_media(before)
+    after = MediaChunk(bundle=_video_bundle(), fps=30.0, n_frames=1, flushes=1)
+    started_runner._emit_media(after)
+
+    assert played == [after]
+    assert recorded == [before, after]
 
 
 async def test_every_output_track_the_model_declares_starts_at_zero(

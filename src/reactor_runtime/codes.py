@@ -33,3 +33,10 @@ frames at a keyframe. For a step request, the code of its refused
 with the track named, not a reply: the push was taken, and the runtime drops
 the track's frames up to its next keyframe.
 """
+
+STREAM_REFUSED = "stream_refused"
+"""The runtime refused a stream a client pushed to an input track.
+
+A notification, not a reply, naming the track and the stream's id. The
+stream's later frames are dropped, and the model reads nothing of it.
+"""

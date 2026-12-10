@@ -250,6 +250,19 @@ def _step_requests(runner: Runner) -> int:
     return len(runner._steps.order) + len(failed)
 
 
+def _input_streams(runner: Runner) -> int:
+    """Count the streams clients pushed on the data channel that the runner still holds open."""
+    streams = getattr(runner, "_pushed_streams", None)
+    return streams.open_count if streams is not None else 0
+
+
+def _avatar_replies(runner: Runner) -> int:
+    """Count the replies and calls a talking avatar holds for its session, if the model is one."""
+    model = runner._bridge._model if runner._bridge is not None else None
+    avatar = getattr(model, "_avatar", None)
+    return avatar.held if avatar is not None else 0
+
+
 # The threads a recording runs for its own session; the reaper outlives sessions.
 _RECORDER_THREADS = frozenset({"recording-feed", "recording-watch"})
 
@@ -364,6 +377,8 @@ def build_app(
             "topic_commands": dict(_topic_commands),
             "input_frames": _input_frames(runner),
             "step_requests": _step_requests(runner),
+            "input_streams": _input_streams(runner),
+            "avatar_replies": _avatar_replies(runner),
             "recorder_threads": _recorder_threads(runner),
             "tasks": len(asyncio.all_tasks()),
             "executor_threads": _executor_threads(),
