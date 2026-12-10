@@ -165,6 +165,12 @@ class StepViews:
     :class:`~reactor_runtime.apps.robot.views.ViewPacing` measures it across
     requests, the way the streamed views are paced.
 
+    Only the frames a request carries are emitted. Frames a client pushes
+    between requests, outside any request, as a client that pushes with
+    ``Track.push_frame`` before its ``step`` does, are written to the input
+    buffers and may join the next observation, but no view shows them. The
+    robot SDK sends every frame of a capture inside its request.
+
     An emit that raises loses that frame and never refuses the step: the first
     failure of a view is logged as a warning, later ones at debug.
 

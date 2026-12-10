@@ -460,7 +460,9 @@ class ReactorRobotApp(ReactorApp):
             request (:class:`~reactor_runtime.apps.robot.stepped.StepViews`);
             the runner streams no media in a stepped session, so those
             frames reach no client yet; each carries its capture stamp in its
-            frame metadata, as a streamed view frame does. Read the
+            frame metadata, as a streamed view frame does. Frames a client
+            pushes between requests, outside any request, may join the next
+            observation, but no view shows them. Read the
             outputs with :meth:`view_outputs`. A value that is a string or
             not a collection, or that names a camera the class does not
             have or one camera twice, fails when the class is defined, and
