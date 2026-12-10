@@ -28,7 +28,7 @@ from endurance.harness import SUITE_DIR, RuntimeEndpoint, RuntimeProcess, V1Clie
 from endurance.report import DEFAULT_OUTPUT_DIR
 from google.protobuf import struct_pb2
 
-from reactor_runtime.apps.robot.observe import INVALID_OBSERVE
+from reactor_runtime.codes import INVALID_COMMAND
 from reactor_wire.v1 import common_pb2, data_pb2, model_pb2
 
 DESCRIPTION = (
@@ -37,7 +37,7 @@ DESCRIPTION = (
     "and with every frame it sends an observe message carrying a capture stamp and a "
     "robot state, more than the model's observe buffer holds, so the buffer fills and "
     "evicts. Every tenth frame it also sends a malformed observe, which must be refused "
-    "with invalid_observe. Once the client has left, the model must hold no stamped "
+    "with invalid_command. Once the client has left, the model must hold no stamped "
     "state (live_observed_states)."
 )
 
@@ -50,7 +50,7 @@ class ObserveClient(V1Client):
     """A :class:`V1Client` that also sends its robot state, stamped, with every frame.
 
     A valid observe must come back with a bodyless acknowledgment, and a
-    malformed one refused with ``invalid_observe``; any other answer, or none,
+    malformed one refused with ``invalid_command``; any other answer, or none,
     is listed in :attr:`unanswered`.
     """
 
@@ -98,10 +98,10 @@ class ObserveClient(V1Client):
             self._refusals.discard(request_id)
             if owed_refusal and self._pending.pop(request_id, None) is not None:
                 code = message.error.code if payload == "error" else None
-                if code != INVALID_OBSERVE:
+                if code != INVALID_COMMAND:
                     self._failed.append(
                         f"observe ({request_id}): answered with {code or payload or 'nothing'}, "
-                        f"not {INVALID_OBSERVE}"
+                        f"not {INVALID_COMMAND}"
                     )
                 return
         super()._answered(request_id, payload, message)

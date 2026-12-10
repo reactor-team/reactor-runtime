@@ -14,13 +14,10 @@ import pytest
 from reactor_runtime import ApplicationError, ReactorApp
 from reactor_runtime.apps.robot import ReactorRobotApp
 from reactor_runtime.apps.robot.observe import (
-    INVALID_OBSERVE,
     OBSERVE_BUFFER_SIZE,
     ObserveBuffer,
-    ObserveError,
     ObserveStats,
     StampedState,
-    parse_observe,
 )
 from reactor_runtime.core.model import (
     ClientConnected,
@@ -29,9 +26,9 @@ from reactor_runtime.core.model import (
     SessionEnded,
     SessionStarted,
 )
-from reactor_runtime.core.values import CommandFailure, ConnId
+from reactor_runtime.core.values import ConnId
 from reactor_runtime.interface.internal.reactor_core import CommandEnvelope
-from reactor_runtime.interface.model.contract import ModelContract
+from reactor_runtime.interface.model.contract import ContractError, ModelContract
 
 ROBOT = ConnId(1001)
 VIEWER = ConnId(1002)
@@ -162,53 +159,37 @@ async def test_the_buffer_keeps_the_newest_states() -> None:
 
 
 @pytest.mark.parametrize(
-    ("data", "reason"),
+    ("data", "field"),
     [
-        ({"state": {}}, "needs capture_time_us"),
-        ({"capture_time_us": "1000", "state": {}}, "must be an integer"),
-        ({"capture_time_us": 1000.5, "state": {}}, "must be an integer"),
-        ({"capture_time_us": True, "state": {}}, "must be an integer"),
-        ({"capture_time_us": float("nan"), "state": {}}, "must be an integer"),
-        ({"capture_time_us": -1, "state": {}}, "zero or more"),
-        ({"capture_time_us": 1000}, "needs state"),
-        ({"capture_time_us": 1000, "state": [1, 2]}, "must be a JSON object, got an array"),
-        ({"capture_time_us": 1000, "state": "ready"}, "must be a JSON object, got a string"),
-        ({"capture_time_us": 1000, "state": 3}, "must be a JSON object, got a number"),
+        ({"state": {}}, "capture_time_us"),
+        ({"capture_time_us": "1000", "state": {}}, "capture_time_us"),
+        ({"capture_time_us": 1000.5, "state": {}}, "capture_time_us"),
+        ({"capture_time_us": True, "state": {}}, "capture_time_us"),
+        ({"capture_time_us": float("nan"), "state": {}}, "capture_time_us"),
+        ({"capture_time_us": None, "state": {}}, "capture_time_us"),
+        ({"capture_time_us": -1, "state": {}}, "capture_time_us"),
+        ({"capture_time_us": 1000}, "state"),
+        ({"capture_time_us": 1000, "state": None}, "state"),
+        ({"capture_time_us": 1000, "state": [1, 2]}, "state"),
+        ({"capture_time_us": 1000, "state": "ready"}, "state"),
+        ({"capture_time_us": 1000, "state": 3}, "state"),
     ],
 )
-async def test_a_malformed_message_is_refused_and_counted(
-    data: dict[str, Any], reason: str
-) -> None:
-    app = Policy()
-    replies = _ready(app)
-    await _live(app)
+def test_the_contract_refuses_a_malformed_message(data: dict[str, Any], field: str) -> None:
+    with pytest.raises(ContractError) as refused:
+        ModelContract.of(Policy).validate("observe", data)
 
-    await _observe(app, **data)
-
-    [(conn, failure, request)] = replies
-    assert conn == ROBOT
-    assert request is None
-    assert isinstance(failure, CommandFailure)
-    assert failure.code == INVALID_OBSERVE
-    assert reason in failure.message
-    assert len(app._observed) == 0
-    assert app._observed.stats() == ObserveStats(refused=1)
+    assert refused.value.field == field
 
 
-async def test_a_refusal_leaves_the_states_already_kept() -> None:
-    app = Policy()
-    replies = _ready(app)
-    await _live(app)
+def test_the_schema_declares_both_fields_required_and_typed() -> None:
+    command = ModelContract.of(Policy).commands["observe"].command
+    fields = command.__command_fields__
 
-    await _observe(app, capture_time_us=1_000, state={"a": 1})
-    await _observe(app, request_id="bad", capture_time_us="soon", state={"a": 2})
-    await _observe(app, capture_time_us=2_000, state={"a": 3})
-
-    assert _stamps(app) == [1_000, 2_000]
-    assert app._observed.stats() == ObserveStats(accepted=2, refused=1, buffered=2)
-    [(_, failure, request)] = replies
-    assert request == "bad"
-    assert isinstance(failure, CommandFailure)
+    assert fields["capture_time_us"].spec.check(1) is None
+    assert fields["capture_time_us"].info.ge == 0
+    assert fields["state"].spec.check({"joints": [0.0]}) is None
+    assert fields["state"].spec.check([0.0]) is not None
 
 
 async def test_the_buffer_is_dropped_when_the_last_client_leaves() -> None:
@@ -217,13 +198,12 @@ async def test_the_buffer_is_dropped_when_the_last_client_leaves() -> None:
     await _live(app)
     await app._dispatch_reactor_event(ClientConnected(VIEWER, 2))
     await _observe(app, capture_time_us=1, state={})
-    await _observe(app, capture_time_us="x", state={})
 
     await app._dispatch_reactor_event(ClientDisconnected(VIEWER, 1))
     assert len(app._observed) == 1
 
     await app._dispatch_reactor_event(ClientDisconnected(ROBOT, 0))
-    assert app._observed.stats() == ObserveStats(accepted=1, refused=1)
+    assert app._observed.stats() == ObserveStats(accepted=1)
 
 
 @pytest.mark.parametrize(
@@ -235,14 +215,13 @@ async def test_a_session_boundary_drops_the_states_and_their_counts(boundary: An
     _ready(app)
     await _live(app)
     await _observe(app, capture_time_us=1, state={})
-    await _observe(app, capture_time_us="x", state={})
 
     await app._dispatch_reactor_event(boundary)
 
     assert app._observed.stats() == ObserveStats()
 
 
-# -- the buffer and the parser on their own -------------------------------------
+# -- the buffer on its own -------------------------------------------------
 
 
 def _entry(stamp: int, **state: Any) -> StampedState:
@@ -279,10 +258,9 @@ def test_a_late_state_inside_a_full_buffer_takes_its_place_in_order() -> None:
 def test_clear_keeps_the_counts_and_reset_zeroes_them() -> None:
     buffer = ObserveBuffer(size=2)
     buffer.push(_entry(1))
-    buffer.refuse()
 
     buffer.clear()
-    assert buffer.stats() == ObserveStats(accepted=1, refused=1)
+    assert buffer.stats() == ObserveStats(accepted=1)
 
     buffer.reset()
     assert buffer.stats() == ObserveStats()
@@ -301,8 +279,3 @@ def test_a_stamped_state_keeps_a_read_only_copy() -> None:
     assert dict(entry.state) == {"joints": [0.0]}
     with pytest.raises(TypeError):
         entry.state["gripper"] = 1.0  # type: ignore[ty:invalid-assignment] — the copy is read-only
-
-
-def test_parse_refuses_a_state_with_a_non_string_key() -> None:
-    with pytest.raises(ObserveError, match="keys must be strings"):
-        parse_observe(1, {1: "a"})

@@ -5,13 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from reactor_runtime.apps.robot.observe import (
-    INVALID_OBSERVE,
-    ObserveBuffer,
-    ObserveError,
-    StampedState,
-    parse_observe,
-)
+from reactor_runtime.apps.robot.observe import ObserveBuffer, StampedState
 from reactor_runtime.core.fields import InputField
 from reactor_runtime.core.model import (
     ClientDisconnected,
@@ -21,7 +15,6 @@ from reactor_runtime.core.model import (
 )
 from reactor_runtime.interface.app import ReactorApp
 from reactor_runtime.interface.events.decorators import event
-from reactor_runtime.interface.events.errors import CommandError
 from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.log import get_logger
 
@@ -52,9 +45,10 @@ class ReactorRobotApp(ReactorApp):
     :data:`~reactor_runtime.apps.robot.observe.OBSERVE_BUFFER_SIZE` states are
     kept in stamp order for the session; they are dropped, with their counts,
     when a session starts or ends, and the states alone are dropped when the
-    last client leaves. A malformed message is refused with the
-    :data:`~reactor_runtime.apps.robot.observe.INVALID_OBSERVE` code and a
-    reason the client can read, and counted. A subclass that declares its own
+    last client leaves. Both fields are required: the contract refuses a
+    message without them, with a stamp that is not an integer of zero or more,
+    or with a state that is not a JSON object, with ``invalid_command``, before
+    the handler runs. A subclass that declares its own
     ``observe`` command fails when the class is defined.
     """
 
@@ -93,32 +87,25 @@ class ReactorRobotApp(ReactorApp):
     )
     def _observe(
         self,
-        capture_time_us: Any = InputField(
-            default=None,
+        capture_time_us: int = InputField(
+            ge=0,
             description=(
                 "The capture stamp, an integer number of microseconds on the robot's "
                 "monotonic clock, the same stamp the capture's camera frames carry."
             ),
         ),
-        state: Any = InputField(
-            default=None,
-            description="The robot state at the capture, as a JSON object.",
+        state: dict[str, Any] = InputField(
+            description=(
+                "The robot state at the capture, as a JSON object whose keys the model defines."
+            ),
         ),
     ) -> None:
-        """Keep the state of one capture, or refuse a malformed message.
+        """Keep the state of one capture.
 
-        Raises:
-            CommandError: ``invalid_observe``, when the stamp is missing, not an
-                integer, or negative, or the state is missing or not a JSON
-                object. The message is counted and nothing is kept.
+        The contract checks both fields before the handler runs, so a malformed
+        message never reaches it.
         """
-        try:
-            stamp, robot_state = parse_observe(capture_time_us, state)
-        except ObserveError as refused:
-            self._observed.refuse()
-            logger.debug("observe refused", reason=str(refused))
-            raise CommandError(INVALID_OBSERVE, str(refused)) from None
-        self._observed.push(StampedState(stamp, robot_state, time.monotonic()))
+        self._observed.push(StampedState(capture_time_us, state, time.monotonic()))
 
     async def _dispatch_reactor_event(self, event: ReactorEvent) -> None:
         """Run the lifecycle as a ``ReactorApp`` does, then drop the states it ends."""
