@@ -531,6 +531,7 @@ class Runner(ServiceComponent, ConnectionSink):
                 command_timing=self._on_command_timing,
                 frame_timing=self._on_frame_timing,
                 step_refusal=self._steps.on_refusal,
+                step_results=self._cfg.step_results,
             )
             bridge.start()
         except Exception as error:

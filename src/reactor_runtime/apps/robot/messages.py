@@ -146,8 +146,9 @@ class EpisodeEnded(ModelMessage):
     episode_id: int = MessageField(description="The episode that ended.")
     reason: str = MessageField(
         description=(
-            "What ended it: end_episode, reset, robot_left (the robot left the session) or "
-            "session_ended."
+            "What ended it: end_episode, reset, robot_left (the robot left the session), "
+            "session_ended, or max_episode_steps (the policy ran the class's most steps "
+            "in it)."
         )
     )
     steps: int = MessageField(description="How many steps the policy ran in the episode.")

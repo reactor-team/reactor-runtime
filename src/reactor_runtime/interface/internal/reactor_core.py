@@ -27,6 +27,7 @@ import numpy.typing as npt
 
 from reactor_runtime.core.local_file import LocalFile, OwnedLocalFile, adopt_files, discard_files
 from reactor_runtime.core.model import Command, ReactorEvent
+from reactor_runtime.core.service import StepResultsConfig
 from reactor_runtime.core.values import (
     CommandFailure,
     CompletedStep,
@@ -397,6 +398,7 @@ class ReactorCore:
     _out_command_timing: CommandTimingSink | None
     _out_frame_timing: FrameTimingSink | None
     _out_step_refusal: StepRefusalSink | None
+    _step_results: StepResultsConfig
     _sessions_started: int
     _last_emit_fps: float | None
     _media_ops: MediaOps | None
@@ -452,6 +454,9 @@ class ReactorCore:
         self._out_command_timing = None
         self._out_frame_timing = None
         self._out_step_refusal = None
+        # How the runtime saves each finished step, as the manifest says; off
+        # until the bridge binds the runtime's.
+        self._step_results = StepResultsConfig()
         # How many session starts the model has received, kept by the
         # subclass's dispatcher. A step report carries it, so the runtime can
         # set apart a late report from a session that has ended.
@@ -681,6 +686,15 @@ class ReactorCore:
         is: a model's override of that keeps working.
         """
         self._out_step_refusal = step_refusal
+
+    def _bind_step_results(self, config: StepResultsConfig) -> None:
+        """Bind how the runtime saves each finished step. Called once by the bridge.
+
+        A model reads it to skip work for files the runtime would not keep,
+        and to encode the ones it keeps with the manifest's codec settings.
+        Until it is called, step results are off.
+        """
+        self._step_results = config
 
     def bind_output(
         self,
