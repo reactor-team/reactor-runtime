@@ -16,11 +16,11 @@ namespace = true
 # gates the pin against proto/, so a release cannot ship a schema older than the
 # sources it was built from.
 [tool.reactor-wire]
-version = "1.20261118.21"
+version = "1.20261210.22"
 
 [project]
 name = "reactor-runtime"
-version = "3.12.1"
+version = "3.13.0"
 description = "A Python framework for building real-time, interactive video models"
 readme = "README.md"
 license = "Apache-2.0"
