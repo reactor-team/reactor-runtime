@@ -61,7 +61,9 @@ class ReactorAvatarApp(ReactorApp):
 
     Subclass it, declare ``fps`` and ``chunk_frames``, and write ``load()``
     and ``generate()``. Each ``generate()`` call gets a fixed length of speech
-    and returns the frames of the face saying it::
+    and returns the frames of the face saying it; a model that renders in a
+    pipeline returns them with a later call, with the speech they show (see
+    :class:`AvatarOutput`)::
 
         class Talker(ReactorAvatarApp):
             fps = 16
