@@ -138,6 +138,9 @@ class Sample:
     # The replies and calls a talking avatar holds for a session, with no
     # session running.
     live_avatar_replies: int = 0
+    # Stamped robot states a robot model still keeps from observe messages,
+    # with no client connected.
+    live_observed_states: int = 0
 
 
 def cpu_deltas(samples: list[Sample]) -> list[float]:
@@ -445,6 +448,7 @@ ZERO_FIELDS = (
     "live_recorder_threads",
     "live_input_streams",
     "live_avatar_replies",
+    "live_observed_states",
 )
 
 

@@ -263,6 +263,12 @@ def _avatar_replies(runner: Runner) -> int:
     return avatar.held if avatar is not None else 0
 
 
+def _observed_states(runner: Runner) -> int:
+    """Count the stamped robot states a robot model keeps, none for any other model."""
+    model = runner._bridge._model if runner._bridge is not None else None
+    return len(getattr(model, "_observed", ()))
+
+
 # The threads a recording runs for its own session; the reaper outlives sessions.
 _RECORDER_THREADS = frozenset({"recording-feed", "recording-watch"})
 
@@ -379,6 +385,7 @@ def build_app(
             "step_requests": _step_requests(runner),
             "input_streams": _input_streams(runner),
             "avatar_replies": _avatar_replies(runner),
+            "observed_states": _observed_states(runner),
             "recorder_threads": _recorder_threads(runner),
             "tasks": len(asyncio.all_tasks()),
             "executor_threads": _executor_threads(),

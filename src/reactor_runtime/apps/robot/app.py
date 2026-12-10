@@ -2,7 +2,23 @@
 
 from __future__ import annotations
 
+import time
+from typing import Any
+
+from reactor_runtime.apps.robot.observe import ObserveBuffer, StampedState
+from reactor_runtime.core.fields import InputField
+from reactor_runtime.core.model import (
+    ClientDisconnected,
+    ReactorEvent,
+    SessionEnded,
+    SessionStarted,
+)
 from reactor_runtime.interface.app import ReactorApp
+from reactor_runtime.interface.events.decorators import event
+from reactor_runtime.interface.model.contract import ModelContract
+from reactor_runtime.log import get_logger
+
+logger = get_logger(__name__)
 
 
 class ReactorRobotApp(ReactorApp):
@@ -22,4 +38,81 @@ class ReactorRobotApp(ReactorApp):
     what the client receives: the inherited one only accepts an
     :class:`~reactor_runtime.Output` and raises ``NotImplementedError`` on
     :class:`Actions`.
+
+    Every subclass also takes the robot's state as the built-in ``observe``
+    command, ``{capture_time_us, state}``: the state of one capture, stamped
+    with the capture's time on the robot's clock. The newest
+    :data:`~reactor_runtime.apps.robot.observe.OBSERVE_BUFFER_SIZE` states are
+    kept in stamp order for the session; they are dropped, with their counts,
+    when a session starts or ends, and the states alone are dropped when the
+    last client leaves. Both fields are required: the contract refuses a
+    message without them, with a stamp that is not an integer of zero or more,
+    or with a state that is not a JSON object, with ``invalid_command``, before
+    the handler runs. A subclass that declares its own
+    ``observe`` command fails when the class is defined.
     """
+
+    _observed: ObserveBuffer
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        """Build the contract as a ``ReactorApp`` does, then keep ``observe`` built in.
+
+        A subclass ``@event`` named ``observe`` on a method of another name is
+        already a duplicate command; one on a method named ``_observe`` would
+        be taken as an override, so it is refused here.
+
+        Raises:
+            TypeError: The subclass rebinds the ``observe`` command.
+        """
+        super().__init_subclass__(**kwargs)
+        observe = ModelContract.of(cls).commands.get("observe")
+        if observe is None or observe.handler is not ReactorRobotApp.__dict__["_observe"]:
+            raise TypeError(
+                f"{cls.__qualname__} rebinds the observe command. A ReactorRobotApp "
+                f"takes the robot state as its built-in observe command; a subclass "
+                f"cannot declare its own."
+            )
+
+    def _on_loop_ready(self) -> None:
+        """Create the loop-bound state, the session's observe buffer included."""
+        super()._on_loop_ready()
+        self._observed = ObserveBuffer()
+
+    @event(
+        name="observe",
+        description=(
+            "Send the robot state of one capture, stamped with the capture's time on "
+            "the robot's monotonic clock."
+        ),
+    )
+    def _observe(
+        self,
+        capture_time_us: int = InputField(
+            ge=0,
+            description=(
+                "The capture stamp, an integer number of microseconds on the robot's "
+                "monotonic clock, the same stamp the capture's camera frames carry."
+            ),
+        ),
+        state: dict[str, Any] = InputField(
+            description=(
+                "The robot state at the capture, as a JSON object whose keys the model defines."
+            ),
+        ),
+    ) -> None:
+        """Keep the state of one capture.
+
+        The contract checks both fields before the handler runs, so a malformed
+        message never reaches it.
+        """
+        self._observed.push(StampedState(capture_time_us, state, time.monotonic()))
+
+    async def _dispatch_reactor_event(self, event: ReactorEvent) -> None:
+        """Run the lifecycle as a ``ReactorApp`` does, then drop the states it ends."""
+        await super()._dispatch_reactor_event(event)
+        if isinstance(event, SessionStarted | SessionEnded):
+            async with self._step_lock:
+                self._observed.reset()
+        elif isinstance(event, ClientDisconnected) and event.total == 0:
+            async with self._step_lock:
+                self._observed.clear()
