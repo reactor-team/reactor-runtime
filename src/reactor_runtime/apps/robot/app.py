@@ -135,12 +135,11 @@ class ReactorRobotApp(ReactorApp):
     camera until a frame of that camera carries a stamp again, or the
     session starts or ends, or the last client leaves. The stamps of
     each camera, and of the state, must increase: a frame or state stamped at
-    or before the newest one of its track is stale, dropped and counted. A
-    stamp more than :data:`~reactor_runtime.apps.robot.sync.CLOCK_JUMP_US`
-    (10 s) before or after the newest stamp of any track means the robot's
-    clock jumped, as when the robot restarts: the synchronizer and the
-    ``observe`` states held are dropped, and the item is kept as the first
-    of the new clock. A smaller step back is stale, not a jump.
+    or before the newest one of its track is stale, dropped and counted,
+    however far back it is. A robot that connects again may bring a new
+    clock, so when the last connection whose role steps leaves, the
+    synchronizer, the ``observe`` states held and the cameras refused are
+    dropped, and the next robot starts from nothing.
 
     The default ``process_input()`` takes the newest complete capture not
     used yet and builds its :class:`Observation`; with none, it refuses the
@@ -661,10 +660,22 @@ class ReactorRobotApp(ReactorApp):
         await super()._dispatch_push(push)
 
     async def _dispatch_reactor_event(self, event: ReactorEvent) -> None:
-        """Run the lifecycle as a ``ReactorApp`` does, then drop the inputs and roles it ends."""
+        """Run the lifecycle as a ``ReactorApp`` does, then drop the inputs and roles it ends.
+
+        The inputs go when the last client leaves, and also when the last
+        connection whose role steps leaves while others stay: the robot that
+        connects next may bring a new clock, whose stamps would be stale
+        against the old one's.
+        """
         await super()._dispatch_reactor_event(event)
+        robot_left = False
         if isinstance(event, ClientDisconnected):
-            self._roles.pop(event.conn_id, None)
+            left = self._roles.pop(event.conn_id, None)
+            robot_left = (
+                left is not None
+                and self.roles[left].step
+                and not any(self.roles[role].step for role in self._roles.values())
+            )
         elif isinstance(event, SessionEnded):
             self._roles.clear()
         if isinstance(event, SessionStarted | SessionEnded):
@@ -675,7 +686,7 @@ class ReactorRobotApp(ReactorApp):
                 if isinstance(event, SessionStarted):
                     self._policy_steps = 0
                     self._unstamped = 0
-        elif isinstance(event, ClientDisconnected) and event.total == 0:
+        elif isinstance(event, ClientDisconnected) and (event.total == 0 or robot_left):
             async with self._step_lock:
                 self._observed.clear()
                 self._sync.reset()
@@ -870,12 +881,9 @@ class ReactorRobotApp(ReactorApp):
             self._out_broadcast(FramesRefused(track=camera, reason=reason))
 
     def _on_pushed(self, track: str, pushed: Pushed) -> None:
-        """Log what the synchronizer did with an item, and drop old states on a clock jump."""
+        """Log what the synchronizer did with an item."""
         if pushed == "stale":
             logger.debug("stale stamp dropped", track=track)
-        elif pushed == "jump":
-            logger.warning("robot clock jumped: the synchronizer starts over", track=track)
-            self._observed.clear()
 
 
 ReactorRobotApp.__robot_command_roles__ = _command_roles(ReactorRobotApp, ReactorRobotApp.roles)
