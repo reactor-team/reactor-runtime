@@ -7,7 +7,7 @@ import contextlib
 import json
 import math
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, ClassVar
@@ -449,23 +449,29 @@ class ReactorRobotApp(ReactorApp):
             newest frames and drops older ones, so a slow viewer never slows
             the reader or the policy. The runtime encodes each view itself,
             so a viewer's request for a keyframe stops at the runtime and
-            never reaches the robot. A view plays out at its camera's frame
-            interval, measured from consecutive capture stamps
-            (:class:`~reactor_runtime.apps.robot.views.ViewPacing`), and each
-            frame carries its capture stamp in its frame metadata,
+            never reaches the robot. The views go out together, one chunk
+            per tick: a streamed tick emits the newest frame queued for every
+            view, at most one tick per frame interval of the fastest camera
+            sending, and in a stepped session the n-th frame of every viewed
+            camera in a request goes out with the others' before
+            ``process_input()`` sees the request
+            (:class:`~reactor_runtime.apps.robot.stepped.StepViews`). Each
+            chunk plays at the shortest frame interval measured among the
+            cameras sending, from consecutive capture stamps
+            (:class:`~reactor_runtime.apps.robot.views.ViewPacing`), with
+            ``drop=True``. A camera with no interval measured, as at its first
+            frames or one slower than one frame per
+            :data:`~reactor_runtime.apps.robot.views.MAX_VIEW_INTERVAL_S`,
+            sends its frame at once, at that same rate; with no camera
+            measured, the chunk plays at the class's ``fps``. Each frame
+            carries its capture stamp in its frame metadata,
             ``{"capture_time_us": ...}``, so a viewer knows which capture it
-            shows; an unstamped frame carries none. All the
-            media of one connection share one playout queue, though, so a
-            connection watching several views at once plays them at the rate
-            of the frame queued last. In a stepped session, each request's
-            frames are emitted on their views, with ``drop=True`` and the
-            same per-camera pacing, before ``process_input()`` sees the
-            request (:class:`~reactor_runtime.apps.robot.stepped.StepViews`);
-            the runner streams no media in a stepped session, so those
-            frames reach no client yet; each carries its capture stamp in its
-            frame metadata, as a streamed view frame does. Frames a client
-            pushes between requests, outside any request, may join the next
-            observation, but no view shows them. Read the
+            shows; an unstamped frame carries none. A policy's own media
+            outputs share the connection's playout queue and pacing with the
+            views. The runner streams no media in a stepped session, so the
+            frames a stepped request emits reach no client yet. Frames a
+            client pushes between stepped requests, outside any request, may
+            join the next observation, but no view shows them. Read the
             outputs with :meth:`view_outputs`. A value that is a string or
             not a collection, or that names a camera the class does not
             have or one camera twice, fails when the class is defined, and
@@ -772,7 +778,7 @@ class ReactorRobotApp(ReactorApp):
         self._status_key = None
         self._status_to = None
         self._views = None
-        self._step_views = StepViews(self.view_outputs(), self._emit_view)
+        self._step_views = StepViews(self.view_outputs(), self._emit_views)
         self._reports = ExecutedReports(
             None if self.executed_timeout_ms is None else self.executed_timeout_ms / 1000.0
         )
@@ -1851,18 +1857,19 @@ class ReactorRobotApp(ReactorApp):
             self._push_state(entry)
         served = self._sessions_started
 
-        async def emit_view(output: Output, interval_s: float | None) -> None:
-            # A frame queued before the gate dropped is not shown, and one in
-            # flight counts toward the session it was read in, not the next.
+        async def emit_views(outputs: Sequence[Output], interval_s: float | None) -> bool:
+            # Frames queued before the gate dropped are not shown, and a tick
+            # in flight counts toward the session it was read in, not the next.
             if not is_open():
-                return
+                return False
             token = STEP_SESSION.set(served)
             try:
-                await self._emit_view(output, interval_s)
+                await self._emit_views(outputs, interval_s)
             finally:
                 STEP_SESSION.reset(token)
+            return True
 
-        views = ViewEmitter(self.view_outputs(), emit_view)
+        views = ViewEmitter(self.view_outputs(), emit_views)
         self._views = views
         views.start()
 
@@ -1916,9 +1923,9 @@ class ReactorRobotApp(ReactorApp):
             self._reset_inputs()
         _raise_failed(readers)
 
-    async def _emit_view(self, output: Output, interval_s: float | None) -> None:
-        """Emit one view frame at its camera's rate, dropping it downstream rather than waiting."""
-        await self.emit(output, compute_time=interval_s, drop=True)
+    async def _emit_views(self, outputs: Sequence[Output], interval_s: float | None) -> None:
+        """Emit one frame of several views as one chunk, dropped downstream if it cannot wait."""
+        await self.output._emit_together(outputs, compute_time=interval_s, drop=True)
 
     def _expire_executed_wait(self) -> None:
         """End the wait for an ``executed`` report once ``executed_timeout_ms`` has passed."""

@@ -32,7 +32,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
-from reactor_runtime.apps.robot.loop import EmitView
+from reactor_runtime.apps.robot.loop import EmitViews
 from reactor_runtime.apps.robot.observe import StampedState
 from reactor_runtime.apps.robot.views import ViewPacing, view_output
 from reactor_runtime.core.values import ConnId, InputFrame
@@ -186,13 +186,14 @@ class StepViews:
     """Emit the frames of each step request on their cameras' views, before the step runs.
 
     :meth:`emit` emits every frame the request carries for a camera with a
-    view, in the request's order, and returns once each emit has, so the
+    view, in the request's order, the n-th frame of every camera together as
+    one chunk, and returns once each emit has, so the
     frames are on their views before ``process_input()`` and ``generate()``
     see the request; a request whose capture is then refused has shown its
     frames all the same, as a streamed camera's reader shows every frame it
-    reads. Each frame plays at its camera's frame interval, as
-    :class:`~reactor_runtime.apps.robot.views.ViewPacing` measures it across
-    requests, the way the streamed views are paced.
+    reads. Each chunk plays at the shortest frame interval among its
+    cameras, as :class:`~reactor_runtime.apps.robot.views.ViewPacing`
+    measures them across requests, the way the streamed views are paced.
 
     Only the frames a request carries are emitted. Frames a client pushes
     between requests, outside any request, as a client that pushes with
@@ -206,14 +207,15 @@ class StepViews:
     Args:
         views: The output class of each camera's view, by camera name. Frames
             of any other track are ignored.
-        emit: Emits one view frame with its camera's frame interval; each
-            frame carries its capture stamp in its frame metadata.
+        emit: Emits one frame of each of several views as one chunk, with
+            the shortest frame interval among them. Each frame carries its
+            capture stamp in its frame metadata.
     """
 
     def __init__(
         self,
         views: Mapping[str, type[Output]],
-        emit: EmitView,
+        emit: EmitViews,
     ) -> None:
         """Create an emitter that has paced no frame yet."""
         self._views = dict(views)
@@ -229,22 +231,32 @@ class StepViews:
             arrived_at: When the request reached the runtime, in seconds on
                 the monotonic clock, for the interval of an unstamped frame.
         """
-        for camera, camera_frames in frames.items():
-            view = self._views.get(camera)
-            if view is None:
-                continue
-            for frame in camera_frames:
-                interval = self._pacing.interval_s(camera, frame.capture_time_us, arrived_at)
-                try:
-                    await self._emit(
-                        view_output(view, camera, frame.data, frame.capture_time_us), interval
-                    )
-                except Exception:
-                    first = camera not in self._failed
-                    self._failed.add(camera)
-                    (logger.warning if first else logger.debug)(
-                        "view frame not emitted", camera=camera, exc_info=True
-                    )
+        viewed = {
+            camera: list(camera_frames)
+            for camera, camera_frames in frames.items()
+            if camera in self._views
+        }
+        for n in range(max((len(f) for f in viewed.values()), default=0)):
+            tick = [(camera, f[n]) for camera, f in viewed.items() if n < len(f)]
+            intervals = [
+                interval
+                for camera, frame in tick
+                if (interval := self._pacing.interval_s(camera, frame.capture_time_us, arrived_at))
+                is not None
+            ]
+            outputs = [
+                view_output(self._views[camera], camera, f.data, f.capture_time_us)
+                for camera, f in tick
+            ]
+            try:
+                await self._emit(outputs, min(intervals) if intervals else None)
+            except Exception:
+                cameras = [camera for camera, _ in tick]
+                first = not self._failed.intersection(cameras)
+                self._failed.update(cameras)
+                (logger.warning if first else logger.debug)(
+                    "view frames not emitted", cameras=cameras, exc_info=True
+                )
 
     def reset(self) -> None:
         """Forget the frames paced so far and the views that failed, as a new session starts.

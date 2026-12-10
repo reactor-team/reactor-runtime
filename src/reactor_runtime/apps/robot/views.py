@@ -9,11 +9,13 @@ video output named after it, ``<camera>_view``::
 To a client a view is an ordinary output: it is in the contract and the
 schema like any other track, and a client resumes it to watch it.
 
-Each view plays out at its camera's own rate, as :class:`ViewPacing`
-measures it from the interval between the camera's frames. In a streamed
-session a camera's reader hands each frame to its view; in a stepped session
-each request's frames go to their views before the step runs
-(:class:`~reactor_runtime.apps.robot.stepped.StepViews`).
+The views go out together, one chunk per tick: in a streamed session each
+tick emits the newest frame queued for every view, and in a stepped session
+the n-th frame of every viewed camera in a request goes out with the
+others' before the step runs
+(:class:`~reactor_runtime.apps.robot.stepped.StepViews`). Each chunk plays
+at the shortest frame interval among the cameras sending, as
+:class:`ViewPacing` measures each from the interval between its frames.
 
 Each frame a view emits carries the ``capture_time_us`` the robot stamped it
 with in its frame metadata, ``{"capture_time_us": 1712345678901}``, so a

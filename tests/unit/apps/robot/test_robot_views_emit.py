@@ -57,11 +57,18 @@ class NoViews(ViewingPolicy):
     views = ()
 
 
+class SlowModel(ViewingPolicy):
+    """A model whose own rate is far below its fast camera's."""
+
+    fps = 2
+
+
 @pytest.fixture(autouse=True)
 def _seed_registries(
     isolate_interface_registries: None, register_model: Callable[[type], None]
 ) -> None:
     register_model(ViewingPolicy)
+    register_model(SlowModel)
 
 
 def _ready(app: ViewingPolicy, media: Callable[[MediaChunk], None]) -> None:
@@ -228,6 +235,93 @@ async def test_a_view_plays_at_its_cameras_frame_interval() -> None:
     assert rates[1:] == [pytest.approx(25.0), pytest.approx(25.0)]
 
 
+async def test_two_cameras_at_one_rate_share_one_chunk_per_tick_at_that_rate() -> None:
+    app = ViewingPolicy()
+    chunks: list[MediaChunk] = []
+    _ready(app, chunks.append)
+    await _go_live(app)
+    async with _running(app):
+        for n in range(4):
+            stamp = 1_000_000 + 33_333 * n
+            _push(app, "scene", n, stamp)
+            _push(app, "wrist", n, stamp)
+            await _until(lambda n=n: len(_view_frames(chunks, "wrist_view")) == n + 1)
+            await asyncio.sleep(0.04)
+
+    # Each tick carries both views: one chunk per frame time, not one per camera,
+    # so a connection plays them at the cameras' rate without dropping half.
+    assert _view_frames(chunks, "scene_view") == [0, 1, 2, 3]
+    assert all(set(chunk.bundle.tracks) == {"scene_view", "wrist_view"} for chunk in chunks[1:])
+    assert len(chunks) <= 5
+    assert [chunk.fps for chunk in chunks[-3:]] == [pytest.approx(30.0, rel=0.01)] * 3
+
+
+async def test_a_slow_cameras_frame_alone_in_a_tick_never_slows_a_fast_one() -> None:
+    app = ViewingPolicy()
+    chunks: list[MediaChunk] = []
+    _ready(app, chunks.append)
+    await _go_live(app)
+    async with _running(app):
+        # Wrist at about 1 fps: two frames 900 ms apart set its interval.
+        _push(app, "wrist", 0, 1_000_000)
+        await _until(lambda: len(_view_frames(chunks, "wrist_view")) == 1)
+        _push(app, "wrist", 1, 1_900_000)
+        await _until(lambda: len(_view_frames(chunks, "wrist_view")) == 2)
+        # Scene at 30 fps from then on.
+        for n in range(6):
+            _push(app, "scene", n, 2_000_000 + 33_333 * n)
+            await asyncio.sleep(0.034)
+        await _until(lambda: len(_view_frames(chunks, "scene_view")) >= 5, within=0.5)
+
+    assert [chunk.fps for chunk in chunks[-3:]] == [pytest.approx(30.0, rel=0.01)] * 3
+
+
+async def test_a_slow_cameras_late_frame_never_stalls_an_established_fast_one() -> None:
+    app = ViewingPolicy()
+    chunks: list[MediaChunk] = []
+    _ready(app, chunks.append)
+    await _go_live(app)
+    async with _running(app):
+        _push(app, "wrist", 0, 1_000_000)
+        _push(app, "wrist", 1, 1_980_000)
+        for n in range(4):
+            _push(app, "scene", n, 2_000_000 + 33_333 * n)
+            await asyncio.sleep(0.034)
+        # A 1 fps wrist frame lands alone between two scene frames.
+        _push(app, "wrist", 2, 2_980_000)
+        started = time.monotonic()
+        for n in range(4, 8):
+            _push(app, "scene", n, 2_000_000 + 33_333 * n)
+            await asyncio.sleep(0.034)
+        await _until(lambda: 7 in _view_frames(chunks, "scene_view"), within=0.5)
+        assert time.monotonic() - started < 0.5
+
+    assert 2 in _view_frames(chunks, "wrist_view")
+
+
+async def test_a_camera_slower_than_one_fps_keeps_the_fast_cameras_playout_rate() -> None:
+    app = SlowModel()
+    chunks: list[MediaChunk] = []
+    _ready(app, chunks.append)
+    await _go_live(app)
+    async with _running(app):
+        # Scene at 30 fps sets the rate.
+        for n in range(4):
+            _push(app, "scene", n, 1_000_000 + 33_333 * n)
+            await asyncio.sleep(0.034)
+        await _until(lambda: len(_view_frames(chunks, "scene_view")) >= 3, within=0.5)
+        # Wrist sends a frame every 2 s: no interval of it is ever measured,
+        # so its frames go at once, but at the scene's rate, not the model's.
+        for n, stamp in enumerate((1_100_000, 3_100_000)):
+            _push(app, "wrist", 10 + n, stamp)
+            await _until(lambda n=n: 10 + n in _view_frames(chunks, "wrist_view"), within=0.5)
+            _push(app, "scene", 4 + n, 1_000_000 + 33_333 * (4 + n))
+            await asyncio.sleep(0.034)
+
+    wrist = [chunk for chunk in chunks if "wrist_view" in chunk.bundle.tracks]
+    assert [chunk.fps for chunk in wrist] == [pytest.approx(30.0, rel=0.05)] * len(wrist)
+
+
 async def test_a_blocked_view_does_not_delay_generate() -> None:
     app = ViewingPolicy()
     release = threading.Event()
@@ -247,8 +341,10 @@ async def test_a_blocked_view_does_not_delay_generate() -> None:
             await asyncio.sleep(0.02)
             views = app._views
             assert views is not None
-            # One emit per view is stuck in the sink; the rest wait or were dropped.
-            assert len(held) == 2
+            # One tick, the views' frames queued for it in one chunk, is stuck
+            # in the sink; the rest wait or were dropped.
+            assert len(held) == 1
+            assert set(held[0].bundle.tracks) <= {"scene_view", "wrist_view"}
             assert views.emitted == {"scene": 0, "wrist": 0}
             assert views.dropped["scene"] >= 6 - 1 - 2
     finally:

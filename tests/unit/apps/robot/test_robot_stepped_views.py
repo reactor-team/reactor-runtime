@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -147,7 +147,7 @@ async def test_the_request_frames_reach_their_views_before_generate() -> None:
     ] == [{"capture_time_us": 50_000}, {"capture_time_us": 50_000}]
 
 
-async def test_each_view_plays_at_its_camera_interval_across_requests() -> None:
+async def test_each_requests_frames_play_together_at_the_shortest_camera_interval() -> None:
     harness = await _run(ViewedArm())
     try:
         harness.step("r1", {"scene": _frame(50_000, 1), "wrist": _frame(50_000, 2)}, 50_000)
@@ -157,16 +157,15 @@ async def test_each_view_plays_at_its_camera_interval_across_requests() -> None:
     finally:
         await harness.stop()
 
-    rates = {
-        (track, i): chunk.fps
-        for i, chunk in enumerate(harness.chunks)
-        for track in chunk.bundle.tracks
-    }
-    # The first frame of each camera has no interval yet, so it plays at the model's fps.
-    assert rates[("scene_view", 0)] == pytest.approx(10.0)
-    assert rates[("wrist_view", 1)] == pytest.approx(10.0)
-    assert rates[("scene_view", 2)] == pytest.approx(50.0)
-    assert rates[("wrist_view", 3)] == pytest.approx(25.0)
+    # One chunk per request, holding every view's frame of it.
+    assert [set(chunk.bundle.tracks) for chunk in harness.chunks] == [
+        {"scene_view", "wrist_view"},
+        {"scene_view", "wrist_view"},
+    ]
+    # The first frames have no interval yet, so they play at the model's fps;
+    # then at the shortest interval among the cameras (scene: 20 ms, wrist: 40 ms).
+    assert harness.chunks[0].fps == pytest.approx(10.0)
+    assert harness.chunks[1].fps == pytest.approx(50.0)
 
 
 async def test_a_refused_request_still_shows_its_frames() -> None:
@@ -193,15 +192,20 @@ async def test_only_the_viewed_cameras_are_emitted() -> None:
     assert harness.app.log == [("scene_view", 1), ("generate", 50_000)]
 
 
-async def test_a_failing_emit_loses_the_frame_and_keeps_the_others() -> None:
+async def test_a_failing_emit_loses_its_frames_and_keeps_the_next() -> None:
     views = ViewedArm.view_outputs()
-    emitted: list[tuple[str, Any]] = []
+    emitted: list[list[tuple[str, Any]]] = []
 
-    async def emit(output: Output, interval_s: float | None) -> None:
-        name = next(iter(type(output).__tracks__))
-        if name == "scene_view":
+    async def emit(outputs: Sequence[Output], interval_s: float | None) -> None:
+        names = [next(iter(type(output).__tracks__)) for output in outputs]
+        if "scene_view" in names:
             raise RuntimeError("encoder gone")
-        emitted.append((name, output.__metadata__.get(name)))
+        emitted.append(
+            [
+                (name, output.__metadata__.get(name))
+                for name, output in zip(names, outputs, strict=True)
+            ]
+        )
 
     step_views = StepViews(views, emit)
     await step_views.emit(
@@ -209,7 +213,9 @@ async def test_a_failing_emit_loses_the_frame_and_keeps_the_others() -> None:
         arrived_at=0.0,
     )
 
-    assert emitted == [("wrist_view", {"capture_time_us": 1_000}), ("wrist_view", None)]
+    # The first frames of scene and wrist went together and were lost; the
+    # second wrist frame went on its own.
+    assert emitted == [[("wrist_view", None)]]
 
 
 async def test_a_reset_logs_a_view_s_first_failure_as_a_warning_again(
@@ -226,7 +232,7 @@ async def test_a_reset_logs_a_view_s_first_failure_as_a_warning_again(
 
     monkeypatch.setattr(stepped_module, "logger", Recorder())
 
-    async def emit(output: Output, interval_s: float | None) -> None:
+    async def emit(outputs: Sequence[Output], interval_s: float | None) -> None:
         raise RuntimeError("encoder gone")
 
     step_views = StepViews(ViewedArm.view_outputs(), emit)
