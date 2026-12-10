@@ -191,9 +191,9 @@ class StepViews:
     frames are on their views before ``process_input()`` and ``generate()``
     see the request; a request whose capture is then refused has shown its
     frames all the same, as a streamed camera's reader shows every frame it
-    reads. Each frame plays at its camera's frame interval, as
-    :class:`~reactor_runtime.apps.robot.views.ViewPacing` measures it across
-    requests, the way the streamed views are paced.
+    reads. Each chunk plays at the shortest frame interval among its
+    cameras, as :class:`~reactor_runtime.apps.robot.views.ViewPacing`
+    measures them across requests, the way the streamed views are paced.
 
     Only the frames a request carries are emitted. Frames a client pushes
     between requests, outside any request, as a client that pushes with

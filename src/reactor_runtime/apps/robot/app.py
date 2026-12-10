@@ -449,23 +449,29 @@ class ReactorRobotApp(ReactorApp):
             newest frames and drops older ones, so a slow viewer never slows
             the reader or the policy. The runtime encodes each view itself,
             so a viewer's request for a keyframe stops at the runtime and
-            never reaches the robot. A view plays out at its camera's frame
-            interval, measured from consecutive capture stamps
-            (:class:`~reactor_runtime.apps.robot.views.ViewPacing`), and each
-            frame carries its capture stamp in its frame metadata,
+            never reaches the robot. The views go out together, one chunk
+            per tick: a streamed tick emits the newest frame queued for every
+            view, at most one tick per frame interval of the fastest camera
+            sending, and in a stepped session the n-th frame of every viewed
+            camera in a request goes out with the others' before
+            ``process_input()`` sees the request
+            (:class:`~reactor_runtime.apps.robot.stepped.StepViews`). Each
+            chunk plays at the shortest frame interval measured among the
+            cameras sending, from consecutive capture stamps
+            (:class:`~reactor_runtime.apps.robot.views.ViewPacing`), with
+            ``drop=True``. A camera with no interval measured, as at its first
+            frames or one slower than one frame per
+            :data:`~reactor_runtime.apps.robot.views.MAX_VIEW_INTERVAL_S`,
+            sends its frame at once, at that same rate; with no camera
+            measured, the chunk plays at the class's ``fps``. Each frame
+            carries its capture stamp in its frame metadata,
             ``{"capture_time_us": ...}``, so a viewer knows which capture it
-            shows; an unstamped frame carries none. All the
-            media of one connection share one playout queue, though, so a
-            connection watching several views at once plays them at the rate
-            of the frame queued last. In a stepped session, each request's
-            frames are emitted on their views, with ``drop=True`` and the
-            same per-camera pacing, before ``process_input()`` sees the
-            request (:class:`~reactor_runtime.apps.robot.stepped.StepViews`);
-            the runner streams no media in a stepped session, so those
-            frames reach no client yet; each carries its capture stamp in its
-            frame metadata, as a streamed view frame does. Frames a client
-            pushes between requests, outside any request, may join the next
-            observation, but no view shows them. Read the
+            shows; an unstamped frame carries none. A policy's own media
+            outputs share the connection's playout queue and pacing with the
+            views. The runner streams no media in a stepped session, so the
+            frames a stepped request emits reach no client yet. Frames a
+            client pushes between stepped requests, outside any request, may
+            join the next observation, but no view shows them. Read the
             outputs with :meth:`view_outputs`. A value that is a string or
             not a collection, or that names a camera the class does not
             have or one camera twice, fails when the class is defined, and
