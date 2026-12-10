@@ -129,9 +129,7 @@ class _AvatarLoop:
         self.app = app
         self.pacing = Pacing(
             fps=round(cls.fps),
-            frames_per_call=cast(int, cls.frames_per_call),
-            speech_lead_s=cls.speech_lead_s,
-            listen_after_s=cls.listen_after_s,
+            chunk_frames=cast(int, cls.chunk_frames),
         )
         self.clock: Callable[[], float] = time.monotonic
         self.client: ModelClient[AvatarInput, AvatarOutput] | None = None
@@ -284,19 +282,19 @@ class _AvatarLoop:
 
     def _make_call(self, s: _Session, plan: Plan) -> _Call:
         """Take the speech a plan carries and build the call's input."""
-        call_samples = self.pacing.call_samples
-        speech = np.zeros(call_samples, dtype=np.int16)
+        chunk_samples = self.pacing.chunk_samples
+        speech = np.zeros(chunk_samples, dtype=np.int16)
         taken = 0
         if plan.reply is not None:
-            reply_speech = plan.reply.take(call_samples)
+            reply_speech = plan.reply.take(chunk_samples)
             taken = reply_speech.size
             speech[:taken] = reply_speech
             plan.reply.rendering += taken
         next_speech = None
         if self.app.lookahead:
             upcoming = s.replies.next_speech()
-            peeked = upcoming.peek(call_samples) if upcoming is not None else speech[:0]
-            next_speech = np.zeros(call_samples, dtype=np.int16)
+            peeked = upcoming.peek(chunk_samples) if upcoming is not None else speech[:0]
+            next_speech = np.zeros(chunk_samples, dtype=np.int16)
             next_speech[: peeked.size] = peeked
         controls = self._controls()
         return _Call(
@@ -350,7 +348,7 @@ class _AvatarLoop:
         s = call.session
         try:
             output = await future
-            frames = _checked_frames(output, self.pacing.frames_per_call)
+            frames = _checked_frames(output, self.pacing.chunk_frames)
         except _LOST_MODEL:
             raise
         except Exception as error:
@@ -377,7 +375,7 @@ class _AvatarLoop:
             # which the epoch check above drops; any other would be planned again.
             await self._fail(s, "generate() returned no frames")
             return
-        used = min(n * self.pacing.samples_per_frame, self.pacing.call_samples)
+        used = min(n * self.pacing.samples_per_frame, self.pacing.chunk_samples)
         speech_used = min(call.speech_samples, used)
         if reply is not None and call.speech_samples > used:
             # The call showed less than the speech it took: the rest leads the next call.
@@ -576,26 +574,26 @@ class _AvatarLoop:
         s = self.session
         assert s is not None
         loop = asyncio.get_running_loop()
-        call_samples = self.pacing.call_samples
+        chunk_samples = self.pacing.chunk_samples
         spf = self.pacing.samples_per_frame
         frames: list[npt.NDArray[np.uint8]] = []
         audio: list[npt.NDArray[np.int16]] = []
         elapsed = 0.0
         pending = clip
         while pending.size:
-            speech_samples = min(call_samples, pending.size)
-            speech = np.zeros(call_samples, dtype=np.int16)
+            speech_samples = min(chunk_samples, pending.size)
+            speech = np.zeros(chunk_samples, dtype=np.int16)
             speech[:speech_samples] = pending[:speech_samples]
             next_speech = None
             if self.app.lookahead:
-                ahead = pending[call_samples : 2 * call_samples]
-                next_speech = np.zeros(call_samples, dtype=np.int16)
+                ahead = pending[chunk_samples : 2 * chunk_samples]
+                next_speech = np.zeros(chunk_samples, dtype=np.int16)
                 next_speech[: ahead.size] = ahead
             input = self._input(s, speech, next_speech, "speech")
             started = time.perf_counter()
             try:
                 output = await loop.run_in_executor(self.render_pool, self.app.generate, input)
-                rendered = _checked_frames(output, self.pacing.frames_per_call)
+                rendered = _checked_frames(output, self.pacing.chunk_frames)
             except _LOST_MODEL:
                 raise
             except Exception as error:
@@ -607,7 +605,7 @@ class _AvatarLoop:
                 return StepCompleted(error="generate() returned no frames", elapsed=elapsed)
             # The call the clip ends in keeps only the frames its speech fills.
             n = min(int(rendered.shape[0]), -(-speech_samples // spf))
-            used = min(n * spf, call_samples)
+            used = min(n * spf, chunk_samples)
             frames.append(rendered[:n])
             audio.append(speech[:used])
             pending = pending[min(speech_samples, used) :]
@@ -655,7 +653,7 @@ def _default_portrait(cls: type[ReactorAvatarApp]) -> npt.NDArray[np.uint8] | No
         raise ValueError(f"{cls.__name__}.default_portrait {path}: {error}") from error
 
 
-def _checked_frames(output: object, frames_per_call: int) -> npt.NDArray[np.uint8]:
+def _checked_frames(output: object, chunk_frames: int) -> npt.NDArray[np.uint8]:
     """The frames of a ``generate()`` result, or a raise saying why they cannot play."""
     if not isinstance(output, AvatarOutput):
         raise TypeError(f"generate() must return AvatarOutput, not {type(output).__name__}")
@@ -665,10 +663,9 @@ def _checked_frames(output: object, frames_per_call: int) -> npt.NDArray[np.uint
             f"AvatarOutput.frames must be uint8 (N, height, width, 3), not {frames.dtype} "
             f"{frames.shape}"
         )
-    if frames.shape[0] > frames_per_call:
+    if frames.shape[0] > chunk_frames:
         raise ValueError(
-            f"generate() returned {frames.shape[0]} frames, more than frames_per_call "
-            f"({frames_per_call})"
+            f"generate() returned {frames.shape[0]} frames, more than chunk_frames ({chunk_frames})"
         )
     return frames
 

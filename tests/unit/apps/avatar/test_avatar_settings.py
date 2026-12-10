@@ -13,7 +13,7 @@ from reactor_runtime.apps.avatar import AvatarInput, AvatarOutput, ReactorAvatar
 
 
 class Unpaced(ReactorAvatarApp):
-    frames_per_call = 4
+    chunk_frames = 4
 
     def generate(self, input: AvatarInput) -> AvatarOutput:
         raise NotImplementedError
@@ -30,10 +30,10 @@ class Uneven(Face):
     fps = 7
 
 
-def test_fps_and_frames_per_call_are_required() -> None:
+def test_fps_and_chunk_frames_are_required() -> None:
     with pytest.raises(TypeError, match="must declare fps"):
         Unpaced()
-    with pytest.raises(TypeError, match="must declare frames_per_call"):
+    with pytest.raises(TypeError, match="must declare chunk_frames"):
         Uncalled()
 
 
@@ -45,13 +45,11 @@ def test_the_rates_must_be_whole_samples_per_frame() -> None:
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("frames_per_call", 0),
-        ("frames_per_call", 2.5),
+        ("chunk_frames", 0),
+        ("chunk_frames", 2.5),
         ("sample_rate", -1),
         ("lookahead", "yes"),
         ("default_portrait", 3),
-        ("speech_lead_s", 0),
-        ("listen_after_s", float("inf")),
     ],
 )
 def test_a_setting_of_the_wrong_type_or_range_is_refused_at_definition(
@@ -61,13 +59,13 @@ def test_a_setting_of_the_wrong_type_or_range_is_refused_at_definition(
         type("Bad", (Face,), {name: value})
 
 
-def test_the_buffer_holds_the_speech_lead_and_two_calls() -> None:
+def test_the_buffer_holds_four_chunks() -> None:
     class Buffered(Face):
         pass
 
     Buffered()
 
-    assert Buffered.buffer_size == 75 + 10
+    assert Buffered.buffer_size == 4 * Face.chunk_frames
 
 
 def test_the_default_portrait_loads_when_the_class_is_built(tmp_path: Path) -> None:

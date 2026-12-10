@@ -343,7 +343,7 @@ def test_the_output_must_be_frames_the_class_can_play() -> None:
         _checked_frames(np.zeros((1, 2, 2, 3), np.uint8), 5)
     with pytest.raises(ValueError, match="uint8"):
         _checked_frames(AvatarOutput(frames=np.zeros((1, 2, 2, 3), np.float32)), 5)
-    with pytest.raises(ValueError, match="frames_per_call"):
+    with pytest.raises(ValueError, match="chunk_frames"):
         _checked_frames(AvatarOutput(frames=np.zeros((6, 2, 2, 3), np.uint8)), 5)
 
 

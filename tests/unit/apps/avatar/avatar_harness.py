@@ -49,12 +49,12 @@ class Face(ReactorAvatarApp):
     """A fake avatar: each call returns solid frames numbered by the call, at once."""
 
     fps = 50
-    frames_per_call = 5  # 0.1 s of video, 480 samples of speech a frame
+    chunk_frames = 5  # 0.1 s of video, 480 samples of speech a frame
 
     def load(self, config_path: Path | None) -> None:
         self.inputs: list[AvatarInput] = []
         self.interrupts: list[AvatarInterrupt] = []
-        self.frames = self.frames_per_call
+        self.frames = self.chunk_frames
         self.fail: Exception | None = None
         self.hold: threading.Event | None = None
         self.rendering = threading.Event()

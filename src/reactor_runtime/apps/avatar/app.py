@@ -11,7 +11,6 @@ server.
 from __future__ import annotations
 
 import asyncio
-import math
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar, cast
@@ -60,13 +59,13 @@ _LIVEKIT_AVATAR_PROTOCOL: dict[str, Any] = {
 class ReactorAvatarApp(ReactorApp):
     """A talking avatar: speech goes in, the face saying it comes out. Experimental.
 
-    Subclass it, declare ``fps`` and ``frames_per_call``, and write ``load()``
+    Subclass it, declare ``fps`` and ``chunk_frames``, and write ``load()``
     and ``generate()``. Each ``generate()`` call gets a fixed length of speech
     and returns the frames of the face saying it::
 
         class Talker(ReactorAvatarApp):
             fps = 16
-            frames_per_call = 16
+            chunk_frames = 16
             default_portrait = "portrait.jpg"
 
             def load(self, config_path):
@@ -106,8 +105,9 @@ class ReactorAvatarApp(ReactorApp):
     Class attributes:
         fps: Required. The playout rate, in frames per second. 24,000 and
             :attr:`sample_rate` must both be whole multiples of it.
-        frames_per_call: Required. The most frames one ``generate()`` call
-            returns.
+        chunk_frames: Required. The model renders video in chunks of this
+            many frames: each ``generate()`` call gets one chunk's speech and
+            returns one chunk.
         sample_rate: The rate ``generate()`` gets speech at, in Hz; 24,000 by
             default. Speech arrives at 24 kHz and is resampled to it.
         lookahead: Whether each call also gets the next call's speech in
@@ -116,15 +116,9 @@ class ReactorAvatarApp(ReactorApp):
             ``set_avatar``: an image path relative to the folder of the
             module that defines the class. ``None`` by default; a session with
             neither sends ``avatar_failed`` and renders nothing.
-        speech_lead_s: Start another speech call only while the video queued
-            ahead of playout, silent and listening frames included, is at or
-            below this many seconds; 1.5 by default. The call it starts can
-            add up to one call's duration beyond it. More rides out a slow
-            call; less drops less rendered speech on an interrupt.
-        listen_after_s: Seconds of silence after speech before the avatar
-            listens; 1.0 by default.
-        buffer_size: Left unset, enough frames for ``speech_lead_s`` of video
-            and two calls, so a call is handed over without waiting.
+        buffer_size: Left unset, four chunks: the class keeps at most one
+            render time plus two chunks of video queued, and one more is
+            handed over without waiting.
 
     The model-server split:
         A class that writes no ``generate()`` is the application half of a
@@ -138,18 +132,16 @@ class ReactorAvatarApp(ReactorApp):
 
     Raises:
         TypeError: When a subclass is defined with a setting of the wrong type
-            or range, or instantiated without ``fps`` or ``frames_per_call``.
+            or range, or instantiated without ``fps`` or ``chunk_frames``.
     """
 
     media: AvatarSpeech
     state: AvatarControls
 
-    frames_per_call: ClassVar[int | None] = None
+    chunk_frames: ClassVar[int | None] = None
     sample_rate: ClassVar[int] = SPEECH_RATE
     lookahead: ClassVar[bool] = False
     default_portrait: ClassVar[str | None] = None
-    speech_lead_s: ClassVar[float] = 1.5
-    listen_after_s: ClassVar[float] = 1.0
 
     manifest: ClassVar[Mapping[str, Any]] = _LIVEKIT_AVATAR_PROTOCOL
 
@@ -164,8 +156,7 @@ class ReactorAvatarApp(ReactorApp):
         cls = type(self)
         _require_settings(cls)
         if cls.buffer_size is None:
-            frames_per_call = cast(int, cls.frames_per_call)
-            cls.buffer_size = math.ceil(cls.fps * cls.speech_lead_s) + 2 * frames_per_call
+            cls.buffer_size = 4 * cast(int, cls.chunk_frames)
         self._avatar = _AvatarLoop(self)
 
     def load(self, config_path: Path | None) -> None:
@@ -188,7 +179,7 @@ class ReactorAvatarApp(ReactorApp):
             input: The call to render.
 
         Returns:
-            The rendered frames, at most ``frames_per_call``.
+            The rendered frames, at most ``chunk_frames``.
         """
         client = self._avatar.client
         if client is None:
@@ -307,32 +298,22 @@ class ReactorAvatarApp(ReactorApp):
 def _check_settings(cls: type[ReactorAvatarApp]) -> None:
     """Refuse a setting the class defines with the wrong type or range."""
     defined = vars(cls)
-    if "frames_per_call" in defined and not _positive_int(defined["frames_per_call"]):
-        raise TypeError(f"{cls.__name__}.frames_per_call must be a positive int")
+    if "chunk_frames" in defined and not _positive_int(defined["chunk_frames"]):
+        raise TypeError(f"{cls.__name__}.chunk_frames must be a positive int")
     if "sample_rate" in defined and not _positive_int(defined["sample_rate"]):
         raise TypeError(f"{cls.__name__}.sample_rate must be a positive int")
     if "lookahead" in defined and not isinstance(defined["lookahead"], bool):
         raise TypeError(f"{cls.__name__}.lookahead must be a bool")
     if "default_portrait" in defined and not isinstance(defined["default_portrait"], str | None):
         raise TypeError(f"{cls.__name__}.default_portrait must be a path string or None")
-    for name in ("speech_lead_s", "listen_after_s"):
-        value = defined.get(name, 0.0)
-        if (
-            not isinstance(value, int | float)
-            or isinstance(value, bool)
-            or not math.isfinite(value)
-        ):
-            raise TypeError(f"{cls.__name__}.{name} must be a finite number of seconds")
-        if value < 0 or (name == "speech_lead_s" and name in defined and value == 0):
-            raise TypeError(f"{cls.__name__}.{name} must be above 0")
 
 
 def _require_settings(cls: type[ReactorAvatarApp]) -> None:
-    """Refuse a class that leaves out ``fps`` or ``frames_per_call``, or whose rates do not fit."""
+    """Refuse a class that leaves out ``fps`` or ``chunk_frames``, or whose rates do not fit."""
     if not _fps_is_author_pinned(cls):
         raise TypeError(f"{cls.__name__} must declare fps, its playout rate")
-    if cls.frames_per_call is None:
-        raise TypeError(f"{cls.__name__} must declare frames_per_call")
+    if cls.chunk_frames is None:
+        raise TypeError(f"{cls.__name__} must declare chunk_frames")
     fps = cls.fps
     if fps <= 0 or fps != round(fps):
         raise TypeError(f"{cls.__name__}.fps must be a whole number of frames per second")

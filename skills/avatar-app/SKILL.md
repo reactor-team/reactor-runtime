@@ -25,7 +25,7 @@ from reactor_runtime.apps.avatar import AvatarInput, AvatarOutput, ReactorAvatar
 
 class Talker(ReactorAvatarApp):
     fps = 16
-    frames_per_call = 16           # 1.0 s of video per generate() call
+    chunk_frames = 16           # 1.0 s of video per generate() call
     default_portrait = "portrait.jpg"
 
     def load(self, config_path):
@@ -41,12 +41,18 @@ class Talker(ReactorAvatarApp):
         self.engine.reset()
 ```
 
-- **Required settings:** `fps` and `frames_per_call`. Both 24,000 and
+- **Required settings:** `fps` and `chunk_frames`. Both 24,000 and
   `sample_rate` must be whole multiples of `fps`.
-- **Optional settings:** `sample_rate` (24 kHz), `lookahead`,
-  `default_portrait` (relative to the model's module), `speech_lead_s` (1.5)
-  and `listen_after_s` (1.0). The docstring of
-  `reactor_runtime.apps.avatar.ReactorAvatarApp` states each limit.
+- **What `chunk_frames` is:** the model renders video in chunks of this many
+  frames, as it was trained to; each `generate()` call gets one chunk's speech
+  and returns one chunk. The class needs it before the first call, to know how
+  much speech to hand over and when enough of a reply has arrived.
+- **Optional settings:** `sample_rate` (24 kHz), `lookahead`, and
+  `default_portrait` (relative to the model's module). The docstring of
+  `reactor_runtime.apps.avatar.ReactorAvatarApp` states each limit. How far
+  ahead of playback the class renders is not a setting: it starts the next
+  chunk of a reply once the queued video drops to one measured render time
+  plus one chunk.
 - **Reset per session** in a `@session_started` hook. The class runs it before
   the session's first call and never while a call renders.
 - **Never write `run()`**, and never a private name the class already uses: a
@@ -57,16 +63,17 @@ class Talker(ReactorAvatarApp):
 `generate()` runs on one render thread, one call at a time, so commands land
 while it renders. Each call gets a `reactor_runtime.apps.avatar.AvatarInput`:
 
-- `audio`: `frames_per_call` frames' worth of speech, int16 mono at
-  `sample_rate`. Silent and listening calls carry zeros.
-- `kind`: `"speech"`, `"silent"` or `"listening"`. A model with no listening
-  pose renders the last two alike.
+- `audio`: one chunk's speech, int16 mono at `sample_rate`. Silent and
+  listening calls carry zeros.
+- `kind`: `"speech"` for a call that carries a reply, `"listening"` for one
+  that carries none while the user talks (`user_speaking_state`), `"silent"`
+  otherwise. A model with no listening pose renders the last two alike.
 - `portrait`: RGB, on the session's first call only.
 - `controls`: the session's controls for this call, `action` included.
 - `next_audio`: the next call's expected speech, with `lookahead = True`.
 
 It returns a `reactor_runtime.apps.avatar.AvatarOutput` with up to
-`frames_per_call` frames. Fewer is fine: the speech they did not show leads
+`chunk_frames` frames. Fewer is fine: the speech they did not show leads
 the next call. A raise fails the session: it sends `avatar_failed`, holds the
 last frame and renders nothing more until the session ends.
 

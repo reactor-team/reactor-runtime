@@ -18,7 +18,7 @@ class Remote(ReactorAvatarApp):
     """Only its settings: the model half runs in the model server."""
 
     fps = 50
-    frames_per_call = 5
+    chunk_frames = 5
 
 
 class FakeClient:

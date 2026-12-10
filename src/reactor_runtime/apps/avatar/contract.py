@@ -93,14 +93,15 @@ class AvatarInput:
     Attributes:
         call: The session's count of ``generate()`` calls, from 0.
         audio: The speech to render, ``(samples,)`` int16 mono at the model's
-            ``sample_rate``: ``frames_per_call`` frames' worth. Zeros for a
-            silent or listening call, and zero-padded after the end of a reply.
+            ``sample_rate``: one chunk's worth, ``chunk_frames`` frames. Zeros
+            for a silent or listening call, and zero-padded after the end of a
+            reply.
         next_audio: The speech the next call is expected to carry, shaped as
             ``audio``, when the class's ``lookahead`` is true; ``None``
             otherwise. Zeros when no speech is queued for it yet.
-        kind: ``"speech"`` for a call that carries a reply, ``"silent"`` for
-            one that carries none, ``"listening"`` for a silent call while the
-            user talks or after the avatar has been quiet a while. A model
+        kind: ``"speech"`` for a call that carries a reply, ``"listening"``
+            for one that carries none while the user talks (as
+            ``user_speaking_state`` says), ``"silent"`` for any other. A model
             with no listening pose can render the last two alike.
         portrait: The portrait to render, ``(height, width, 3)`` uint8 RGB, on
             the session's first call; ``None`` on every other call.
@@ -122,7 +123,7 @@ class AvatarOutput:
 
     Attributes:
         frames: ``(N, height, width, 3)`` uint8 RGB, with ``N`` at most
-            ``frames_per_call``. The frames play with the first ``N`` frames'
+            ``chunk_frames``. The frames play with the first ``N`` frames'
             worth of the call's speech; a call that returns fewer, as some
             models do on the first call of a clip, gets the unshown speech
             back at the front of the next call. ``N`` may be 0 only for a call
@@ -165,7 +166,11 @@ class PlaybackFinished(ModelMessage):
 class AvatarState(ModelMessage):
     """What the avatar shows now: sent when it changes on screen, and in answer to `get_state`."""
 
-    state: str = MessageField(description="`silent`, `listening`, or `speaking`.")
+    state: str = MessageField(
+        description=(
+            "`speaking` while a reply plays, `listening` while the user talks, `silent` otherwise."
+        )
+    )
     controls: dict[str, Any] = MessageField(
         description="The controls of the frame on screen, by name; an upload shows its name."
     )

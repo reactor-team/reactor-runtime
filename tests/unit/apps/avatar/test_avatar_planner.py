@@ -7,7 +7,7 @@ import numpy as np
 from reactor_runtime.apps.avatar.planner import IDLE_MARGIN_S, Pacing, Plan, Planner, Playout
 from reactor_runtime.apps.avatar.utterances import Replies
 
-PACING = Pacing(fps=25, frames_per_call=10, speech_lead_s=1.5, listen_after_s=1.0)
+PACING = Pacing(fps=25, chunk_frames=10)
 
 
 def kind(plan: Plan | None) -> str:
@@ -21,8 +21,8 @@ def speech(n: int) -> np.ndarray:
 
 def test_the_pacing_counts_samples_at_24_khz() -> None:
     assert PACING.samples_per_frame == 960
-    assert PACING.call_samples == 9600
-    assert PACING.call_seconds == 0.4
+    assert PACING.chunk_samples == 9600
+    assert PACING.chunk_seconds == 0.4
 
 
 def test_the_playout_clock_queues_after_what_plays_and_cuts_at_a_flush() -> None:
@@ -36,10 +36,10 @@ def test_the_playout_clock_queues_after_what_plays_and_cuts_at_a_flush() -> None
     assert clock.lead(10.3) == 0.0
 
 
-def test_a_call_s_worth_of_speech_is_rendered_next() -> None:
+def test_a_chunk_of_speech_is_rendered_next() -> None:
     planner = Planner(PACING, now=0.0)
     replies = Replies()
-    replies.receive("r", speech(PACING.call_samples - 1))
+    replies.receive("r", speech(PACING.chunk_samples - 1))
 
     assert kind(planner.next(replies, 0.0)) == "silent"
 
@@ -50,7 +50,7 @@ def test_a_call_s_worth_of_speech_is_rendered_next() -> None:
     assert plan.reply is not None
 
 
-def test_the_end_of_a_reply_is_rendered_even_short_of_a_call() -> None:
+def test_the_end_of_a_reply_is_rendered_even_short_of_a_chunk() -> None:
     planner = Planner(PACING, now=0.0)
     replies = Replies()
     replies.receive("r", speech(100))
@@ -61,14 +61,30 @@ def test_the_end_of_a_reply_is_rendered_even_short_of_a_call() -> None:
     assert plan.kind == "speech"
 
 
-def test_speech_waits_while_playout_is_far_enough_ahead() -> None:
+def test_speech_starts_once_the_queued_video_drops_to_a_render_time_and_a_chunk() -> None:
     planner = Planner(PACING, now=0.0)
+    planner.rendered(planner.render_s)
     planner.playout.schedule(0.0, 2.0)
     replies = Replies()
-    replies.receive("r", speech(PACING.call_samples))
+    replies.receive("r", speech(PACING.chunk_samples))
+    due = 2.0 - (planner.render_s + PACING.chunk_seconds)
 
-    assert planner.next(replies, 0.0) is None
-    assert planner.next(replies, 0.6) is not None
+    assert planner.next(replies, due - 0.01) is None
+    assert kind(planner.next(replies, due + 0.01)) == "speech"
+
+
+def test_a_slower_model_starts_its_speech_earlier() -> None:
+    fast, slow = Planner(PACING, now=0.0), Planner(PACING, now=0.0)
+    for _ in range(30):
+        fast.rendered(0.1)
+        slow.rendered(0.35)
+    replies = Replies()
+    replies.receive("r", speech(PACING.chunk_samples))
+    for planner in (fast, slow):
+        planner.playout.schedule(0.0, 1.0)
+
+    assert fast.next(replies, 0.4) is None
+    assert kind(slow.next(replies, 0.4)) == "speech"
 
 
 def test_a_silent_call_waits_until_the_queued_video_runs_low() -> None:
@@ -81,15 +97,14 @@ def test_a_silent_call_waits_until_the_queued_video_runs_low() -> None:
     assert 0 < planner.wait(0.0) <= 0.1
 
 
-def test_the_avatar_listens_after_a_quiet_spell_or_while_the_user_talks() -> None:
+def test_the_avatar_listens_only_while_the_user_talks() -> None:
     planner = Planner(PACING, now=0.0)
 
-    assert kind(planner.next(Replies(), 0.5)) == "silent"
-    assert kind(planner.next(Replies(), 1.0)) == "listening"
+    assert kind(planner.next(Replies(), 0.0)) == "silent"
+    assert kind(planner.next(Replies(), 60.0)) == "silent"
 
-    planner = Planner(PACING, now=0.0)
     planner.user_speaking = True
-    assert kind(planner.next(Replies(), 0.0)) == "listening"
+    assert kind(planner.next(Replies(), 60.0)) == "listening"
 
 
 def test_a_reply_waiting_for_speech_renders_silence_not_listening() -> None:
@@ -112,11 +127,11 @@ def test_a_reply_that_opens_over_silent_frames_drops_them() -> None:
     assert planner.speech_until == 0.5
 
 
-def test_an_interrupt_cuts_the_clock_and_turns_to_listening() -> None:
+def test_an_interrupt_cuts_the_clock() -> None:
     planner = Planner(PACING, now=0.0)
     planner.place(0.0, 10, speech=True, opens_reply=True)
 
     planner.interrupted(0.2)
 
     assert planner.playout.lead(0.2) == 0.0
-    assert kind(planner.next(Replies(), 0.2)) == "listening"
+    assert kind(planner.next(Replies(), 0.2)) == "silent"

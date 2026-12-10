@@ -5,11 +5,11 @@ emitted finishes playing, counted from the frames it handed over at the
 playout rate. The playback reports and ``avatar_state`` are timed on it.
 
 :class:`Planner` decides what the next ``generate()`` call renders. A reply's
-speech goes first, once a call's worth of it is in or its end has arrived, as
-long as playout is less than ``speech_lead_s`` ahead. Otherwise the planner
-waits until the queued video runs low, then plans a silent call, or a
-listening one while the user talks or once the avatar has been quiet for
-``listen_after_s``.
+speech goes first, once a chunk of it is in or its end has arrived, as soon
+as the queued video has dropped to one render time plus one chunk: the next
+chunk then lands before playback runs out, with a chunk to spare. Otherwise
+the planner waits until the queued video runs low, then plans a silent call,
+or a listening one while the user talks.
 
 Nothing here reads a clock or the runtime. Times are seconds on whatever clock
 the caller passes, so a test drives it by hand.
@@ -59,23 +59,17 @@ class Pacing:
 
     Attributes:
         fps: The playout rate, in frames per second.
-        frames_per_call: Frames each ``generate()`` call returns at most.
-        speech_lead_s: Start another speech call only while the video queued
-            ahead of playout, silent and listening frames included, is at or
-            below this many seconds; the call can add up to one call's
-            duration beyond it.
-        listen_after_s: Seconds of silence after speech before the avatar listens.
+        chunk_frames: The frames of one chunk, what one ``generate()`` call
+            renders at most.
     """
 
     fps: int
-    frames_per_call: int
-    speech_lead_s: float
-    listen_after_s: float
+    chunk_frames: int
 
     @property
-    def call_seconds(self) -> float:
-        """Seconds of video one full call renders."""
-        return self.frames_per_call / self.fps
+    def chunk_seconds(self) -> float:
+        """Seconds of video one full chunk plays for."""
+        return self.chunk_frames / self.fps
 
     @property
     def samples_per_frame(self) -> int:
@@ -83,9 +77,9 @@ class Pacing:
         return SPEECH_RATE // self.fps
 
     @property
-    def call_samples(self) -> int:
-        """Samples of 24 kHz speech one full call carries."""
-        return self.frames_per_call * self.samples_per_frame
+    def chunk_samples(self) -> int:
+        """Samples of 24 kHz speech one full chunk carries."""
+        return self.chunk_frames * self.samples_per_frame
 
 
 @dataclass(frozen=True)
@@ -106,15 +100,15 @@ class Planner:
 
     Args:
         pacing: The class settings.
-        now: When the session started; the avatar has been quiet since.
+        now: When the session started.
     """
 
     def __init__(self, pacing: Pacing, now: float) -> None:
         self.pacing = pacing
         self.playout = Playout()
         self.user_speaking = False
-        # Seconds a call takes to render, smoothed: paces the silent calls.
-        self.render_s = pacing.call_seconds / 2
+        # Seconds a call takes to render, smoothed: paces every call.
+        self.render_s = pacing.chunk_seconds / 2
         # When the last call that carries speech ends on the playout clock.
         self.speech_until = now
 
@@ -122,14 +116,13 @@ class Planner:
         """Return what the next call renders, or ``None`` to wait."""
         lead = self.playout.lead(now)
         reply = replies.next_speech()
-        if reply is not None and (reply.pending >= self.pacing.call_samples or reply.ended):
-            if lead > self.pacing.speech_lead_s:
+        if reply is not None and (reply.pending >= self.pacing.chunk_samples or reply.ended):
+            if lead > self.render_s + self.pacing.chunk_seconds:
                 return None
             return Plan("speech", reply)
         if lead > self.render_s + IDLE_MARGIN_S:
             return None
-        quiet_for = now - self.speech_until
-        if reply is None and (self.user_speaking or quiet_for >= self.pacing.listen_after_s):
+        if reply is None and self.user_speaking:
             return Plan("listening")
         return Plan("silent")
 
@@ -161,6 +154,6 @@ class Planner:
         return start, cut
 
     def interrupted(self, now: float) -> None:
-        """Cut the playout clock at an interrupt; the avatar listens from the next call."""
+        """Cut the playout clock at an interrupt."""
         self.playout.cut(now)
-        self.speech_until = now - self.pacing.listen_after_s
+        self.speech_until = now

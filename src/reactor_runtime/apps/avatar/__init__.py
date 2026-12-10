@@ -1,7 +1,7 @@
 """Talking avatars: speech goes in, the face saying it comes out. Experimental.
 
 A model subclasses :class:`ReactorAvatarApp`, declares ``fps`` and
-``frames_per_call``, and writes ``load()`` and ``generate()``. The class runs
+``chunk_frames``, and writes ``load()`` and ``generate()``. The class runs
 the rest over WebRTC, in LiveKit rooms, and in stepped sessions. See
 :class:`ReactorAvatarApp` for the contract it serves, and the
 ``skills/avatar-app`` skill for how to build on it.

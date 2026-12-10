@@ -57,7 +57,7 @@ class Talker(ReactorAvatarApp):
     """A fake avatar: solid frames at once, so the test runs on a CPU in real time."""
 
     fps = 25
-    frames_per_call = 5
+    chunk_frames = 5
 
     def load(self, config_path: Path | None) -> None: ...
 
