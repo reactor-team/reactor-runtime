@@ -4092,6 +4092,33 @@ async def test_a_flush_that_cuts_the_broadcast_short_still_records_the_chunk(
     assert recorded == [chunk]
 
 
+async def test_a_chunk_emitted_before_a_flush_reaches_no_connection_once_it_lands(
+    started_runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # emit() hands its chunk over on a worker thread, so a flush the model asks
+    # for right after it can land first. The chunk carries the flushes the
+    # model had asked for when it emitted it, and that flush cut it.
+    played: list[MediaChunk] = []
+
+    class Playing(FakeConnection):
+        def send_media(self, chunk: MediaChunk) -> None:
+            played.append(chunk)
+
+    started_runner.start_session({})
+    started_runner.connection_opened(Playing(1))
+    recorded: list[MediaChunk] = []
+    monkeypatch.setattr(started_runner._recorder, "on_chunk", lambda c: recorded.append(c))
+    before = MediaChunk(bundle=_video_bundle(), fps=30.0, n_frames=1, flushes=0)
+
+    started_runner._flush_media(True)
+    started_runner._emit_media(before)
+    after = MediaChunk(bundle=_video_bundle(), fps=30.0, n_frames=1, flushes=1)
+    started_runner._emit_media(after)
+
+    assert played == [after]
+    assert recorded == [before, after]
+
+
 async def test_every_output_track_the_model_declares_starts_at_zero(
     started_runner: Runner,
 ) -> None:

@@ -306,6 +306,21 @@ def test_flush_before_bind_is_a_noop() -> None:
     OutputOnlyCore().output.flush()  # must not raise
 
 
+def test_each_chunk_carries_the_flushes_asked_for_before_its_emit() -> None:
+    # A flush before the ops are bound reaches nothing, so it is not counted:
+    # the runtime counts the flushes it receives the same way.
+    core = OutputOnlyCore()
+    core.output.flush()
+    chunks, _ = _capture_ops(core)
+    frame = Out(main=np.zeros((4, 4, 3), dtype=np.uint8))
+
+    asyncio.run(core.emit(frame))
+    core.output.flush(hold=True)
+    asyncio.run(core.emit(frame))
+
+    assert [chunk.flushes for chunk in chunks] == [0, 1]
+
+
 def test_push_media_routes_to_the_track_buffer() -> None:
     core = IdleCore()
     core.push_media("camera", frame(1))
