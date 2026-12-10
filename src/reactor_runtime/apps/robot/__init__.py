@@ -8,7 +8,15 @@ stamp. Each connection plays a :class:`Role`, taken with the ``join`` command;
 """
 
 from reactor_runtime.apps.robot.app import ReactorRobotApp
-from reactor_runtime.apps.robot.roles import InputField, Role, event
+from reactor_runtime.apps.robot.roles import InputField, RobotState, Role, event
 from reactor_runtime.apps.robot.types import Actions, Observation
 
-__all__ = ["Actions", "InputField", "Observation", "ReactorRobotApp", "Role", "event"]
+__all__ = [
+    "Actions",
+    "InputField",
+    "Observation",
+    "ReactorRobotApp",
+    "RobotState",
+    "Role",
+    "event",
+]

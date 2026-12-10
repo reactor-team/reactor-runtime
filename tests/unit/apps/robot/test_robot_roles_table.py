@@ -11,9 +11,10 @@ from typing import ClassVar
 
 import pytest
 
+from reactor_runtime import InputField as CoreInputField
 from reactor_runtime import InputState
 from reactor_runtime import event as base_event
-from reactor_runtime.apps.robot import InputField, ReactorRobotApp, Role, event
+from reactor_runtime.apps.robot import InputField, ReactorRobotApp, RobotState, Role, event
 from reactor_runtime.apps.robot.roles import OPERATOR, ROBOT, RoleFieldInfo
 from reactor_runtime.core.fields import FieldInfo
 from reactor_runtime.interface.model.contract import ModelContract
@@ -21,7 +22,7 @@ from reactor_runtime.interface.model.contract import ModelContract
 EVERY = frozenset({ROBOT, OPERATOR})
 
 
-class ArmState(InputState):
+class ArmState(RobotState):
     task: str = InputField(default="", description="What to do.", roles=(OPERATOR,))
     speed: float = InputField(default=1.0, ge=0.0, le=2.0)
 
@@ -74,7 +75,7 @@ class Restated(Narrowed):
     state: NarrowedState
 
 
-class PilotsState(InputState):
+class PilotsState(RobotState):
     task: str = InputField(default="")
 
 
@@ -171,7 +172,7 @@ def test_an_inherited_role_the_subclass_drops_fails_the_class() -> None:
             default_role = ROBOT
 
 
-class GuestState(InputState):
+class GuestState(RobotState):
     note: str = InputField(default="", roles=("guest",))
 
 
@@ -219,3 +220,35 @@ def test_the_robot_event_builds_the_same_contract_as_the_base() -> None:
     contract = ModelContract.build(Arm)
     assert contract.commands["home"].description == "Go home."
     assert set(contract.commands) >= {"home", "calibrate", "stop", "ping", "set_task", "set_speed"}
+
+
+class RequiredState(RobotState):
+    task: str = InputField(roles=(OPERATOR,))
+
+
+def test_a_robot_field_with_no_default_is_required() -> None:
+    with pytest.raises(TypeError, match="task"):
+        RequiredState()  # type: ignore[ty:missing-argument] — the check this test makes at run time
+    assert RequiredState(task="stack").task == "stack"
+
+
+class PlainState(InputState):
+    task: str = InputField(default="", roles=(OPERATOR,))
+
+
+class CoreState(InputState):
+    speed: float = CoreInputField(default=1.0)
+
+
+def test_a_state_that_uses_the_robot_input_field_must_be_a_robot_state() -> None:
+    with pytest.raises(TypeError, match=r"must derive from RobotState"):
+
+        class _Plain(ReactorRobotApp):
+            state: PlainState
+
+
+def test_a_plain_input_state_with_core_fields_needs_no_robot_state() -> None:
+    class _Core(ReactorRobotApp):
+        state: CoreState
+
+    assert ModelContract.of(_Core).commands["set_speed"] is not None

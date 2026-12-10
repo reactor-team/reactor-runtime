@@ -173,6 +173,7 @@ def test_the_package_exports_the_app_its_step_types_and_role() -> None:
         "InputField",
         "Observation",
         "ReactorRobotApp",
+        "RobotState",
         "Role",
         "event",
     ]

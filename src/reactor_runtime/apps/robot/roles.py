@@ -15,12 +15,13 @@ plays the class's ``default_role``.
 
 A robot policy names the roles that may send each of its commands with this
 module's :func:`event` and :func:`InputField`, the runtime's own with one more
-argument, ``roles``::
+argument, ``roles``. A state class whose fields use this :func:`InputField`
+derives from :class:`RobotState`, so type checkers read them as fields::
 
-    from reactor_runtime.apps.robot import InputField, ReactorRobotApp, event
+    from reactor_runtime.apps.robot import InputField, ReactorRobotApp, RobotState, event
 
 
-    class PolicyState(InputState):
+    class PolicyState(RobotState):
         task: str = InputField(default="", roles=("operator",))
 
 
@@ -38,10 +39,11 @@ import inspect
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
+from typing import Any, dataclass_transform
 
 from reactor_runtime.core import fields as core_fields
 from reactor_runtime.core.fields import NO_DEFAULT, FieldInfo
+from reactor_runtime.interface.app.input_state import InputState
 from reactor_runtime.interface.events.decorators import GENERATED_SETTER_ATTR
 from reactor_runtime.interface.events.decorators import event as _base_event
 from reactor_runtime.interface.events.messages import MessageField, ModelMessage
@@ -252,6 +254,21 @@ def InputField(  # noqa: N802 — a capitalised factory reads as a type in field
     return RoleFieldInfo(**values, roles=allowed)
 
 
+@dataclass_transform(
+    field_specifiers=(InputField, core_fields.InputField, FieldInfo, RoleFieldInfo)
+)
+class RobotState(InputState):
+    """Base for a robot policy's state, whose fields may name the roles that set them.
+
+    The same as :class:`~reactor_runtime.InputState`, but type checkers also
+    take the robot :func:`InputField` as a field declaration: a field declared
+    with it and no default is required, so a construction that leaves it out
+    fails the check rather than only at run time. A state class that uses the
+    robot :func:`InputField` derives from it, or its policy fails when the
+    class is defined.
+    """
+
+
 def command_roles(app: type, roles: Mapping[str, Role]) -> Mapping[str, frozenset[str]]:
     """Return the roles that may send each command of *app*, by command name.
 
@@ -270,12 +287,21 @@ def command_roles(app: type, roles: Mapping[str, Role]) -> Mapping[str, frozense
         A read-only mapping with one entry per command of *app*.
 
     Raises:
-        TypeError: A command names a role that is not in *roles*, or a
-            command handler's parameter declares ``roles``.
+        TypeError: A command names a role that is not in *roles*, a command
+            handler's parameter declares ``roles``, or the state class uses the
+            robot :func:`InputField` and is not a :class:`RobotState`.
     """
     every = frozenset(roles)
     state_cls = getattr(app, "__app_state__", None)
     fields: Mapping[str, FieldInfo] = {} if state_cls is None else state_cls._public_fields
+    if state_cls is not None and not issubclass(state_cls, RobotState):
+        robot_fields = sorted(n for n, f in fields.items() if isinstance(f, RoleFieldInfo))
+        if robot_fields:
+            raise TypeError(
+                f"{app.__qualname__}: state class {state_cls.__qualname__} declares "
+                f"{', '.join(map(repr, robot_fields))} with the robot InputField, so it "
+                "must derive from RobotState, which type checkers read those fields from"
+            )
     table: dict[str, frozenset[str]] = {}
     for name, spec in ModelContract.of(app).commands.items():
         handler = spec.handler
