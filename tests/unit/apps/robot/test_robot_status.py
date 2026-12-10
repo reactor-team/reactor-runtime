@@ -24,12 +24,10 @@ from reactor_runtime.apps.robot.roles import COMMAND_NOT_ALLOWED, OPERATOR, ROBO
 from reactor_runtime.apps.robot.status import (
     CLOCK_OFFSET,
     GET_ROBOT_STATUS,
-    INVALID_CLOCK_OFFSET,
     STATUS_INTERVAL_S,
     SYNC_COUNTS,
     LatencyWindow,
     RobotStatus,
-    parse_clock_offset,
     runtime_now_us,
 )
 from reactor_runtime.core.model import (
@@ -42,7 +40,7 @@ from reactor_runtime.core.model import (
 from reactor_runtime.core.values import CommandFailure, CompletedStep, ConnId, InputFrame
 from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.internal.reactor_core import CommandEnvelope
-from reactor_runtime.interface.model.contract import ModelContract
+from reactor_runtime.interface.model.contract import ContractError, ModelContract
 
 ARM = ConnId(1001)
 VIEWER = ConnId(1002)
@@ -168,7 +166,7 @@ def test_robot_status_goes_on_the_wire_with_every_field() -> None:
         "capture_to_action_p95_ms",
     }
     assert set(wire["data"]["sync"]) == set(SYNC_COUNTS)
-    assert set(wire["data"]["observe"]) == {"accepted", "refused", "evicted", "buffered"}
+    assert set(wire["data"]["observe"]) == {"accepted", "evicted", "buffered"}
     assert set(wire["data"]["buffered"]) == {"scene", "state"}
 
 
@@ -247,7 +245,6 @@ async def test_the_status_counts_what_the_session_received_and_ran() -> None:
         for n in range(3):
             _capture(app, 1_000 * (n + 1), n)
             await _until(lambda n=n: len(wire.steps) == n + 1)
-        await _command(app, ARM, "observe", "bad", capture_time_us="late", state={})
         unstamped = InputFrame(data=np.zeros((2, 2, 3), dtype=np.uint8))
         app._input_buffers["scene"].push(unstamped, ARM, app._sessions_started)
         await _until(lambda: app._unstamped == 1)
@@ -260,7 +257,7 @@ async def test_the_status_counts_what_the_session_received_and_ran() -> None:
     assert status.sync["pushed"] >= 6
     assert status.sync["taken"] == 3
     assert status.sync["jumps"] == 0
-    assert status.observe == {"accepted": 3, "refused": 1, "evicted": 0, "buffered": 3}
+    assert status.observe == {"accepted": 3, "evicted": 0, "buffered": 3}
     assert status.connections == {ROBOT: 1, OPERATOR: 0}
     # A camera refused sends the status at once, naming it.
     assert wire.statuses()[-1].refusing == ["scene"]
@@ -349,21 +346,27 @@ async def test_the_latency_runs_from_the_capture_on_the_robot_clock_to_the_actio
     assert 30.0 <= status.capture_to_action_p50_ms <= status.capture_to_action_p95_ms < 1_000.0
 
 
-@pytest.mark.parametrize("offset_us", [None, "5", 1.5, True, [3]])
-async def test_a_clock_offset_that_is_not_an_integer_is_refused(offset_us: Any) -> None:
+@pytest.mark.parametrize(
+    "data",
+    [{}, {"offset_us": None}, {"offset_us": "5"}, {"offset_us": 1.5}, {"offset_us": True}],
+)
+def test_the_contract_refuses_a_clock_offset_that_is_not_an_integer(data: dict[str, Any]) -> None:
+    with pytest.raises(ContractError) as refused:
+        ModelContract.of(StatusPolicy).validate(CLOCK_OFFSET, data)
+
+    assert refused.value.field == "offset_us"
+
+
+async def test_an_integral_float_offset_is_taken_as_an_integer() -> None:
     app = StatusPolicy()
-    wire = Wire(app)
+    Wire(app)
     await _live(app, ARM)
     await _command(app, ARM, "join", role=ROBOT)
-    wire.replies.clear()
 
-    await _command(app, ARM, CLOCK_OFFSET, "offset", offset_us=offset_us)
+    await _command(app, ARM, CLOCK_OFFSET, offset_us=-1520.0)
 
-    [(_, failure, request_id)] = wire.replies
-    assert request_id == "offset"
-    assert isinstance(failure, CommandFailure)
-    assert failure.code == INVALID_CLOCK_OFFSET
-    assert app.robot_status().clock_offset_us is None
+    assert app.robot_status().clock_offset_us == -1520
+    assert type(app.robot_status().clock_offset_us) is int
 
 
 async def test_only_a_role_that_steps_may_report_a_clock_offset() -> None:
@@ -411,11 +414,3 @@ def test_the_latency_window_applies_the_offset_when_read() -> None:
     assert window.latency_ms(1_000, 9_000, 2_000) == pytest.approx(6.0)
     window.clear()
     assert window.percentiles(0) == (None, None)
-
-
-@pytest.mark.parametrize(
-    ("value", "parsed"),
-    [(0, 0), (-1520, -1520), (12.0, 12), (12.5, None), (True, None), ("3", None), (None, None)],
-)
-def test_parse_clock_offset(value: Any, parsed: int | None) -> None:
-    assert parse_clock_offset(value) == parsed

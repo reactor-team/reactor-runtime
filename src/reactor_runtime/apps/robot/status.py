@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from typing import Any
 
 import numpy as np
 
@@ -38,9 +37,6 @@ CLOCK_OFFSET = "clock_offset"
 
 GET_ROBOT_STATUS = "get_robot_status"
 """The built-in command that asks for a ``robot_status``, answered to the sender only."""
-
-INVALID_CLOCK_OFFSET = "invalid_clock_offset"
-"""The error code a ``clock_offset`` is refused with when ``offset_us`` is not an integer."""
 
 STATUS_INTERVAL_S = 1.0
 """Seconds between two ``robot_status`` messages the streamed policy loop sends unasked."""
@@ -131,21 +127,6 @@ class RobotStatus(ModelMessage):
 def runtime_now_us() -> int:
     """Return the runtime's monotonic clock in whole microseconds."""
     return round(time.monotonic() * 1_000_000)
-
-
-def parse_clock_offset(offset_us: Any) -> int | None:
-    """Return *offset_us* as a clock offset, or ``None`` when it is not an integer.
-
-    A JSON number with no fractional part, such as ``-1520.0``, counts as an
-    integer; a ``bool`` does not.
-    """
-    if isinstance(offset_us, bool):
-        return None
-    if isinstance(offset_us, int):
-        return offset_us
-    if isinstance(offset_us, float) and offset_us.is_integer():
-        return int(offset_us)
-    return None
 
 
 class LatencyWindow:

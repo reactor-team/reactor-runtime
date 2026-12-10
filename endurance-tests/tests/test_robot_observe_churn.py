@@ -33,8 +33,8 @@ from reactor_runtime.apps.robot.roles import ROBOT, UNKNOWN_ROLE
 from reactor_runtime.apps.robot.status import (
     CLOCK_OFFSET,
     GET_ROBOT_STATUS,
-    INVALID_CLOCK_OFFSET,
 )
+from reactor_runtime.codes import INVALID_COMMAND
 from reactor_wire.v1 import common_pb2, data_pb2, model_pb2
 
 DESCRIPTION = (
@@ -50,7 +50,7 @@ DESCRIPTION = (
     "invalid_command. Before its first frame the client asks for a role the model does not "
     "have, which must be refused with unknown_role, then joins as robot, which must be "
     "answered with joined in that role. It then reports its clock offset, which must be "
-    "acknowledged, a malformed one, which must be refused with invalid_clock_offset, and "
+    "acknowledged, a malformed one, which must be refused with invalid_command, and "
     "asks for get_robot_status, which must be answered with robot_status. Once the client "
     "has left, the model must hold no "
     "stamped state, no input waiting to be joined and nothing in its history window "
@@ -71,7 +71,7 @@ class ObserveClient(V1Client):
     ``joined`` in that role; a malformed observe or a ``join`` in a role the
     model lacks must come back refused with ``invalid_command`` or
     ``unknown_role``. After joining it reports a clock offset, owed an
-    acknowledgement, and a malformed one, owed ``invalid_clock_offset``, and
+    acknowledgement, and a malformed one, owed ``invalid_command``, and
     asks for ``get_robot_status``, owed a ``robot_status``. Any other answer,
     or none, is listed in :attr:`unanswered`.
     """
@@ -116,7 +116,7 @@ class ObserveClient(V1Client):
             with self._lock:
                 self._pending["offset"] = (CLOCK_OFFSET, frozenset({None}))
                 self._pending["offset-refused"] = (CLOCK_OFFSET, frozenset())
-                self._refusals["offset-refused"] = INVALID_CLOCK_OFFSET
+                self._refusals["offset-refused"] = INVALID_COMMAND
                 self._pending["status"] = (GET_ROBOT_STATUS, frozenset({"message"}))
                 self._statuses.add("status")
             self._send_command(CLOCK_OFFSET, "offset", {"offset_us": 0})

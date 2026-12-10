@@ -35,12 +35,10 @@ from reactor_runtime.apps.robot.roles import (
 )
 from reactor_runtime.apps.robot.roles import command_roles as _command_roles
 from reactor_runtime.apps.robot.status import (
-    INVALID_CLOCK_OFFSET,
     STATUS_INTERVAL_S,
     LatencyWindow,
     RobotStatus,
     observe_counts,
-    parse_clock_offset,
     runtime_now_us,
     sync_counts,
 )
@@ -324,8 +322,8 @@ class ReactorRobotApp(ReactorApp):
     offset between them, which a role that steps reports with the built-in
     ``clock_offset`` command, ``{offset_us}``: the runtime's clock minus the
     robot's, in microseconds, measured against the ``runtime_time_us`` of a
-    ``robot_status``. One that is not an integer is refused with the
-    :data:`~reactor_runtime.apps.robot.status.INVALID_CLOCK_OFFSET` code.
+    ``robot_status``. The contract refuses one that is not an
+    integer with ``invalid_command``.
     Until one is reported, and again after the session ends or the robot's
     clock jumps, the latency is ``null``. Each ``actions`` message carries
     its own step's latency as ``capture_to_action_ms``, ``null`` the same
@@ -674,8 +672,7 @@ class ReactorRobotApp(ReactorApp):
     )
     def _clock_offset(
         self,
-        offset_us: Any = InputField(
-            default=None,
+        offset_us: int = InputField(
             description=(
                 "The runtime's clock minus the robot's, an integer number of microseconds."
             ),
@@ -683,18 +680,10 @@ class ReactorRobotApp(ReactorApp):
     ) -> None:
         """Keep the robot's clock offset for the session's latency figures.
 
-        Raises:
-            CommandError: ``invalid_clock_offset``, when ``offset_us`` is
-                missing or not an integer. The offset held is kept.
+        The contract refuses an ``offset_us`` that is missing or not an integer
+        before the handler runs, and the offset held is kept.
         """
-        offset = parse_clock_offset(offset_us)
-        if offset is None:
-            raise CommandError(
-                INVALID_CLOCK_OFFSET,
-                f"clock_offset needs offset_us, an integer number of microseconds; "
-                f"got {offset_us!r}",
-            )
-        self._clock_offset_us = offset
+        self._clock_offset_us = offset_us
         self._status_if_changed()
 
     @event(name="get_robot_status", description="Ask for the session's robot_status.")
