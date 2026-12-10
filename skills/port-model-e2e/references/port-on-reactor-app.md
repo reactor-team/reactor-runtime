@@ -321,6 +321,21 @@ Each names the public symbol whose docstring states it.
   subclass extends an inherited hook by overriding the method and calling
   `super()`. A second method marked with the same hook fails when the class is
   defined (`reactor_runtime.ReactorApp`).
+- **The runtime's private names are its own.** A subclass that defines a name
+  the runtime uses privately, such as `_fail`, fails when the class is defined
+  (`reactor_runtime.ReactorApp`). Give a port's helpers names of their own.
+- **Every input track takes streams.** A client can push a run of frames with
+  a start and an end, such as one utterance, in a streamed session or a
+  stepped one; the model reads it frame by frame, tagged with its stream id,
+  and an empty frame ends it
+  (`reactor_runtime.runner.pushed_streams.PushedStreams`). A stream's frames
+  are raw, never encoded.
+- **A class can bring its own LiveKit block.** Its `manifest` class attribute
+  holds the `livekit` block of `reactor.yaml` that describes the model, and
+  the manifest's own block adds to it (`reactor_runtime.ReactorApp.manifest`).
+- **A talking avatar is a `reactor_runtime.apps.avatar.ReactorAvatarApp`.** It
+  declares `fps` and `chunk_frames` and writes `generate()`; the class runs
+  the rest (`skills/avatar-app`).
 - **Session hooks, not connection hooks, for per-session work.**
   `reactor_runtime.session_started` and `reactor_runtime.session_ended` fire
   once per session; `reactor_runtime.disconnected` does not fire when the
