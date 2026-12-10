@@ -377,6 +377,26 @@ async def test_streams_open_on_a_track_at_once_up_to_the_bound(
     assert pushed == []
 
 
+async def test_a_stream_that_ends_at_the_bound_makes_room_for_the_next(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    [conn] = _open(runner, 1001)
+    await _send(runner, conn, *(_push(f"s{i}") for i in range(MAX_OPEN_INPUT_STREAMS + 1)))
+
+    await _send(runner, conn, _push("s0", end=True))
+    await _send(runner, conn, _push("replacement", _audio(240), end=True))
+    await _send(runner, conn, *(_push(f"s{i}", end=True) for i in range(1, MAX_OPEN_INPUT_STREAMS)))
+
+    assert [error.stream_id for error in conn.errors()] == [f"s{MAX_OPEN_INPUT_STREAMS}"]
+    assert any(
+        _metadata(frame)["stream_id"] == "replacement" and frame.data.size for _, frame in pushed
+    )
+    ended = [_metadata(frame)["stream_id"] for _, frame in pushed if frame.data.size == 0]
+    assert ended == ["s0", "replacement", *(f"s{i}" for i in range(1, MAX_OPEN_INPUT_STREAMS))]
+    assert runner._pushed_streams.open_count == 0
+
+
 async def test_a_client_that_disconnects_ends_its_open_stream(
     runner: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
