@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import functools
 import importlib.metadata
+import itertools
 import threading
 import time
 import uuid
@@ -73,7 +74,7 @@ from reactor_runtime.interface.internal.reactor_core import CommandTimes, MediaO
 from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.log import get_logger, set_session_id, set_state
 from reactor_runtime.manifest import check_livekit_block, import_model_class, resolve_livekit
-from reactor_runtime.message_gateway import InboundCommand, MessageGateway
+from reactor_runtime.message_gateway import InboundCommand, InboundPush, MessageGateway
 from reactor_runtime.metrics import (
     UNKNOWN_COMMAND,
     CommandMetrics,
@@ -367,6 +368,10 @@ class Runner(ServiceComponent, ConnectionSink):
         # Which client stats batches are journalled: each connection's last
         # accepted time, to drop a batch that follows it too soon.
         self._client_stats = ClientStatsGate()
+        # Each registered connection's current wire, numbered as it registers,
+        # so a push that arrived on a wire since closed or replaced is told apart.
+        self._wires: dict[ConnId, int] = {}
+        self._wire_numbers = itertools.count(1)
         # The streams clients push on the data channel, in any session.
         self._pushed_streams = PushedStreams(
             self._write_stream_frames, self._claim_stream_track, self._refuse_stream
@@ -387,7 +392,7 @@ class Runner(ServiceComponent, ConnectionSink):
                 command_label=self._command_label,
                 codec_for=self._codec_for,
                 spawn=self._spawn,
-                push_streams=self._pushed_streams.push,
+                push_streams=self._push_streams,
             ),
             upload_wait=_UPLOAD_RESOLVE_TIMEOUT_SECONDS,
         )
@@ -662,6 +667,7 @@ class Runner(ServiceComponent, ConnectionSink):
         # A new handle on a known id is a new wire: its streams start over.
         self._steps.connection_closed(conn.id)
         self._pushed_streams.end_from(conn.id)
+        self._wires[conn.id] = next(self._wire_numbers)
         self._connections.register(conn)
         if self._media_depth is not None:
             conn.set_media_depth(self._media_depth)
@@ -671,6 +677,7 @@ class Runner(ServiceComponent, ConnectionSink):
 
     def connection_closed(self, conn_id: ConnId) -> None:
         """Drop a previously opened connection that has gone away, ending the streams it pushed."""
+        self._wires.pop(conn_id, None)
         self._pushed_streams.end_from(conn_id)
         self._connections.drop(conn_id)
         self._client_stats.forget(conn_id)
@@ -704,9 +711,10 @@ class Runner(ServiceComponent, ConnectionSink):
         loop is busy waits before the gateway reads it, and the wait belongs to
         the command's ingress rather than being invisible.
         """
+        wire = self._wires.get(conn_id)
         self._dispatch_inbound(
             lambda received_at: self._gateway.handle(
-                conn_id, payload, channel, version, received_at=received_at
+                conn_id, payload, channel, version, received_at=received_at, wire=wire
             )
         )
 
@@ -718,6 +726,7 @@ class Runner(ServiceComponent, ConnectionSink):
         Scheduled and stamped as :meth:`message_received` does a frame, so the
         request keeps its place among the connection's messages.
         """
+        wire = self._wires.get(conn_id)
         self._dispatch_inbound(
             lambda received_at: self._gateway.handle(
                 conn_id,
@@ -726,6 +735,7 @@ class Runner(ServiceComponent, ConnectionSink):
                 version,
                 received_at=received_at,
                 pictures=step.pictures,
+                wire=wire,
             )
         )
 
@@ -824,6 +834,22 @@ class Runner(ServiceComponent, ConnectionSink):
                 )
                 self._model_input.received(track, dropped)
 
+    def _push_streams(self, push: InboundPush) -> None:
+        """Feed a push's stream entries to their streams, unless its wire has gone.
+
+        Inbound frames are decoded as tasks, so a push can be read after its
+        connection closed, or after a reconnect registered a new wire on the
+        same id; its streams would then open for a client that is not there. A
+        push that arrived before its connection registered has no wire, and is
+        taken while the connection is registered.
+        """
+        current = self._wires.get(push.conn_id)
+        if current is None or push.wire not in (None, current):
+            if any(entry.HasField("stream_id") for entry in push.tracks):
+                logger.debug("dropped stream frames pushed on a closed wire", conn_id=push.conn_id)
+            return
+        self._pushed_streams.push(push)
+
     def _claim_stream_track(self, conn_id: ConnId, track: str) -> bool:
         """Claim *track* for a client's stream, granted too when the client already holds it."""
         return self._connections.publisher(track) == conn_id or self._connections.publish_track(
@@ -863,14 +889,19 @@ class Runner(ServiceComponent, ConnectionSink):
     def publish_requested(self, conn_id: ConnId, name: str, request_id: str) -> None:
         """Arbitrate a publish-track claim first-come-first-served, then reply.
 
-        The claim is granted only when the track is unheld; either way the
-        outcome is sent back to the requesting connection on whichever channel
-        its codec places the reply, correlated by *request_id*, so the client's
-        pending request resolves instead of timing out. Routing through
-        ``send_response`` keeps channel selection the codec's decision, the same
-        path the schema reply takes.
+        The claim is granted when the track is unheld, or already held by the
+        requesting connection, such as one that claimed it by pushing a stream
+        to it; either way the outcome is sent back to the requesting
+        connection on whichever channel its codec places the reply, correlated
+        by *request_id*, so the client's pending request resolves instead of
+        timing out. Routing through ``send_response`` keeps channel selection
+        the codec's decision, the same path the schema reply takes.
         """
-        granted = self._connections.publish_track(conn_id, name)
+        if self._connections.publisher(name) == conn_id:
+            self._connections.resume_track(conn_id, name)
+            granted = True
+        else:
+            granted = self._connections.publish_track(conn_id, name)
         self._connections.send_response(
             conn_id,
             lambda version: self._codec_for(version).encode_publish_response(
@@ -1632,7 +1663,10 @@ class Runner(ServiceComponent, ConnectionSink):
         contract; ``model`` and ``capabilities`` fill in once the model is
         loaded. The ``commands`` list is intentionally empty here — a client
         reads the model's command contract from the ``/schema`` endpoint, not
-        from the session descriptor.
+        from the session descriptor. Each input track in ``capabilities``
+        carries ``"streams": true``: it takes streams a client pushes on the
+        data channel (see ``TrackFrames.stream_id`` in the wire protocol).
+        Output tracks carry no ``streams`` field.
 
         ``selected_transport`` names WebRTC, the transport a client connects
         over by default, and ``transports`` lists every transport the runtime

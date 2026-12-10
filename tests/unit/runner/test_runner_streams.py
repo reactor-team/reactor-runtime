@@ -440,3 +440,212 @@ async def test_the_session_descriptor_marks_every_input_track_as_taking_streams(
     assert tracks["agent_audio"]["streams"] is True
     assert tracks["camera"]["streams"] is True
     assert "streams" not in tracks["main_video"]
+
+
+@pytest.mark.parametrize("rate", [float("inf"), float("-inf"), float("nan"), -24_000.0])
+async def test_a_stream_whose_rate_is_not_a_positive_number_is_refused(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch, rate: float
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    [conn] = _open(runner, 1001)
+
+    await _send(runner, conn, _push("bad", _audio(240), rate=rate))
+
+    (error,) = conn.errors()
+    assert (error.code, error.stream_id) == (STREAM_REFUSED, "bad")
+    assert "positive number" in error.message
+    assert pushed == []
+
+
+async def test_a_stream_with_no_rate_takes_the_tracks(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    [conn] = _open(runner, 1001)
+
+    await _send(runner, conn, _push("s", _audio(240), rate=0.0))
+
+    assert conn.errors() == []
+    assert [frame.data.shape for _, frame in pushed] == [(1, 240)]
+    assert "sample_rate" not in _metadata(pushed[0][1])["attributes"]
+
+
+def _encoded() -> step_pb2.Frame:
+    return step_pb2.Frame(encoding=step_pb2.FRAME_ENCODING_H264, data=b"\x00\x00\x00\x01")
+
+
+@pytest.mark.parametrize(
+    ("push", "track", "reason"),
+    [
+        (_push("bad", _picture(1)), "agent_audio", "audio"),
+        (_push("bad", _audio(240), track="camera"), "camera", "video"),
+        (_push("bad", _encoded(), track="camera"), "camera", "raw frames only"),
+        (_push("bad", _audio(240, channels=9)), "agent_audio", "at most 8 channels"),
+    ],
+)
+async def test_a_first_push_whose_frames_cannot_feed_the_track_refuses_the_stream(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch, push: bytes, track: str, reason: str
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    [conn] = _open(runner, 1001)
+
+    await _send(runner, conn, push)
+
+    (error,) = conn.errors()
+    assert (error.code, error.track, error.stream_id) == (STREAM_REFUSED, track, "bad")
+    assert reason in error.message
+    assert pushed == []
+    assert runner._pushed_streams.open_count == 0
+
+
+def _malformed() -> step_pb2.Frame:
+    return step_pb2.Frame(
+        encoding=step_pb2.FRAME_ENCODING_RAW, dtype="int16", shape=[1, 240], data=b"\x00" * 3
+    )
+
+
+@pytest.mark.parametrize(
+    ("frame", "track"),
+    [
+        (_encoded(), "camera"),
+        (_audio(240), "camera"),
+        (_audio(240, channels=9), "agent_audio"),
+        (_malformed(), "agent_audio"),
+    ],
+)
+async def test_a_later_frame_that_cannot_feed_the_track_is_dropped_and_the_stream_goes_on(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch, frame: step_pb2.Frame, track: str
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    [conn] = _open(runner, 1001)
+    good = _picture(1) if track == "camera" else _audio(240)
+
+    await _send(
+        runner,
+        conn,
+        _push("s", good, track=track),
+        _push("s", frame, track=track),
+        _push("s", good, track=track, end=True),
+    )
+
+    assert conn.errors() == []
+    assert [frame.data.size > 0 for _, frame in pushed] == [True, True, False]
+
+
+async def test_past_the_refusal_bound_the_oldest_refused_id_is_refused_again(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reactor_runtime.runner.pushed_streams import REFUSED_STREAMS_KEPT
+
+    _pushed(runner, monkeypatch)
+    [conn] = _open(runner, 1001)
+    ids = [f"r{i}" for i in range(REFUSED_STREAMS_KEPT + 1)]
+
+    await _send(runner, conn, *(_push(i, _audio(240), track="main_video") for i in ids))
+    await _send(runner, conn, _push(ids[1], _audio(240), track="main_video"))
+    await _send(runner, conn, _push(ids[0], _audio(240), track="main_video"))
+
+    assert [error.stream_id for error in conn.errors()] == [*ids, ids[0]]
+
+
+async def test_an_open_stream_id_naming_another_track_is_dropped_without_ending_the_stream(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    [conn] = _open(runner, 1001)
+
+    await _send(
+        runner,
+        conn,
+        _push("s", _audio(240)),
+        _push("s", _picture(1), track="camera"),
+        _push("s", track="camera", end=True),
+    )
+
+    assert conn.errors() == []
+    assert [track for track, _ in pushed] == ["agent_audio"]
+    assert runner._pushed_streams.open_count == 1
+
+
+async def test_a_stepped_stream_push_reaches_the_model_before_the_step_requested_after_it(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert runner._bridge is not None
+    events: list[str] = []
+
+    def push_frames(
+        media_input: Mapping[str, Sequence[Callable[[], InputFrame]]], *, conn_id: ConnId
+    ) -> None:
+        events.append("stream frames")
+
+    def submit_step(*args: Any, **kwargs: Any) -> None:
+        events.append("step")
+
+    monkeypatch.setattr(runner._bridge, "push_frames", push_frames)
+    monkeypatch.setattr(runner._bridge, "submit_step", submit_step)
+    [conn] = _open(runner, 1001, generation="stepped")
+    step = data_pb2.DataClientMessage(
+        request_id="r1",
+        kind=common_pb2.MessageKind.MESSAGE_KIND_REQUEST,
+        request_step=step_pb2.RequestStep(),
+    ).SerializeToString()
+
+    await _send(runner, conn, _push("reply", _audio(240)), step)
+
+    assert events == ["stream frames", "step"]
+
+
+async def test_a_push_read_after_its_connection_closed_opens_no_stream(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    [conn] = _open(runner, 1001)
+
+    runner.message_received(conn.id, _push("late", _audio(240)), V1, DATA)
+    runner.connection_closed(conn.id)
+    await asyncio.sleep(0.05)
+
+    assert pushed == []
+    assert runner._pushed_streams.open_count == 0
+
+
+async def test_a_push_from_a_replaced_wire_opens_no_stream_on_the_new_one(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pushed = _pushed(runner, monkeypatch)
+    [old] = _open(runner, 1001)
+
+    runner.message_received(old.id, _push("stale", _audio(240)), V1, DATA)
+    again = V1Connection(1001)
+    runner.connection_opened(again)
+    await asyncio.sleep(0.05)
+
+    assert pushed == []
+    assert runner._pushed_streams.open_count == 0
+    assert again.errors() == []
+
+
+class _ControlConnection(V1Connection):
+    def __init__(self, cid: int) -> None:
+        super().__init__(cid)
+        self.control: list[bytes | str] = []
+
+    def send_control(self, payload: bytes | str) -> None:
+        self.control.append(payload)
+
+
+async def test_a_client_that_claimed_a_track_with_a_stream_may_publish_it(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pushed(runner, monkeypatch)
+    runner.start_session({})
+    conn = _ControlConnection(1001)
+    runner.connection_opened(conn)
+    await _send(runner, conn, _push("reply", _audio(240), end=True))
+
+    runner.publish_requested(conn.id, "agent_audio", "pub-1")
+
+    (reply,) = conn.control
+    message = protocol.select(V1).decode(reply, protocol.Channel.CONTROL, SERVER)
+    assert message.WhichOneof("payload") == "publish_track"
+    assert runner._connections.publisher("agent_audio") == conn.id

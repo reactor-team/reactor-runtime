@@ -4,7 +4,7 @@ A push entry that sets ``stream_id`` is part of a stream: a run of frames to
 one input track with a start and an end, sent as fast as the client has it
 (see ``TrackFrames.stream_id`` in the wire protocol). :class:`PushedStreams`
 opens a stream on the first entry that names its id, feeds it the entry's
-decoded frames, and ends it on the entry that sets ``stream_end`` or when its
+frames, which are raw, and ends it on the entry that sets ``stream_end`` or when its
 client leaves. The frames go through
 :class:`~reactor_runtime.transport.input_streams.InputStreams`, the code a
 LiveKit byte stream goes through, so a model reads a stream the same way
@@ -17,6 +17,7 @@ callback, and the client's later entries for it are dropped until one sets
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 
 from reactor_runtime.core import ConnId, InputFrame, TrackInfo, TrackKind
@@ -26,9 +27,12 @@ from reactor_runtime.protocol.frames import (
     FrameEncodingError,
     check_frame,
     decode_frame,
-    decoded_frame,
 )
-from reactor_runtime.transport.input_streams import InputClaim, InputStreams
+from reactor_runtime.transport.input_streams import (
+    MAX_STREAM_CHANNELS,
+    InputClaim,
+    InputStreams,
+)
 from reactor_wire.v1 import platform_pb2, step_pb2
 
 logger = get_logger(__name__)
@@ -45,6 +49,8 @@ StreamWrite = Callable[[ConnId, Mapping[str, Sequence[InputFrame]]], None]
 
 StreamRefusal = Callable[[ConnId, str, str, str], None]
 """Tells a client its stream was refused: the connection, the track, the stream id, why."""
+
+_RAW_ENCODINGS = frozenset({step_pb2.FRAME_ENCODING_UNSPECIFIED, step_pb2.FRAME_ENCODING_RAW})
 
 _WIRE_TRACK_KINDS = {
     platform_pb2.TRACK_KIND_VIDEO: TrackKind.VIDEO,
@@ -94,9 +100,9 @@ class PushedStreams:
             return
         self._pending = {}
         try:
-            for index, entry in enumerate(push.tracks):
+            for entry in push.tracks:
                 if entry.HasField("stream_id"):
-                    self._read(push, index, entry)
+                    self._read(push.conn_id, entry)
         finally:
             pending, self._pending = self._pending, None
         for conn_id, frames in pending.items():
@@ -119,8 +125,8 @@ class PushedStreams:
     def _new_streams(self) -> InputStreams:
         return InputStreams(self._inputs, self._sink, self._claim)
 
-    def _read(self, push: InboundPush, index: int, entry: step_pb2.TrackFrames) -> None:
-        conn_id, stream_id = push.conn_id, entry.stream_id
+    def _read(self, conn_id: ConnId, entry: step_pb2.TrackFrames) -> None:
+        stream_id = entry.stream_id
         refused = self._refused.get(conn_id, {})
         if stream_id in refused:
             if entry.stream_end:
@@ -128,8 +134,11 @@ class PushedStreams:
             return
         track = self._streams.track_of(conn_id, stream_id)
         if track is None:
-            reason = self._kind_problem(entry) or self._streams.open(
-                conn_id, stream_id, entry.track, self._attributes(entry)
+            reason = (
+                self._kind_problem(entry)
+                or _rate_problem(entry)
+                or self._opening_frame_problem(entry)
+                or self._streams.open(conn_id, stream_id, entry.track, self._attributes(entry))
             )
             if reason is not None:
                 self._refuse(conn_id, entry.track, stream_id, reason)
@@ -146,8 +155,8 @@ class PushedStreams:
             )
             return
         kind = self._inputs[track].kind
-        for position, frame in enumerate(entry.frames):
-            decoded = self._decode(push, index, position, frame, kind)
+        for frame in entry.frames:
+            decoded = _decode(frame, kind)
             if decoded is not None:
                 self._streams.feed_frame(conn_id, stream_id, decoded)
         if entry.stream_end:
@@ -160,6 +169,17 @@ class PushedStreams:
             return None
         return f"{entry.track!r} takes {info.kind}, not {kind or 'another kind'}"
 
+    def _opening_frame_problem(self, entry: step_pb2.TrackFrames) -> str | None:
+        """Why the frames of a stream's first entry cannot feed its track, or ``None``."""
+        info = self._inputs.get(entry.track)
+        if info is None:
+            return None
+        for frame in entry.frames:
+            problem = _frame_problem(frame, info.kind)
+            if problem is not None:
+                return problem
+        return None
+
     def _attributes(self, entry: step_pb2.TrackFrames) -> dict[str, str]:
         """The format an audio stream's first entry declares, as LiveKit stream attributes."""
         info = self._inputs.get(entry.track)
@@ -171,27 +191,6 @@ class PushedStreams:
         if entry.frames and len(entry.frames[0].shape) == 2:
             attributes["num_channels"] = str(entry.frames[0].shape[0])
         return attributes
-
-    def _decode(
-        self,
-        push: InboundPush,
-        index: int,
-        position: int,
-        frame: step_pb2.Frame,
-        kind: TrackKind,
-    ) -> InputFrame | None:
-        """Decode one frame of a stream, or ``None`` for one it drops."""
-        picture = push.pictures.get((index, position))
-        if picture is not None:
-            return decoded_frame(frame, picture) if kind is TrackKind.VIDEO else None
-        try:
-            check_frame(frame, kind)
-            return decode_frame(frame, kind)
-        except FrameEncodingError as error:
-            # An encoded frame the transport did not decode lands here too: the
-            # transport already told the client its track's stream broke.
-            logger.debug("dropped a pushed stream frame", reason=str(error))
-            return None
 
     def _sink(self, conn_id: ConnId, track: str, frame: InputFrame) -> None:
         if self._pending is None:
@@ -212,3 +211,36 @@ class PushedStreams:
         refused.pop(stream_id, None)
         if not refused:
             del self._refused[conn_id]
+
+
+def _rate_problem(entry: step_pb2.TrackFrames) -> str | None:
+    """Why a stream's first entry declares an unusable rate, or ``None``; zero means the track's."""
+    if entry.rate == 0 or (math.isfinite(entry.rate) and entry.rate > 0):
+        return None
+    return f"the stream's rate must be a positive number, or zero for the track's; got {entry.rate}"
+
+
+def _frame_problem(frame: step_pb2.Frame, kind: TrackKind) -> str | None:
+    """Why a frame cannot feed a stream on a track of *kind*, or ``None``."""
+    if frame.encoding not in _RAW_ENCODINGS:
+        return "a stream carries raw frames only"
+    try:
+        check_frame(frame, kind)
+    except FrameEncodingError as error:
+        return str(error)
+    if kind is TrackKind.AUDIO and len(frame.shape) == 2 and frame.shape[0] > MAX_STREAM_CHANNELS:
+        return f"an audio frame of a stream has at most {MAX_STREAM_CHANNELS} channels"
+    return None
+
+
+def _decode(frame: step_pb2.Frame, kind: TrackKind) -> InputFrame | None:
+    """Decode one frame of an open stream, or ``None`` for one it drops."""
+    problem = _frame_problem(frame, kind)
+    if problem is not None:
+        logger.debug("dropped a pushed stream frame", reason=problem)
+        return None
+    try:
+        return decode_frame(frame, kind)
+    except FrameEncodingError as error:
+        logger.debug("dropped a pushed stream frame", reason=str(error))
+        return None
