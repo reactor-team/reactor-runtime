@@ -70,12 +70,19 @@ async def test_a_request_with_no_speech_is_refused(stepped: Harness[Face]) -> No
     assert stepped.reports == []
 
 
-async def test_a_model_failure_fails_the_step(stepped: Harness[Face]) -> None:
+async def test_a_model_failure_fails_the_step_and_the_session(stepped: Harness[Face]) -> None:
     stepped.app.fail = RuntimeError("bad clip")
     stepped.step("r1", clip(0.1))
     await stepped.until(lambda: bool(stepped.reports))
+    stepped.app.fail = None
+    stepped.step("r2", clip(0.1))
+    await stepped.until(lambda: bool(stepped.refusals))
 
     assert stepped.reports[0].error == "RuntimeError: bad clip"
+    assert stepped.sent("avatar_failed") == [{"reason": "RuntimeError: bad clip"}]
+    assert True in stepped.flushes
+    assert "failed earlier" in stepped.refusals[0].reason
+    assert len(stepped.reports) == 1
 
 
 async def test_a_session_with_no_portrait_refuses_the_request() -> None:

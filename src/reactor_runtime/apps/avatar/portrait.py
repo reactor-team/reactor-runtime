@@ -69,7 +69,11 @@ def decode_portrait(data: bytes, mime_type: str = "image/*") -> npt.NDArray[np.u
                 return np.asarray(upright.convert("RGB"), dtype=np.uint8).copy()
     except PortraitError:
         raise
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as error:
+    except Image.DecompressionBombError as error:
+        raise PortraitError(
+            "image_too_large", "the portrait is over Pillow's limit on decoded pixels"
+        ) from error
+    except (UnidentifiedImageError, OSError, ValueError) as error:
         raise PortraitError("undecodable_image", "the file is not a decodable image") from error
 
 

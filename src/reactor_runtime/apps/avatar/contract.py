@@ -30,7 +30,10 @@ SPEECH_BUFFER_SECONDS = 120
 """How much speech ``agent_audio`` holds before dropping the oldest, in seconds.
 
 Speech arrives faster than real time, so the track holds far more than one
-reply; the class moves it out of the track every few milliseconds.
+reply; the class moves it out of the track every few milliseconds. This bounds
+the track only: the class keeps every reply it moved out in memory until the
+reply has played, with no limit on a reply's length or on how many replies
+are queued. The sending agent bounds both.
 """
 
 CallKind = Literal["speech", "silent", "listening"]
@@ -122,9 +125,11 @@ class AvatarOutput:
             ``frames_per_call``. The frames play with the first ``N`` frames'
             worth of the call's speech; a call that returns fewer, as some
             models do on the first call of a clip, gets the unshown speech
-            back at the front of the next call. ``N`` may be 0 for a call the
-            model stopped early after an interrupt. The frame size may change
-            from one portrait to the next.
+            back at the front of the next call. ``N`` may be 0 only for a call
+            the model stopped early after an interrupt (see
+            ``ReactorAvatarApp.on_interrupt``); any other empty result sends
+            ``avatar_failed`` and the session renders nothing more. The frame
+            size may change from one portrait to the next.
     """
 
     frames: npt.NDArray[np.uint8]
@@ -146,7 +151,12 @@ class PlaybackStarted(ModelMessage):
 
 
 class PlaybackFinished(ModelMessage):
-    """Sent once per reply, in order: when it has played to its end, or `clear_buffer` cut it."""
+    """Sent once per reply, in order: when it has played to its end, or `clear_buffer` cut it.
+
+    `clear_buffer` cuts every reply received and not yet reported: the one
+    playing reports how far it played, and a queued one that never played
+    reports 0.
+    """
 
     playback_position: float = MessageField(description="Seconds of the reply that played.")
     interrupted: bool = MessageField(description="Whether `clear_buffer` cut the reply short.")

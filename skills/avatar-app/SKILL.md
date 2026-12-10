@@ -91,6 +91,10 @@ The contract is the same on every transport:
 - Messages: `playback_started`, `playback_finished` (once per reply),
   `avatar_state` (on a change on screen), `avatar_failed`.
 
+The class keeps each reply's speech in memory until it has played, with no
+limit on a reply's length or on how many replies are queued; the 120-second
+buffer of `agent_audio` bounds only the track. The sending agent bounds both.
+
 The class's `manifest` maps the LiveKit avatar protocol, so the model's
 `reactor.yaml` has no `runtime.livekit` block. Replies play strictly in the
 order they arrived.
@@ -98,16 +102,23 @@ order they arrived.
 ## Interrupts
 
 `clear_buffer` drops the speech not yet played, holds the frame on screen and
-reports the cut reply once. A model that can stop a render early writes
-`on_interrupt()`: the class calls it, from the model's loop, with the call that
-was rendering. The call's result is dropped whatever it returns, so a model
-that cannot stop early writes nothing.
+reports every reply it cut once: the one playing at its position, a queued one
+at 0. An empty `generate()` result is only for a call the model stopped early;
+any other fails the session with `avatar_failed`.
+
+A model that can stop a render early writes `on_interrupt()`: the class calls
+it, from the model's loop, with the call that was rendering. The call's result
+is dropped whatever it returns, so a model that cannot stop early writes
+nothing.
 
 ## Stepped sessions
 
 A step request carries a whole clip on `agent_audio` in its `media_input`, and
 gets back the video of the avatar saying it, with the speech, and
-`{"frames", "seconds"}` as data. A request with no speech is refused.
+`{"frames", "seconds"}` as data. The clip is as long as its speech, to the
+whole frame. A request with no speech is refused. A raise in `generate()`
+fails the step and the session, as in a streamed one, and later requests are
+refused.
 
 ## Splitting across a model server
 

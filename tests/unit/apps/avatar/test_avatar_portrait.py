@@ -76,3 +76,12 @@ def test_a_portrait_over_the_pixel_limit_is_refused(monkeypatch: pytest.MonkeyPa
     with pytest.raises(PortraitError) as refused:
         decode_portrait(encoded(picture(6, 4), "PNG"), "image/png")
     assert refused.value.code == "image_too_large"
+
+
+def test_a_portrait_over_pillows_pixel_limit_is_too_large(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 10)
+
+    with pytest.raises(PortraitError) as refused:
+        decode_portrait(encoded(picture(40, 40), "PNG"))
+
+    assert refused.value.code == "image_too_large"

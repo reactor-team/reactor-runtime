@@ -26,6 +26,14 @@ class Prompted(Face):
     state: PromptControls
 
 
+class EmptySpeech(Face):
+    """Returns no frames for a speech call, as a broken model might."""
+
+    def generate(self, input: AvatarInput) -> AvatarOutput:
+        out = super().generate(input)
+        return AvatarOutput(frames=out.frames[:0]) if input.kind == "speech" else out
+
+
 @pytest.fixture
 async def face() -> AsyncIterator[Harness[Face]]:
     harness = Harness(Face())
@@ -329,7 +337,7 @@ async def test_a_model_adds_controls_of_its_own() -> None:
 
 
 def test_the_output_must_be_frames_the_class_can_play() -> None:
-    from reactor_runtime.apps.avatar.app import _checked_frames
+    from reactor_runtime.apps.avatar.loop import _checked_frames
 
     with pytest.raises(TypeError):
         _checked_frames(np.zeros((1, 2, 2, 3), np.uint8), 5)
@@ -337,3 +345,79 @@ def test_the_output_must_be_frames_the_class_can_play() -> None:
         _checked_frames(AvatarOutput(frames=np.zeros((1, 2, 2, 3), np.float32)), 5)
     with pytest.raises(ValueError, match="frames_per_call"):
         _checked_frames(AvatarOutput(frames=np.zeros((6, 2, 2, 3), np.uint8)), 5)
+
+
+async def test_clear_buffer_reports_every_reply_it_cuts_once(face: Harness[Face]) -> None:
+    await face.start()
+    face.speak("playing", 3.0, end=False, value=1)
+    await face.until(lambda: bool(face.sent("playback_started")))
+    face.speak("queued", 0.5, value=2)
+
+    face.command("clear_buffer")
+    await face.settle()
+    await asyncio.sleep(0.05)
+
+    playing, queued = face.sent("playback_finished")
+    assert playing["interrupted"] is True
+    assert 0 < playing["playback_position"] < 3.0
+    assert queued == {"playback_position": 0.0, "interrupted": True}
+
+
+async def test_an_empty_silent_result_fails_the_session_instead_of_rendering_again(
+    face: Harness[Face],
+) -> None:
+    face.app.frames = 0
+    await face.start()
+    await face.until(lambda: bool(face.sent("avatar_failed")))
+    calls = len(face.app.inputs)
+    await asyncio.sleep(0.1)
+
+    assert len(face.app.inputs) == calls
+    assert "returned no frames" in face.sent("avatar_failed")[0]["reason"]
+    assert face.chunks == []
+
+
+async def test_an_empty_speech_result_fails_the_session_instead_of_rendering_again() -> None:
+    harness = Harness(EmptySpeech())
+    try:
+        await harness.start()
+        harness.speak("reply", 0.5)
+        await harness.until(lambda: bool(harness.sent("avatar_failed")))
+        calls = len(harness.app.inputs)
+        await asyncio.sleep(0.1)
+
+        assert len(harness.app.inputs) == calls
+        assert [i.kind for i in harness.app.inputs].count("speech") == 1
+        assert harness.sent("playback_started") == []
+    finally:
+        await harness.stop()
+
+
+async def test_a_call_still_emitting_when_its_session_ends_reports_into_that_session(
+    face: Harness[Face],
+) -> None:
+    from reactor_runtime.core.model import SessionStarted
+    from reactor_runtime.core.values import MediaChunk
+
+    release, blocked = threading.Event(), threading.Event()
+    sink = face.app._out_media
+    assert sink is not None
+
+    def slow(chunk: MediaChunk) -> None:
+        if not release.is_set():
+            blocked.set()
+            release.wait(5)
+        sink(chunk)
+
+    face.app._out_media = slow
+    await face.start()
+    await face.until(blocked.is_set)
+    first = face.session
+
+    face.end_session()
+    face.post(SessionStarted("s2", stepped=False, starting_input=False))
+    await face.until(lambda: face.session == first + 1)
+    release.set()
+    await face.until(lambda: bool(face.reports))
+
+    assert face.reports[0].session == first

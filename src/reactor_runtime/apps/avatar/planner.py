@@ -60,7 +60,10 @@ class Pacing:
     Attributes:
         fps: The playout rate, in frames per second.
         frames_per_call: Frames each ``generate()`` call returns at most.
-        speech_lead_s: The most speech rendered ahead of playout, in seconds.
+        speech_lead_s: Start another speech call only while the video queued
+            ahead of playout, silent and listening frames included, is at or
+            below this many seconds; the call can add up to one call's
+            duration beyond it.
         listen_after_s: Seconds of silence after speech before the avatar listens.
     """
 

@@ -9,8 +9,12 @@ import pytest
 
 # A runtime from before ReactorAvatarApp (runtime_ref) has nothing for this
 # scenario to test. Only a missing package skips: one that fails to import is
-# a broken runtime, and fails here.
-if importlib.util.find_spec("reactor_runtime.apps.avatar") is None:
+# a broken runtime, and fails here. The parent package is checked first, since
+# finding the avatar package imports it.
+if any(
+    importlib.util.find_spec(name) is None
+    for name in ("reactor_runtime.apps", "reactor_runtime.apps.avatar")
+):
     pytest.skip("this runtime has no avatar app", allow_module_level=True)
 from endurance.churn import CycleOutcome, run_cycles
 from endurance.harness import CLOSE_TIMEOUT_S, SUITE_DIR, AvatarClient, RuntimeProcess, gray_frame
