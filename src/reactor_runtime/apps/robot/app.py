@@ -311,8 +311,7 @@ class ReactorRobotApp(ReactorApp):
     steps. Counts run from the start of the session. A connection gets one
     right after its ``joined``; every connection gets one when a connection
     joins or leaves and the connections per role change, when the cameras
-    refused, the robot's clock jumps or whether its clock offset is known
-    change, and once every
+    refused or whether its clock offset is known change, and once every
     :data:`~reactor_runtime.apps.robot.status.STATUS_INTERVAL_S` while the
     streamed policy loop runs; the built-in ``get_robot_status`` command,
     open to every role, is answered with one, to the sender only. Read it
@@ -324,8 +323,9 @@ class ReactorRobotApp(ReactorApp):
     robot's, in microseconds, measured against the ``runtime_time_us`` of a
     ``robot_status``. The contract refuses one that is not an
     integer with ``invalid_command``.
-    Until one is reported, and again after the session ends or the robot's
-    clock jumps, the latency is ``null``. Each ``actions`` message carries
+    Until one is reported, and again after the session ends or the last
+    connection whose role steps leaves, the latency is ``null``: the robot
+    that connects next reports the offset of its own clock. Each ``actions`` message carries
     its own step's latency as ``capture_to_action_ms``, ``null`` the same
     way. A subclass that declares its own ``clock_offset`` or
     ``get_robot_status`` command fails when the class is defined.
@@ -1040,8 +1040,8 @@ class ReactorRobotApp(ReactorApp):
         """Send ``robot_status`` to every connection if the session's state changed; say if sent.
 
         The state is what a client acts on rather than reads as a trend: the
-        connections per role, the cameras refused, the robot's clock jumps
-        and whether its clock offset is known. Counts that move with every
+        connections per role, the cameras refused and whether the robot's
+        clock offset is known. Counts that move with every
         step go out once a second instead. A connection arriving sends
         nothing: it has not settled the wire format its messages take yet,
         so the status reaches it with its ``join`` or the next beat.
@@ -1169,7 +1169,6 @@ def _status_key(status: RobotStatus) -> tuple[Any, ...]:
     return (
         tuple(status.connections.items()),
         tuple(status.refusing),
-        status.sync["jumps"],
         status.clock_offset_us is not None,
     )
 

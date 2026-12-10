@@ -54,7 +54,6 @@ SYNC_COUNTS = (
     "late",
     "late_dropped",
     "stale",
-    "jumps",
 )
 """The synchronizer counts a ``robot_status`` carries, as named on
 :class:`~reactor_runtime.apps.robot.sync.SyncStats`."""
@@ -87,7 +86,7 @@ class RobotStatus(ModelMessage):
     sync: dict[str, int] = MessageField(
         description=(
             "What the synchronizer did with the captures in the session: pushed, dropped, "
-            "taken, skipped, trimmed, resets, late, late_dropped, stale and jumps."
+            "taken, skipped, trimmed, resets, late, late_dropped and stale."
         )
     )
     buffered: dict[str, int] = MessageField(

@@ -256,7 +256,6 @@ async def test_the_status_counts_what_the_session_received_and_ran() -> None:
     assert status.refusing == ["scene"]
     assert status.sync["pushed"] >= 6
     assert status.sync["taken"] == 3
-    assert status.sync["jumps"] == 0
     assert status.observe == {"accepted": 3, "evicted": 0, "buffered": 3}
     assert status.connections == {ROBOT: 1, OPERATOR: 0}
     # A camera refused sends the status at once, naming it.
@@ -384,21 +383,35 @@ async def test_only_a_role_that_steps_may_report_a_clock_offset() -> None:
     assert app.robot_status().clock_offset_us is None
 
 
-async def test_a_clock_jump_forgets_the_offset_and_the_latency() -> None:
+async def test_the_robot_leaving_forgets_the_offset_and_the_latency() -> None:
     app = StatusPolicy()
     wire = Wire(app)
-    await _live(app, ARM)
+    await _live(app, ARM, VIEWER)
     await _command(app, ARM, "join", role=ROBOT)
+    await _command(app, VIEWER, "join", role=OPERATOR)
     await _command(app, ARM, CLOCK_OFFSET, offset_us=0)
-    app._observe(capture_time_us=100_000_000, state={})
+    app._latency.add(1_000, 50_000)
     wire.sent.clear()
 
-    # The robot restarted: its clock is back near zero.
-    app._observe(capture_time_us=1_000, state={})
+    await app._dispatch_reactor_event(ClientDisconnected(ARM, 1))
 
-    [status] = wire.statuses()
-    assert status.sync["jumps"] == 1
+    status = wire.statuses()[-1]
     assert status.clock_offset_us is None
+    assert status.connections == {"robot": 0, "operator": 1}
+    assert len(app._latency) == 0
+
+
+async def test_an_operator_leaving_keeps_the_offset() -> None:
+    app = StatusPolicy()
+    Wire(app)
+    await _live(app, ARM, VIEWER)
+    await _command(app, ARM, "join", role=ROBOT)
+    await _command(app, VIEWER, "join", role=OPERATOR)
+    await _command(app, ARM, CLOCK_OFFSET, offset_us=-1520)
+
+    await app._dispatch_reactor_event(ClientDisconnected(VIEWER, 1))
+
+    assert app.robot_status().clock_offset_us == -1520
 
 
 def test_the_latency_window_applies_the_offset_when_read() -> None:
