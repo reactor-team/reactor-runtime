@@ -69,6 +69,9 @@ while it renders. Each call gets a `reactor_runtime.apps.avatar.AvatarInput`:
   that carries none while the user talks (`user_speaking_state`), `"silent"`
   otherwise. A model with no listening pose renders the last two alike.
 - `portrait`: RGB, on the session's first call only.
+- `portrait_description`: what the portrait shows (the person and the place), as the
+  starting input's `set_avatar` gave it, on the same first call; `None` when it gave none. A
+  model that conditions on text renders under it in place of its own scene prompt.
 - `controls`: the session's controls for this call, `action` included.
 - `next_audio`: the next call's expected speech, with `lookahead = True`.
 
@@ -106,7 +109,8 @@ The contract is the same on every transport:
   participant sends a byte stream on `lk.audio_stream`. Frames without a
   stream id, from a live track, are dropped.
 - `main_video` and `main_audio` out.
-- Commands: `set_avatar` (starting input only), `set_action` and the model's
+- Commands: `set_avatar` (starting input only; the portrait, and optionally a `description` of
+  it), `set_action` and the model's
   controls, `clear_buffer`, `user_speaking_state`, `get_state`.
 - Messages: `playback_started`, `playback_finished` (once per reply),
   `avatar_state` (on a change on screen), `avatar_failed`.
