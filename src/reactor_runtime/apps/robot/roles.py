@@ -5,7 +5,10 @@ Every connection of a robot session plays one role, named by the class's
 command and is answered with ``joined``, sent to that connection only::
 
     {"type": "join", "data": {"role": "robot"}}
-    {"type": "joined", "data": {"role": "robot", "step": true, "commands": ["observe", "join"]}}
+    {"type": "joined", "data": {
+        "role": "robot", "step": true, "history": 1, "period_us": null,
+        "commands": ["observe", "executed", "join", "clock_offset", "get_robot_status",
+                     "start_episode", "end_episode", "reset"]}}
 
 ``join`` is a connection's first command, sent once: any other command
 before it is refused with :data:`NOT_JOINED`, and a second ``join`` with
@@ -100,7 +103,10 @@ class Joined(ModelMessage):
 
     Sent to the connection that joined, never broadcast. ``commands`` lists the
     commands the role may send, so a client offers those and no other: any
-    other command is refused with ``command_not_allowed``.
+    other command is refused with ``command_not_allowed``. ``history`` and
+    ``period_us`` are the model's: with a ``history`` above 1, a stepped robot
+    sends with each request the frames captured since its previous one, which
+    fill the observation's window, one ``period_us`` apart.
     """
 
     role: str = MessageField(description="The role the connection plays from now on.")
@@ -114,6 +120,18 @@ class Joined(ModelMessage):
         description=(
             "The commands the role may send, by name, in the order of the model's contract; "
             "any other command is refused with command_not_allowed."
+        )
+    )
+    history: int = MessageField(
+        description=(
+            "How many instants an observation holds, the capture's own included, one period "
+            "apart; above 1, a stepped robot sends the frames since its previous request."
+        )
+    )
+    period_us: int | None = MessageField(
+        description=(
+            "The model's period, 1 / fps rounded to whole microseconds, which spaces the "
+            "instants of the history; null when the model declares no fps."
         )
     )
 

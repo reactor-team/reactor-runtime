@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import numpy as np
@@ -68,11 +68,16 @@ class WaitingHistoryArm(HistoryArm):
     history_fill = "wait"
 
 
+class LongHistoryArm(SteppedArm):
+    fps = 10
+    history = 3
+
+
 @pytest.fixture(autouse=True)
 def _seed_registries(
     isolate_interface_registries: None, register_model: Callable[[type], None]
 ) -> None:
-    for cls in (SteppedArm, StateReference, HistoryArm, WaitingHistoryArm):
+    for cls in (SteppedArm, StateReference, HistoryArm, WaitingHistoryArm, LongHistoryArm):
         register_model(cls)
 
 
@@ -116,7 +121,7 @@ class Stepped:
     def step(
         self,
         request_id: str,
-        frames: dict[str, InputFrame],
+        frames: Mapping[str, InputFrame | list[InputFrame]],
         state_us: int | None = None,
         state: dict[str, Any] | None = None,
     ) -> None:
@@ -126,7 +131,11 @@ class Stepped:
                 "observe", request_id, capture_time_us=state_us, state=state or {"joints": [0.5]}
             )
         media = {
-            name: (functools.partial(lambda frame: frame, frame),) for name, frame in frames.items()
+            name: tuple(
+                functools.partial(lambda frame: frame, frame)
+                for frame in (sent if isinstance(sent, list) else [sent])
+            )
+            for name, sent in frames.items()
         }
         self.queue.put_nowait(StepEnvelope(media_input=media, conn_id=ARM, request_id=request_id))
 
@@ -383,6 +392,125 @@ async def test_history_stacks_the_requests_of_the_session() -> None:
     assert [int(f[0, 0, 0]) for f in first.frames["scene"]] == [1, 1]
     assert [int(f[0, 0, 0]) for f in second.frames["scene"]] == [1, 2]
     assert dict(second.state) == {"n": [1, 2]}
+
+
+def _values(window: np.ndarray) -> list[int]:
+    return [int(frame[0, 0, 0]) for frame in window]
+
+
+async def test_every_frame_of_a_request_fills_the_history_window() -> None:
+    harness = await _stepped(LongHistoryArm())
+    try:
+        harness.step(
+            "r1",
+            {
+                "scene": [_frame(0, 1), _frame(100_000, 2), _frame(200_000, 3)],
+                "wrist": [_frame(0, 4), _frame(100_000, 5), _frame(200_000, 6)],
+            },
+            state_us=200_000,
+        )
+        await harness.settle()
+    finally:
+        await harness.stop()
+
+    assert harness.refusals == []
+    [obs] = harness.app.observations
+    assert obs.capture_time_us == 200_000
+    assert obs.frames["scene"].shape == (3, 2, 2, 3)
+    assert _values(obs.frames["scene"]) == [1, 2, 3]
+    assert _values(obs.frames["wrist"]) == [4, 5, 6]
+    assert harness.app._input_buffers["scene"].available == 0
+
+
+async def test_every_state_of_a_request_fills_the_state_window() -> None:
+    harness = await _stepped(LongHistoryArm())
+    try:
+        for n, stamp in enumerate((0, 100_000)):
+            harness._command("observe", "r1", capture_time_us=stamp, state={"n": n})
+        harness.step(
+            "r1",
+            {
+                "scene": [_frame(0, 1), _frame(100_000, 2), _frame(200_000, 3)],
+                "wrist": [_frame(0, 4), _frame(100_000, 5), _frame(200_000, 6)],
+            },
+            state_us=200_000,
+            state={"n": 2},
+        )
+        await harness.settle()
+    finally:
+        await harness.stop()
+
+    assert harness.refusals == []
+    [obs] = harness.app.observations
+    assert _values(obs.frames["scene"]) == [1, 2, 3]
+    # Each instant holds its own state, not the newest one repeated.
+    assert list(obs.state["n"]) == [0, 1, 2]
+
+
+async def test_the_frames_of_a_request_join_those_of_the_previous_requests() -> None:
+    harness = await _stepped(LongHistoryArm())
+    try:
+        harness.step("r1", {"scene": _frame(0, 1), "wrist": _frame(0, 1)}, state_us=0)
+        harness.step(
+            "r2",
+            {
+                "scene": [_frame(100_000, 2), _frame(200_000, 3)],
+                "wrist": [_frame(100_000, 2), _frame(200_000, 3)],
+            },
+            state_us=200_000,
+        )
+        await harness.settle()
+    finally:
+        await harness.stop()
+
+    assert harness.refusals == []
+    _, second = harness.app.observations
+    assert _values(second.frames["scene"]) == [1, 2, 3]
+
+
+async def test_an_earlier_frame_with_no_stamp_stays_out_of_the_history_window() -> None:
+    harness = await _stepped(LongHistoryArm())
+    try:
+        harness.step(
+            "r1",
+            {
+                "scene": [_frame(0, 1), _frame(None, 9), _frame(200_000, 3)],
+                "wrist": [_frame(0, 1), _frame(100_000, 2), _frame(200_000, 3)],
+            },
+            state_us=200_000,
+        )
+        await harness.settle()
+    finally:
+        await harness.stop()
+
+    assert harness.refusals == []
+    assert harness.app.robot_status().unstamped == 0
+    [obs] = harness.app.observations
+    assert 9 not in _values(obs.frames["scene"])
+    assert _values(obs.frames["scene"]) == [1, 1, 3]
+    assert _values(obs.frames["wrist"]) == [1, 2, 3]
+
+
+async def test_with_a_history_of_one_the_newest_frame_of_a_request_is_the_capture(
+    stepped: Stepped,
+) -> None:
+    stepped.step(
+        "r1",
+        {
+            "scene": [_frame(0, 1), _frame(100_000, 2), _frame(200_000, 3)],
+            "wrist": [_frame(100_000, 5), _frame(200_000, 6)],
+        },
+        state_us=200_000,
+    )
+    await stepped.settle()
+
+    assert stepped.refusals == []
+    [obs] = stepped.app.observations
+    assert obs.capture_time_us == 200_000
+    assert obs.frames["scene"].shape == (2, 2, 3)
+    assert int(obs.frames["scene"][0, 0, 0]) == 3
+    assert int(obs.frames["wrist"][0, 0, 0]) == 6
+    assert stepped.app._input_buffers["scene"].available == 0
 
 
 async def test_the_observation_equals_the_streamed_one_for_the_same_capture() -> None:

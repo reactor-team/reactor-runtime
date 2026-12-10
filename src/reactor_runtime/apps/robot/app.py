@@ -818,7 +818,12 @@ class ReactorRobotApp(ReactorApp):
         newest frame, from the request or pushed since the last step, and the
         ``observe`` state stamped nearest the reference stamp. The
         observation has the same fields as a streamed one; ``repeated`` and
-        ``missing`` are always empty.
+        ``missing`` are always empty. With ``history`` above 1, every earlier
+        stamped frame the request carries joins each camera's window under its
+        own stamp, so a request with the frames since the previous one fills
+        the window with them; an earlier frame with no stamp is left out. The
+        ``joined`` answer gives a client the ``history`` and the period it
+        spaces those frames by.
 
         Returns:
             The :class:`Observation`. An override returns whatever its
@@ -877,9 +882,13 @@ class ReactorRobotApp(ReactorApp):
     def _requested_observation(self) -> Observation:
         """Build the observation of a stepped step from the frames and states its request left.
 
-        The capture is kept in :attr:`_requested` until the step is accepted,
-        except one a ``"wait"`` history window takes in and refuses, which is
-        committed at once.
+        Every frame a camera holds is read: the newest is the capture's, and
+        with ``history`` above 1 each earlier one stamped before it joins the
+        history window under its own stamp, so a request that carries the
+        frames since the previous one fills the window with them. An earlier
+        frame with no stamp is left out of the window. The capture is kept in
+        :attr:`_requested` until the step is accepted, except one a ``"wait"``
+        history window takes in and refuses, which is committed at once.
 
         Raises:
             ApplicationError: :data:`NO_OBSERVATION` with the cameras that hold
@@ -900,11 +909,13 @@ class ReactorRobotApp(ReactorApp):
                 "call in the request"
             )
         frames: dict[str, InputFrame] = {}
+        earlier: dict[str, list[InputFrame]] = {}
         for name, buffer in buffers.items():
-            read = buffer.try_read(1)
-            if read is None:
+            read = buffer.try_read(max(1, buffer.available))
+            if not read:
                 raise ApplicationError(f"{NO_OBSERVATION}: no frame on camera {name!r}")
-            frames[name] = read[0]
+            frames[name] = read[-1]
+            earlier[name] = read[:-1]
         now = time.monotonic()
         try:
             capture = requested_capture(
@@ -926,6 +937,16 @@ class ReactorRobotApp(ReactorApp):
         }
         observed_state: Mapping[str, Any] = capture.state.state
         if self._history is not None:
+            for name, older in earlier.items():
+                newest_us = capture.capture_time_us + capture.skew_us[name]
+                for frame in older:
+                    if frame.capture_time_us is not None and frame.capture_time_us < newest_us:
+                        self._history.push(name, frame.capture_time_us, frame.data)
+            # The states the request carried before its capture's fill the
+            # state track's window, as the earlier frames fill the cameras'.
+            for held in states:
+                if held.capture_time_us < capture.state.capture_time_us:
+                    self._history.push(STATE_TRACK, held.capture_time_us, held.state)
             parts: dict[str, _Received] = {
                 name: _Received(frame, now) for name, frame in capture.frames.items()
             }
@@ -1259,7 +1280,10 @@ class ReactorRobotApp(ReactorApp):
         """Give the sending connection *role* and answer it with ``joined``.
 
         The answer lists the commands the role may send, from
-        :meth:`command_roles`.
+        :meth:`command_roles`, and gives the class's ``history`` and its
+        period in microseconds, ``1 / fps`` rounded (``None`` on a class that
+        declares no ``fps``), so a stepped robot knows how many frames to send
+        with each request and how far apart.
 
         Raises:
             CommandError: ``unknown_role``, when the role is missing or not one
@@ -1274,7 +1298,13 @@ class ReactorRobotApp(ReactorApp):
             self._roles[client.id] = name
             self._status_to = client.id
         commands = [command for command, roles in self.command_roles().items() if name in roles]
-        return Joined(role=name, step=self.roles[name].step, commands=commands)
+        return Joined(
+            role=name,
+            step=self.roles[name].step,
+            commands=commands,
+            history=self.history,
+            period_us=self._period_us(),
+        )
 
     @event(
         name="clock_offset",
@@ -2212,11 +2242,17 @@ class ReactorRobotApp(ReactorApp):
         if pushed == "stale":
             logger.debug("stale stamp dropped", track=track)
 
+    def _period_us(self) -> int | None:
+        """Return ``1 / fps`` in whole microseconds, at least 1, or ``None`` with no ``fps``."""
+        if not _fps_is_author_pinned(type(self)):
+            return None
+        return max(1, round(1_000_000 / float(self.fps)))
+
     def _new_history(self) -> HistoryWindow | None:
         """Return an empty history window for the class's settings, or ``None`` without one."""
-        if self.history == 1:
+        period_us = self._period_us()
+        if self.history == 1 or period_us is None:
             return None
-        period_us = max(1, round(1_000_000 / float(self.fps)))
         deadline_ms = self.sync_deadline_ms or 0
         return HistoryWindow(
             (*self._cameras, STATE_TRACK),
