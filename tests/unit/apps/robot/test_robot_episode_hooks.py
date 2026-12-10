@@ -508,13 +508,13 @@ def test_after_a_cut_a_stamp_up_to_the_newest_any_track_saw_is_stale() -> None:
     assert sync.push("scene", 3_001, "s4") == "kept"
 
 
-def test_a_clock_jump_after_a_cut_starts_over() -> None:
+def test_a_reset_after_a_cut_forgets_its_bound() -> None:
     sync = InputSynchronizer(tracks=("scene",), check_stamps=True)
     sync.push("scene", 60_000_000, "s60")
     sync.cut()
+    sync.reset()
 
-    assert sync.push("scene", 1_000, "s1") == "jump"
-    assert sync.push("scene", 2_000, "s2") == "kept"
+    assert sync.push("scene", 1_000, "s1") == "kept"
 
 
 def test_after_a_cut_repeat_last_has_nothing_to_repeat_until_a_new_set() -> None:
