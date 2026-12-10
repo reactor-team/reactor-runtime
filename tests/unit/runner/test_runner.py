@@ -2770,7 +2770,7 @@ async def test_moderated_stop_ends_the_session_as_moderated(
     events = _record_reactor_events(started_runner, monkeypatch)
     started_runner.start_session({})
     started_runner.stop_session(moderated=True)
-    await asyncio.sleep(0.01)
+    await _until_ready(started_runner)
     ended = [e for e in events if isinstance(e, SessionEnded)]
     assert len(ended) == 1
     assert ended[0].reason is EndReason.MODERATED
@@ -2854,7 +2854,7 @@ async def test_reasoned_stop_ends_the_session_as_stopped(
     events = _record_reactor_events(started_runner, monkeypatch)
     started_runner.start_session({})
     started_runner.stop_session(reason="deployment")
-    await asyncio.sleep(0.01)
+    await _until_ready(started_runner)
     ended = [e for e in events if isinstance(e, SessionEnded)]
     assert len(ended) == 1
     assert ended[0].reason is EndReason.STOPPED
