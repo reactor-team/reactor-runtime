@@ -17,6 +17,10 @@ raises :class:`CaptureRefused` with a reason the client reads::
         now_us=runtime_now,
     )
     capture.skew_us  # {"scene": 0, "wrist": 2000, "state": -1000}
+
+Before the step runs, :class:`StepViews` emits the request's frames on their
+cameras' views, so a client watching a view sees what the policy is about to
+act on.
 """
 
 from __future__ import annotations
@@ -24,8 +28,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from reactor_runtime.apps.robot.loop import EmitView
 from reactor_runtime.apps.robot.observe import StampedState
+from reactor_runtime.apps.robot.views import ViewPacing, view_output
 from reactor_runtime.core.values import InputFrame
+from reactor_runtime.interface.tracks import Output
+from reactor_runtime.log import get_logger
+
+logger = get_logger(__name__)
 
 STATE_TRACK = "state"
 """The name the robot state takes among the tracks of a capture."""
@@ -141,3 +151,78 @@ def requested_capture(
         state=state,
         skew_us=skew_us,
     )
+
+
+class StepViews:
+    """Emit the frames of each step request on their cameras' views, before the step runs.
+
+    :meth:`emit` emits every frame the request carries for a camera with a
+    view, in the request's order, and returns once each emit has, so the
+    frames are on their views before ``process_input()`` and ``generate()``
+    see the request; a request whose capture is then refused has shown its
+    frames all the same, as a streamed camera's reader shows every frame it
+    reads. Each frame plays at its camera's frame interval, as
+    :class:`~reactor_runtime.apps.robot.views.ViewPacing` measures it across
+    requests, the way the streamed views are paced.
+
+    Only the frames a request carries are emitted. Frames a client pushes
+    between requests, outside any request, as a client that pushes with
+    ``Track.push_frame`` before its ``step`` does, are written to the input
+    buffers and may join the next observation, but no view shows them. The
+    robot SDK sends every frame of a capture inside its request.
+
+    An emit that raises loses that frame and never refuses the step: the first
+    failure of a view is logged as a warning, later ones at debug.
+
+    Args:
+        views: The output class of each camera's view, by camera name. Frames
+            of any other track are ignored.
+        emit: Emits one view frame with its camera's frame interval; each
+            frame carries its capture stamp in its frame metadata.
+    """
+
+    def __init__(
+        self,
+        views: Mapping[str, type[Output]],
+        emit: EmitView,
+    ) -> None:
+        """Create an emitter that has paced no frame yet."""
+        self._views = dict(views)
+        self._emit = emit
+        self._pacing = ViewPacing()
+        self._failed: set[str] = set()
+
+    async def emit(self, frames: Mapping[str, Sequence[InputFrame]], arrived_at: float) -> None:
+        """Emit *frames* on their cameras' views, each camera's in order.
+
+        Args:
+            frames: The frames of one request, by track name, oldest first.
+            arrived_at: When the request reached the runtime, in seconds on
+                the monotonic clock, for the interval of an unstamped frame.
+        """
+        for camera, camera_frames in frames.items():
+            view = self._views.get(camera)
+            if view is None:
+                continue
+            for frame in camera_frames:
+                interval = self._pacing.interval_s(camera, frame.capture_time_us, arrived_at)
+                try:
+                    await self._emit(
+                        view_output(view, camera, frame.data, frame.capture_time_us), interval
+                    )
+                except Exception:
+                    first = camera not in self._failed
+                    self._failed.add(camera)
+                    (logger.warning if first else logger.debug)(
+                        "view frame not emitted", camera=camera, exc_info=True
+                    )
+
+    def reset(self) -> None:
+        """Forget the frames paced so far and the views that failed, as a new session starts.
+
+        Each camera's next frame plays at the model's fps, and a view's first
+        failure after the reset is logged as a warning again, as a streamed
+        session's first one is.
+        """
+        self._pacing.reset()
+        self._failed.clear()
