@@ -56,7 +56,8 @@ DESCRIPTION = (
     "acknowledged, a malformed one, which must be refused with invalid_command, and "
     "asks for get_robot_status, which must be answered with robot_status. The model runs "
     "its policy only inside an episode, so the client starts one with start_episode, which "
-    "must be acknowledged, and starts it again, which must be refused with episode_running; "
+    "must be answered with the episode_started of the episode, and starts it again, which "
+    "must be refused with episode_running; "
     "every connection must hear episode_started before the episode's first actions, and "
     "every actions message must name that episode and its step in it; "
     "it leaves without ending it, so its leaving must end it. The model runs with trigger "
@@ -85,7 +86,7 @@ class ObserveClient(V1Client):
     ``unknown_role``. After joining it reports a clock offset, owed an
     acknowledgement, and a malformed one, owed ``invalid_command``, and
     asks for ``get_robot_status``, owed a ``robot_status``. It then starts an
-    episode, owed an acknowledgement, and starts it again, owed
+    episode, owed its ``episode_started`` as the reply, and starts it again, owed
     ``episode_running``, and leaves without ending it. The episode it started
     is owed an ``episode_started`` notice before any ``actions`` message, and
     every ``actions`` message must name that episode's ``episode_id`` and
@@ -144,7 +145,8 @@ class ObserveClient(V1Client):
             self._send_command(CLOCK_OFFSET, "offset-refused", {"offset_us": "soon"})
             self._send_command(GET_ROBOT_STATUS, "status", {})
             with self._lock:
-                self._pending["episode"] = (START_EPISODE, frozenset({None}))
+                # Answered with the episode_started of the episode it started.
+                self._pending["episode"] = (START_EPISODE, frozenset({"message"}))
                 self._pending["episode-refused"] = (START_EPISODE, frozenset())
                 self._refusals["episode-refused"] = EPISODE_RUNNING
             self._send_command(START_EPISODE, "episode", {})
@@ -262,6 +264,17 @@ class ObserveClient(V1Client):
                         f"{message.message.type}, not robot_status"
                     )
                     return
+            if (
+                request_id == "episode"
+                and payload == "message"
+                and message.message.type != "episode_started"
+            ):
+                self._pending.pop(request_id, None)
+                self._failed.append(
+                    f"start_episode ({request_id}): answered with "
+                    f"{message.message.type}, not episode_started"
+                )
+                return
         super()._answered(request_id, payload, message)
 
 
