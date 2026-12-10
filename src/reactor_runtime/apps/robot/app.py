@@ -1608,9 +1608,9 @@ class ReactorRobotApp(ReactorApp):
         connections per role, the cameras refused, whether the robot's clock
         offset is known, whether the policy is on and the episode phase and
         id. Counts that move with every step go out once a second instead. A
-        connection arriving sends
-        nothing: it has not settled the wire format its messages take yet,
-        so the status reaches it with its ``join`` or the next beat.
+        connection arriving sends nothing: it has not settled the wire format
+        its messages take yet, so the status reaches it with its ``join`` or
+        the next beat.
         """
         status = self._status()
         if _status_key(status) == self._status_key:
