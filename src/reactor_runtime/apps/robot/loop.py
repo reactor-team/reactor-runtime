@@ -177,24 +177,32 @@ class ViewEmitter:
             frames.append((camera, frame))
         return frames
 
-    def _period(self) -> float | None:
-        """Return the tick period: the shortest frame interval of the cameras sending.
+    def _tick_timing(self) -> tuple[float | None, bool]:
+        """Return the tick period, and whether the queued frames go at once.
 
-        A camera is sending while it sent a frame within
-        :data:`MAX_VIEW_INTERVAL_S`; one with a frame queued and no interval
-        measured yet, as at its first frames, makes the period ``None``, so
-        its frames go at once rather than at a slower camera's pace.
+        The period is the shortest frame interval of the cameras sending, a
+        camera sending while it sent a frame within
+        :data:`MAX_VIEW_INTERVAL_S`; ``None`` when no camera is, and the
+        chunk then plays at the model's ``fps``. It is also the chunk's
+        playout interval, so a frame that goes at once keeps the fast
+        cameras' rate.
+
+        The frames go at once when a camera with a frame queued never had an
+        interval measured, as at its first frames or for a camera slower than
+        one frame per :data:`MAX_VIEW_INTERVAL_S`: its frames do not wait for
+        a faster camera's pace. A camera whose interval was measured but went
+        stale neither sends the frames at once nor counts in the period.
         """
         now = time.monotonic()
         intervals: list[float] = []
+        emit_now = False
         for camera, pending in self._pending.items():
             cadence = self._cadence.get(camera)
-            sending = cadence is not None and now - cadence[1] <= MAX_VIEW_INTERVAL_S
-            if pending and not sending:
-                return None
-            if cadence is not None and sending:
+            if cadence is None:
+                emit_now = emit_now or bool(pending)
+            elif now - cadence[1] <= MAX_VIEW_INTERVAL_S:
                 intervals.append(cadence[0])
-        return min(intervals) if intervals else None
+        return (min(intervals) if intervals else None), emit_now
 
     async def _run(self) -> None:
         """Emit a tick of the views' newest frames whenever one is queued, until cancelled."""
@@ -211,8 +219,8 @@ class ViewEmitter:
             # looked at again on every frame queued meanwhile: a faster camera
             # that starts sending shortens the wait.
             while True:
-                period = self._period()
-                if last_tick is None or period is None:
+                period, emit_now = self._tick_timing()
+                if last_tick is None or emit_now or period is None:
                     break
                 remaining = last_tick + period - time.monotonic()
                 if remaining <= 0:
