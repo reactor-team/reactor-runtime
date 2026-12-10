@@ -965,6 +965,11 @@ class ReactorRobotApp(ReactorApp):
         step leaves the previous one in place, unless its capture filled a
         ``"wait"`` history window, which uses it up.
 
+        As a streamed step does, a step that reaches ``max_episode_steps`` ends
+        its episode, and with step results on, the step result holds
+        ``step.json``, ``episode.json`` and, with ``save_observations``, what
+        the step observed.
+
         Once ``process_output()`` returned, a step whose ``generate()``
         returned :class:`Actions` is reported with the ``actions`` message's
         fields as its ``data``, which the requester reads in the step's
@@ -1024,6 +1029,19 @@ class ReactorRobotApp(ReactorApp):
                 outcome = self._generate(input)
                 returned = await self.process_output(outcome)
                 undelivered, message = await self._deliver_actions(outcome)
+                # As in a streamed step: the episode ends at its step limit,
+                # and the step result keeps what the step did.
+                if (
+                    self.max_episode_steps is not None
+                    and self._episodes.running
+                    and self._episodes.steps >= self.max_episode_steps
+                ):
+                    await self._finish_episode("max_episode_steps")
+                saved = (
+                    None
+                    if undelivered is not None or not self._step_results.enabled
+                    else self._saved_step(outcome, input, message)
+                )
             finally:
                 self._capture = None
                 self._requester = None
@@ -1046,6 +1064,11 @@ class ReactorRobotApp(ReactorApp):
                     step=message.step,
                 )
             report = replace(report, data=actions_data(message))
+        if self._step_results.enabled and report.error is None:
+            # The class's file names are its own, whether or not it built each one.
+            kept = {name: data for name, data in report.files.items() if name not in ROBOT_FILES}
+            generated = {} if saved is None else await self._step_files(saved)
+            report = replace(report, files={**kept, **generated})
         report, files = await self._take_returned_files(report)
         self._report_step(report, session, request=accepted, files=files)
 

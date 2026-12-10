@@ -22,9 +22,16 @@ import pytest
 
 from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
-from reactor_runtime.apps.robot.messages import ActionsFailed, ActionsMessage, actions_data
+from reactor_runtime.apps.robot.messages import (
+    ActionsFailed,
+    ActionsMessage,
+    EpisodeEnded,
+    actions_data,
+)
+from reactor_runtime.apps.robot.results import EPISODE_FILE, STEP_FILE
 from reactor_runtime.apps.robot.roles import ROBOT
 from reactor_runtime.apps.robot.stepped import send_to_others
+from reactor_runtime.core import StepResultsConfig
 from reactor_runtime.core.model import ClientConnected, SessionStarted
 from reactor_runtime.core.values import CompletedStep, ConnId, InputFrame, StepRefusal
 from reactor_runtime.interface.app.outcome import StepOutcome
@@ -80,6 +87,12 @@ class DataArm(ChunkArm):
         return StepCompleted(data={"mine": True})
 
 
+class LimitedArm(ChunkArm):
+    """Ends each episode at its second step."""
+
+    max_episode_steps = 2
+
+
 class ErrorArm(ChunkArm):
     """A process_output() that reports an error for a step whose actions went out."""
 
@@ -91,7 +104,7 @@ class ErrorArm(ChunkArm):
 def _seed_registries(
     isolate_interface_registries: None, register_model: Callable[[type], None]
 ) -> None:
-    for cls in (ChunkArm, FlakyArm, UnserializableArm, DataArm, ErrorArm):
+    for cls in (ChunkArm, FlakyArm, UnserializableArm, DataArm, ErrorArm, LimitedArm):
         register_model(cls)
 
 
@@ -349,3 +362,40 @@ def test_send_to_others_skips_the_requester() -> None:
     send_to_others(None, [OPERATOR], ARM, message)
 
     assert sent == [(OPERATOR, message, None), (VIEWER, message, None)]
+
+
+async def test_a_stepped_episode_ends_at_max_episode_steps() -> None:
+    harness = await _stepped(LimitedArm())
+    try:
+        for n in range(3):
+            harness.step(f"r{n}", 50_000 + n * 10_000, n)
+            await harness.settle()
+    finally:
+        await harness.stop()
+
+    assert harness.refusals == []
+    [ended] = [m for m in harness.broadcast if isinstance(m, EpisodeEnded)]
+    assert (ended.episode_id, ended.reason, ended.steps) == (1, "max_episode_steps", 2)
+    # The implicit mode starts the next episode on the next step.
+    assert [_data(step)["episode_id"] for step in harness.steps] == [1, 1, 2]
+
+
+async def test_a_stepped_step_result_keeps_its_step_and_episode_files() -> None:
+    app = ChunkArm()
+    harness = Stepped(app)
+    app._bind_step_results(StepResultsConfig(enabled=True))
+    await harness.start()
+    try:
+        harness.step("r1", 50_000, 7)
+        await harness.settle()
+    finally:
+        await harness.stop()
+
+    [step] = harness.steps
+    assert {STEP_FILE, EPISODE_FILE} <= set(step.files)
+    record, episode = step.files[STEP_FILE], step.files[EPISODE_FILE]
+    assert isinstance(record, bytes)
+    assert isinstance(episode, bytes)
+    fields = json.loads(record)
+    assert (fields["step"], fields["capture_time_us"], fields["episode_id"]) == (0, 50_000, 1)
+    assert json.loads(episode)["episode_id"] == 1
