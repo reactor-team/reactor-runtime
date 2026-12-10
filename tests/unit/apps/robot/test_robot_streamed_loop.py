@@ -24,6 +24,7 @@ from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
 from reactor_runtime.apps.robot import app as robot_app
 from reactor_runtime.apps.robot.app import NO_OBSERVATION
 from reactor_runtime.apps.robot.loop import PolicyPacer
+from reactor_runtime.apps.robot.roles import ROBOT
 from reactor_runtime.core.model import (
     ClientConnected,
     ClientDisconnected,
@@ -452,6 +453,7 @@ async def test_a_streamed_observe_reaches_the_synchronizer_while_generate_runs()
     app._inbound_q = queue
     inbound = asyncio.create_task(app._inbound_loop())
     await _go_live(app)
+    app._roles[CONN] = ROBOT
     try:
         async with _running(app):
             _capture(app, 0)

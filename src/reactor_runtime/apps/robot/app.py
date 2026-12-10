@@ -396,6 +396,7 @@ class ReactorRobotApp(ReactorApp):
             await self._run_command(envelope)
         finally:
             self._report_command_timing(envelope, session, taken, taken, time.monotonic())
+
     @event(name="join", description="Take a role in the session.")
     def _join(
         self,
