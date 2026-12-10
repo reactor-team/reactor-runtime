@@ -327,15 +327,16 @@ Each names the public symbol whose docstring states it.
 - **Every input track takes streams.** A client can push a run of frames with
   a start and an end, such as one utterance, in a streamed session or a
   stepped one; the model reads it frame by frame, tagged with its stream id,
-  and an empty frame ends it
-  (`reactor_runtime.runner.pushed_streams.PushedStreams`). A stream's frames
-  are raw, never encoded.
+  and an empty frame ends it (`TrackFrames.stream_id` in the wire protocol,
+  `proto/reactor_wire/v1/step.proto`). A stream's frames are raw, never
+  encoded. This interface is experimental and may change in a minor release.
 - **A class can bring its own LiveKit block.** Its `manifest` class attribute
   holds the `livekit` block of `reactor.yaml` that describes the model, and
   the manifest's own block adds to it (`reactor_runtime.ReactorApp.manifest`).
 - **A talking avatar is a `reactor_runtime.apps.avatar.ReactorAvatarApp`.** It
   declares `fps` and `chunk_frames` and writes `generate()`; the class runs
-  the rest (`skills/avatar-app`).
+  the rest (`skills/avatar-app`). This interface is experimental and may
+  change in a minor release.
 - **Session hooks, not connection hooks, for per-session work.**
   `reactor_runtime.session_started` and `reactor_runtime.session_ended` fire
   once per session; `reactor_runtime.disconnected` does not fire when the
