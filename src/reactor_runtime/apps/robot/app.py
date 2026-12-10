@@ -17,14 +17,20 @@ import numpy as np
 from reactor_runtime.apps.robot.episodes import (
     EPISODE_MODES,
     EPISODE_RUNNING,
+    INVALID_EPISODE,
     NO_EPISODE,
     NOT_IN_EPISODE,
+    RESULTS,
     Episode,
     EpisodeEndReason,
     EpisodeLifecycle,
     EpisodeMode,
     EpisodePhase,
+    EpisodeResult,
     episode_hooks,
+    episode_seed,
+    parse_episode_start,
+    thaw_json,
 )
 from reactor_runtime.apps.robot.executed import (
     INVALID_EXECUTED,
@@ -300,7 +306,9 @@ class ReactorRobotApp(ReactorApp):
     ``actions``, which the ``start_episode`` that started it also gets as its
     reply, and ``episode_ended``
     (:class:`~reactor_runtime.apps.robot.messages.EpisodeEnded`) once the
-    ``episode_ended`` hook returned, with what ended it as its ``reason``,
+    ``episode_ended`` hook returned, with how it turned out as its
+    ``result`` (``success``, ``failure`` or ``aborted``), what ended it as
+    its ``reason`` unless it succeeded, the ``detail`` ``end_episode`` gave,
     the steps it ran and how long it lasted. Each observation names its
     episode in :attr:`Observation.episode`, and each ``actions`` names it
     in ``episode_id``, with the step's number in it as ``episode_step``.
@@ -328,8 +336,8 @@ class ReactorRobotApp(ReactorApp):
             when the class is defined.
         max_episode_steps: How many steps of the streamed policy loop an
             episode runs at most. Once the episode's step of that number has
-            run and its actions have gone out, the episode ends with the
-            reason ``max_episode_steps``: in ``"explicit"`` mode the policy
+            run and its actions have gone out, the episode ends as
+            ``aborted``, ended by ``max_episode_steps``: in ``"explicit"`` mode the policy
             waits for the next ``start_episode``, in ``"implicit"`` mode the
             next observation starts the next episode. Defaults to ``None``,
             no limit. A value that is neither ``None`` nor an ``int`` of at
@@ -788,16 +796,18 @@ class ReactorRobotApp(ReactorApp):
             capture_time_us=taken.capture_time_us,
             received_at=min(part.at for name, part in parts.items() if name not in taken.repeated),
         )
+        episode = self._step_episode()
         return Observation(
             step=self._policy_steps,
             capture_time_us=taken.capture_time_us,
             frames=observed_frames,
             state=observed_state,
+            task=None if episode is None else episode.task,
             skew_us={name: taken.skew_us[name] for name in frames},
             repeated=taken.repeated,
             missing=taken.missing,
             executed_rows=self._reports.take_rows(),
-            episode=self._step_episode(),
+            episode=episode,
         )
 
     async def process_output(self, outcome: StepOutcome, /) -> Output | StepCompleted | None:
@@ -1037,39 +1047,90 @@ class ReactorRobotApp(ReactorApp):
         return self._status()
 
     @event(name="start_episode", description="Start an episode: the policy runs until it ends.")
-    async def _start_episode(self) -> EpisodeStarted:
-        """Start an episode from ``idle`` or ``ended``, and answer with its ``episode_started``.
+    async def _start_episode(
+        self,
+        task: Any = InputField(
+            default=None,
+            description="The task the policy is asked to perform in the episode, if any.",
+        ),
+        seed: Any = InputField(
+            default=None,
+            description="An integer seed for the episode, if any.",
+        ),
+        metadata: Any = InputField(
+            default=None,
+            description="A JSON object kept with the episode, if any.",
+        ),
+    ) -> EpisodeStarted:
+        """Start an episode from ``idle`` or ``ended``, with its task, seed and metadata.
 
-        The sender gets the episode it started as the command's reply, the
-        same ``episode_started`` every connection gets, so it never takes the
-        start of an episode another client began for its own.
+        The episode keeps them on its :class:`Episode`, and its task is the
+        ``task`` of every observation in it. The sender gets the episode it
+        started as the command's reply, the same ``episode_started`` every
+        connection gets, so it never takes the start of an episode another
+        client began for its own.
 
         Raises:
-            CommandError: ``episode_running``, while an episode is running. It
-                goes on.
+            CommandError: ``invalid_episode``, when a field is malformed, and
+                ``episode_running``, while an episode is running. Either
+                changes nothing.
         """
+        reason = parse_episode_start(task, seed, metadata)
+        if reason is not None:
+            raise CommandError(INVALID_EPISODE, f"start_episode: {reason}")
         if self._episodes.running:
             raise CommandError(
                 EPISODE_RUNNING,
                 "an episode is already running; end it with end_episode or reset first",
             )
-        return await self._begin_episode(by="start_episode", cut=True)
+        return await self._begin_episode(
+            by="start_episode",
+            cut=True,
+            task=task,
+            seed=None if seed is None else episode_seed(seed),
+            metadata=metadata,
+        )
 
     @event(name="end_episode", description="End the running episode: the policy stops.")
-    async def _end_episode(self) -> None:
-        """End the running episode; the session is ``ended`` until the next one starts.
+    async def _end_episode(
+        self,
+        result: Any = InputField(
+            default=None,
+            description="How the episode turned out: success, failure or aborted (the default).",
+        ),
+        detail: Any = InputField(
+            default=None,
+            description="Free text about the result, for a person to read, if any.",
+        ),
+    ) -> None:
+        """End the running episode with its result; the session is ``ended`` until the next one.
+
+        A ``result`` left out is ``aborted``. Unless the result is
+        ``success``, the episode's reason is ``end_episode``.
 
         The wait for the robot's ``executed`` report and the rows it reported
         end with the episode, so the next one starts owing none.
 
         Raises:
-            CommandError: ``no_episode``, while no episode is running.
+            CommandError: ``invalid_episode``, when ``result`` is not one of
+                :data:`~reactor_runtime.apps.robot.episodes.RESULTS` or
+                ``detail`` is not a string, and ``no_episode``, while no
+                episode is running. Either changes nothing.
         """
+        if result is not None and result not in RESULTS:
+            raise CommandError(
+                INVALID_EPISODE,
+                f"end_episode: result must be one of {', '.join(RESULTS)}; got {result!r}",
+            )
+        if detail is not None and not isinstance(detail, str):
+            raise CommandError(
+                INVALID_EPISODE, f"end_episode: detail must be a string; got {detail!r}"
+            )
         if not self._episodes.running:
             raise CommandError(
                 NO_EPISODE, f"no episode is running; the session is {self._episodes.phase}"
             )
-        await self._finish_episode("end_episode")
+        await self._finish_episode("end_episode", result=result or "aborted", detail=detail)
 
     @event(
         name="reset",
@@ -1103,7 +1164,7 @@ class ReactorRobotApp(ReactorApp):
         running, the one the step starts.
         """
         if self._episodes.running:
-            return Episode(self._episodes.started)
+            return self._episodes.current
         if self.episodes == "implicit":
             return Episode(self._episodes.started + 1)
         return None
@@ -1314,7 +1375,15 @@ class ReactorRobotApp(ReactorApp):
             await self._finish_episode("session_ended")
         self._policy_on.set()
 
-    async def _begin_episode(self, *, by: str, cut: bool) -> EpisodeStarted:
+    async def _begin_episode(
+        self,
+        *,
+        by: str,
+        cut: bool,
+        task: str | None = None,
+        seed: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> EpisodeStarted:
         """Start an episode, run the ``episode_started`` hook and tell every client.
 
         Returns the ``episode_started`` sent. The caller holds the step lock.
@@ -1326,37 +1395,54 @@ class ReactorRobotApp(ReactorApp):
         """
         if cut:
             self._cut_inputs()
-        self._episodes.start()
-        index = self._episodes.started
-        logger.info("episode started", episode=index, by=by)
+        self._episodes.start(task=task, seed=seed, metadata=metadata)
+        episode = self._episodes.current
+        assert episode is not None
+        logger.info("episode started", episode=episode.index, by=by, task=task, seed=seed)
         await self._call_hook(
-            self.__robot_episode_hooks__.get("episode_started"), None, episode=Episode(index)
+            self.__robot_episode_hooks__.get("episode_started"), None, episode=episode
         )
-        started = EpisodeStarted(episode_id=index)
+        started = EpisodeStarted(
+            episode_id=episode.index,
+            task=episode.task,
+            seed=episode.seed,
+            metadata=thaw_json(episode.metadata),
+        )
         await self.send(started)
         self._status_if_changed()
         return started
 
-    async def _finish_episode(self, by: EpisodeEndReason) -> None:
+    async def _finish_episode(
+        self,
+        by: EpisodeEndReason,
+        *,
+        result: EpisodeResult = "aborted",
+        detail: str | None = None,
+    ) -> None:
         """End the running episode, drop its inputs, run ``episode_ended`` and tell every client.
 
-        The caller holds the step lock and has checked that an episode runs.
-        The ``executed`` wait and rows of the episode are dropped with it.
+        The episode ends with *result*, ``aborted`` unless ``end_episode``
+        declared another, and *detail*; *by* what is its reason unless the
+        result is ``success``. The caller holds the
+        step lock and has checked that an episode runs. The ``executed`` wait
+        and rows of the episode are dropped with it.
         """
-        self._episodes.end(by)
+        self._episodes.end(by, result=result, detail=detail)
         self._reports.reset()
         self._cut_inputs()
         index = self._episodes.started
-        logger.info("episode ended", episode=index, by=by)
+        logger.info("episode ended", episode=index, by=by, result=result)
         await self._call_hook(
             self.__robot_episode_hooks__.get("episode_ended"),
             None,
-            episode=Episode(index, reason=by),
+            episode=self._episodes.current,
         )
         await self.send(
             EpisodeEnded(
                 episode_id=index,
-                reason=by,
+                result=result,
+                reason=self._episodes.reason,
+                detail=detail,
                 steps=self._episodes.steps,
                 duration_ms=self._episodes.duration_ms,
             )
@@ -1662,15 +1748,21 @@ class ReactorRobotApp(ReactorApp):
         )
         files: dict[str, bytes] = {}
         _encode_into(files, STEP_FILE, record, capture.step)
-        if self._episodes.started == capture.episode:
+        episode = self._episodes.current
+        if episode is not None and episode.index == capture.episode:
             _encode_into(
                 files,
                 EPISODE_FILE,
                 episode_record(
                     episode_id=capture.episode,
+                    task=episode.task,
+                    seed=episode.seed,
+                    metadata=thaw_json(episode.metadata),
                     steps=self._episodes.steps,
                     duration_ms=self._episodes.duration_ms,
-                    reason=None if self._episodes.running else self._episodes.reason,
+                    result=episode.result,
+                    reason=episode.reason,
+                    detail=episode.detail,
                 ),
                 capture.step,
             )

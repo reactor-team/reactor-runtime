@@ -218,9 +218,9 @@ async def test_start_and_end_episode_run_the_hooks_with_the_episode() -> None:
 
     assert app.heard == [
         ("started", Episode(1)),
-        ("ended", Episode(1, reason="end_episode")),
+        ("ended", Episode(1, reason="end_episode", result="aborted")),
         ("started", Episode(2)),
-        ("ended", Episode(2, reason="reset")),
+        ("ended", Episode(2, reason="reset", result="aborted")),
     ]
     assert app.episode_phase() == "idle"
 
@@ -244,7 +244,7 @@ async def test_the_robot_leaving_runs_episode_ended() -> None:
 
     await app._dispatch_reactor_event(ClientDisconnected(ARM, 1))
 
-    assert app.heard[-1] == ("ended", Episode(1, reason="robot_left"))
+    assert app.heard[-1] == ("ended", Episode(1, reason="robot_left", result="aborted"))
 
 
 async def test_the_session_ending_runs_episode_ended_before_session_ended() -> None:
@@ -255,7 +255,7 @@ async def test_the_session_ending_runs_episode_ended_before_session_ended() -> N
     await app._dispatch_reactor_event(SessionEnded("s", EndReason.STOPPED))
 
     assert [kind for kind, _ in app.heard] == ["started", "ended", "session_ended"]
-    assert app.heard[1] == ("ended", Episode(1, reason="session_ended"))
+    assert app.heard[1] == ("ended", Episode(1, reason="session_ended", result="aborted"))
 
 
 class SlowEndPolicy(ImplicitHookedPolicy):
@@ -317,7 +317,7 @@ async def test_no_step_runs_after_the_session_ending_ends_the_last_episode() -> 
 
     kinds = [kind for kind, _ in app.heard]
     assert kinds == ["started", "ended", "session_ended"]
-    assert app.heard[1] == ("ended", Episode(1, reason="session_ended"))
+    assert app.heard[1] == ("ended", Episode(1, reason="session_ended", result="aborted"))
     assert app.actions == app.actions_at_end
 
 

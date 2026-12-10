@@ -18,9 +18,11 @@ it, so a robot can drop a chunk that does not belong to the episode it is in::
 to every connection. The client whose ``start_episode`` started an episode
 also gets its ``episode_started`` as the command's reply::
 
-    {"type": "episode_started", "data": {"episode_id": 2}}
-    {"type": "episode_ended", "data": {"episode_id": 2, "reason": "end_episode",
-     "steps": 41, "duration_ms": 2050.4}}
+    {"type": "episode_started", "data": {"episode_id": 2, "task": "pick the cube",
+     "seed": 7, "metadata": {}}}
+    {"type": "episode_ended", "data": {"episode_id": 2, "result": "failure",
+     "reason": "end_episode", "detail": "dropped the cube", "steps": 41,
+     "duration_ms": 2050.4}}
 
 ``frames_refused`` says a camera's frames are being dropped and why::
 
@@ -134,6 +136,13 @@ class EpisodeStarted(ModelMessage):
     episode_id: int = MessageField(
         description="The episode that started, numbered from 1 in the session."
     )
+    task: str | None = MessageField(
+        description="The task start_episode gave, or null when it gave none."
+    )
+    seed: int | None = MessageField(description="The seed start_episode gave, or null.")
+    metadata: dict[str, Any] = MessageField(
+        description="The metadata start_episode gave; empty when it gave none."
+    )
 
 
 class EpisodeEnded(ModelMessage):
@@ -144,12 +153,22 @@ class EpisodeEnded(ModelMessage):
     """
 
     episode_id: int = MessageField(description="The episode that ended.")
-    reason: str = MessageField(
+    result: str = MessageField(
         description=(
-            "What ended it: end_episode, reset, robot_left (the robot left the session), "
-            "session_ended, or max_episode_steps (the policy ran the class's most steps "
-            "in it)."
+            "How it turned out: success or failure, as end_episode declared, or aborted, "
+            "for an end_episode that declared none and every other end."
         )
+    )
+    reason: str | None = MessageField(
+        description=(
+            "What ended it, when the result is not success: end_episode, reset, robot_left "
+            "(the robot left the session), session_ended, or max_episode_steps (the policy "
+            "ran the class's most steps in it); null on success."
+        )
+    )
+    detail: str | None = MessageField(
+        description="The free text end_episode gave with the result; null when it gave none "
+        "or something else ended the episode."
     )
     steps: int = MessageField(description="How many steps the policy ran in the episode.")
     duration_ms: float = MessageField(
