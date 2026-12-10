@@ -98,7 +98,9 @@ def test_a_subclass_cannot_declare_its_own_observe() -> None:
 def test_a_subclass_cannot_override_observe_under_its_method_name() -> None:
     from reactor_runtime import event
 
-    with pytest.raises(TypeError, match="rebinds the observe command"):
+    # The runtime refuses any class outside it that replaces one of its
+    # private names, the observe handler's included.
+    with pytest.raises(TypeError, match=r"replaces ReactorRobotApp\._observe"):
 
         class Overriding(ReactorRobotApp):
             @event(name="observe")
