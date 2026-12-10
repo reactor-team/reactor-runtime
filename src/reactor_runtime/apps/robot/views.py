@@ -8,6 +8,9 @@ video output named after it, ``<camera>_view``::
 
 To a client a view is an ordinary output: it is in the contract and the
 schema like any other track, and a client resumes it to watch it.
+
+Each view plays out at its camera's own rate, as :class:`ViewPacing`
+measures it from the interval between the camera's frames.
 """
 
 from __future__ import annotations
@@ -21,6 +24,9 @@ from reactor_runtime.interface.tracks import OUTPUT_REGISTRY, Output, Video
 VIEW_SUFFIX = "_view"
 """What a camera's name ends with to name its view."""
 
+MAX_VIEW_INTERVAL_S = 1.0
+"""The longest interval between two frames of a camera that sets its view's rate, in seconds."""
+
 _VIEW_MARK = "__robot_view__"
 """Set on each generated view class, so a class redefined later may replace its own views."""
 
@@ -28,6 +34,63 @@ _VIEW_MARK = "__robot_view__"
 def view_name(camera: str) -> str:
     """Return the name of the output that carries *camera*'s view."""
     return f"{camera}{VIEW_SUFFIX}"
+
+
+def view_output(view: type[Output], camera: str, frame: Any) -> Output:
+    """Return *frame* of *camera* as an instance of its view's output class.
+
+    Args:
+        view: The view's output class, as :func:`declare_views` returned it.
+        camera: The camera the frame came from.
+        frame: The frame, an ``(H, W, 3)`` ``uint8`` RGB array.
+    """
+    return view(**{view_name(camera): frame})
+
+
+class ViewPacing:
+    """Measure the interval between each camera's frames, the period its view plays out at.
+
+    The interval of a frame is its capture stamp minus the capture stamp of
+    the camera's previous frame, so the view plays at the rate the robot
+    captured at, whatever jitter the network added on the way; when either
+    frame has no stamp, it is the time between their arrivals instead. The
+    first frame of a camera has no interval, nor does one whose interval is
+    not above zero or is above :data:`MAX_VIEW_INTERVAL_S`, as after a pause
+    or when a robot with another clock connects; its view then plays at the
+    model's ``fps``.
+    """
+
+    def __init__(self) -> None:
+        """Create a pacing that has seen no frame yet."""
+        self._last: dict[str, tuple[int | None, float]] = {}
+
+    def interval_s(
+        self, camera: str, capture_time_us: int | None, arrived_at: float
+    ) -> float | None:
+        """Note a frame of *camera*, and return its interval from the previous one.
+
+        Args:
+            camera: The camera the frame came from.
+            capture_time_us: The frame's capture stamp, or ``None`` for an
+                unstamped frame.
+            arrived_at: When the frame reached the runtime, in seconds on the
+                monotonic clock.
+
+        Returns:
+            The interval in seconds, or ``None`` when there is none to measure.
+        """
+        last = self._last.get(camera)
+        self._last[camera] = (capture_time_us, arrived_at)
+        if last is None:
+            return None
+        last_stamp, last_at = last
+        if capture_time_us is not None and last_stamp is not None:
+            interval = (capture_time_us - last_stamp) / 1_000_000
+        else:
+            interval = arrived_at - last_at
+        if not 0 < interval <= MAX_VIEW_INTERVAL_S:
+            return None
+        return interval
 
 
 def resolve_views(owner: str, cameras: tuple[str, ...], views: Any) -> tuple[str, ...]:
