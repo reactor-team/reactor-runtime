@@ -212,5 +212,11 @@ class StepViews:
                     )
 
     def reset(self) -> None:
-        """Forget the frames paced so far, so each camera's next frame plays at the model's fps."""
+        """Forget the frames paced so far and the views that failed, as a new session starts.
+
+        Each camera's next frame plays at the model's fps, and a view's first
+        failure after the reset is logged as a warning again, as a streamed
+        session's first one is.
+        """
         self._pacing.reset()
+        self._failed.clear()

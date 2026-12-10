@@ -18,6 +18,7 @@ import pytest
 
 from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Observation, ReactorRobotApp
+from reactor_runtime.apps.robot import stepped as stepped_module
 from reactor_runtime.apps.robot.roles import ROBOT
 from reactor_runtime.apps.robot.stepped import StepViews
 from reactor_runtime.core.model import ClientConnected, SessionStarted
@@ -209,3 +210,29 @@ async def test_a_failing_emit_loses_the_frame_and_keeps_the_others() -> None:
     )
 
     assert emitted == [("wrist_view", {"capture_time_us": 1_000}), ("wrist_view", None)]
+
+
+async def test_a_reset_logs_a_view_s_first_failure_as_a_warning_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    levels: list[str] = []
+
+    class Recorder:
+        def warning(self, *args: Any, **kwargs: Any) -> None:
+            levels.append("warning")
+
+        def debug(self, *args: Any, **kwargs: Any) -> None:
+            levels.append("debug")
+
+    monkeypatch.setattr(stepped_module, "logger", Recorder())
+
+    async def emit(output: Output, interval_s: float | None) -> None:
+        raise RuntimeError("encoder gone")
+
+    step_views = StepViews(ViewedArm.view_outputs(), emit)
+    await step_views.emit({"scene": [_frame(1_000)]}, arrived_at=0.0)
+    await step_views.emit({"scene": [_frame(2_000)]}, arrived_at=0.0)
+    step_views.reset()
+    await step_views.emit({"scene": [_frame(3_000)]}, arrived_at=0.0)
+
+    assert levels == ["warning", "debug", "warning"]
