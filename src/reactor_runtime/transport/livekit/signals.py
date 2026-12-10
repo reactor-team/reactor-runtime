@@ -1,4 +1,4 @@
-"""The room's own signals, connected to the model by the manifest's ``runtime.livekit`` block.
+"""The room's own signals, connected to the model by the model's LiveKit block.
 
 Beside the Reactor protocol, a room carries signals any participant can send:
 RPC calls, which wait for an answer, and data packets on a topic, which do
@@ -24,8 +24,9 @@ class RoomSignals:
     """Which room signals run which commands, and which messages call which methods.
 
     Args:
-        config: The manifest's ``runtime.livekit`` block, already checked
-            against the model.
+        config: The model's LiveKit block, the manifest's ``runtime.livekit``
+            laid over the one the model class brings, already checked against
+            the model.
     """
 
     def __init__(self, config: LiveKitConfig) -> None:

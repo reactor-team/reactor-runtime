@@ -45,6 +45,7 @@ from reactor_runtime.core import (
     HealthStatus,
     InputFrame,
     LiveKitBlockError,
+    LiveKitConfig,
     MediaChunk,
     MessageObserver,
     ReplyRoute,
@@ -70,7 +71,7 @@ from reactor_runtime.interface.internal.bridge import ModelBridge
 from reactor_runtime.interface.internal.reactor_core import CommandTimes, MediaOps
 from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.log import get_logger, set_session_id, set_state
-from reactor_runtime.manifest import check_livekit_block, import_model_class
+from reactor_runtime.manifest import check_livekit_block, import_model_class, resolve_livekit
 from reactor_runtime.message_gateway import InboundCommand, MessageGateway
 from reactor_runtime.metrics import (
     UNKNOWN_COMMAND,
@@ -289,6 +290,9 @@ class Runner(ServiceComponent, ConnectionSink):
                 serves them.
         """
         self._cfg = cfg
+        # The manifest's LiveKit block until the model class is imported, then
+        # that block laid over the ones the class and its bases bring.
+        self._livekit = cfg.livekit
         self._metrics = metrics or RuntimeMetrics(version=_server_version(), model=cfg.model_ref)
         self._sm = SessionStateMachine()
         # The log's state context starts at the machine's starting state, so the
@@ -437,7 +441,8 @@ class Runner(ServiceComponent, ConnectionSink):
         """Resolve and bring up the model, then declare the session ready.
 
         The ordering is deliberate: resolve the class, read its contract from
-        the class, check the manifest's ``runtime.livekit`` block against it,
+        the class, lay the manifest's ``runtime.livekit`` block over the ones
+        the class brings in its ``manifest`` and check the result against it,
         instantiate and load it, build the bridge and bind the outbound path
         before the model thread spins, spawn it, and only then send
         ``INITIALIZATION_SUCCESS`` so the session leaves ``CREATED``. The
@@ -474,21 +479,22 @@ class Runner(ServiceComponent, ConnectionSink):
         try:
             model_cls = import_model_class(self._cfg.model_ref)
             contract = ModelContract.of(model_cls)
+            livekit = resolve_livekit(model_cls, self._cfg.livekit)
         except Exception as error:
             load_failed(error)
             return
         try:
-            check_livekit_block(self._cfg.livekit, contract)
+            check_livekit_block(livekit, contract)
         except LiveKitBlockError as mismatch:
             # A manifest mistake, not a model that failed to load: reported on
             # its own and kept out of the load-failure count.
             logger.error(
-                "the manifest's runtime.livekit block does not match the model; "
-                "terminating the session",
+                "a LiveKit block does not match the model; terminating the session",
                 reason=str(mismatch),
             )
             self._fail_initialization(mismatch)
             return
+        self._livekit = livekit
         try:
             model = model_cls()
             await asyncio.to_thread(model.load, self._cfg.config_path)
@@ -1475,6 +1481,10 @@ class Runner(ServiceComponent, ConnectionSink):
     def session_epoch(self) -> int:
         """Return the number of the live session's epoch, which changes at every session start."""
         return self._offer_epochs.current
+
+    def livekit_config(self) -> LiveKitConfig:
+        """Return how a LiveKit room reaches the model: the manifest's block over the class's."""
+        return self._livekit
 
     def offer_admitted(self, conn_id: ConnId) -> None:
         """Stamp an admitted offer with the session it was admitted into.

@@ -304,16 +304,30 @@ class LiveKitRouter(TransportRouter):
     leave is awaited at shutdown (:meth:`settle`) and reported by
     :meth:`health` when the room stops answering.
 
+    Each room connection maps the room's own signals onto the model's
+    commands and messages as its LiveKit configuration says, read when the
+    connection opens.
+
     Args:
-        config: The manifest's ``runtime.livekit`` block, which maps the
-            room's own signals onto the model's commands and messages.
+        config: A fixed LiveKit configuration, for a router built on its own;
+            empty when omitted.
+        livekit_config: Returns the configuration when a room connection
+            opens, and wins over *config*. The runtime passes the runner's,
+            which lays the manifest's ``runtime.livekit`` block over the one
+            the model class brings once it imports the class.
     """
 
     protocol = TRANSPORT_NAME
     version = TRANSPORT_VERSION
 
-    def __init__(self, config: LiveKitConfig | None = None) -> None:
-        self._config = config or LiveKitConfig()
+    def __init__(
+        self,
+        config: LiveKitConfig | None = None,
+        *,
+        livekit_config: Callable[[], LiveKitConfig] | None = None,
+    ) -> None:
+        fixed = config or LiveKitConfig()
+        self._livekit_config = livekit_config or (lambda: fixed)
         self._room: RoomSession | None = None
         self._room_epoch = 0
         # Replaced room connections that have not left their room yet.
@@ -383,7 +397,7 @@ class LiveKitRouter(TransportRouter):
                         req.url,
                         req.token.get_secret_value(),
                         runner,
-                        self._config,
+                        self._livekit_config(),
                         on_answer=self._server_answered,
                         ice_servers=req.ice_servers or (),
                         ice_forwarder=req.ice_forwarder,

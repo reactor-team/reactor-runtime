@@ -11,9 +11,9 @@ import hashlib
 import json
 import os
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import httpx
 import numpy as np
@@ -217,10 +217,22 @@ def _moves(runner: Runner, event: SessionEvent) -> list[Transition]:
     return [e.transition for _, e in runner.events._history if e.transition.event is event]
 
 
+class MappedToneModel(ToneModel):
+    """The test model, mapping its byte streams in its class rather than in the manifest."""
+
+    manifest: ClassVar[Mapping[str, Any]] = {
+        "livekit": {"media_inputs": {"lk.audio_stream": "agent_audio"}}
+    }
+
+
 @pytest.fixture
-async def runner(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Runner]:
-    monkeypatch.setattr("reactor_runtime.runner.runner.import_model_class", lambda ref: ToneModel)
-    runner = Runner(RuntimeConfig(model_ref="tone:ToneModel", livekit=SIGNALS))
+async def runner(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> AsyncIterator[Runner]:
+    """The test model's runner, started; a test may name another model and its manifest block."""
+    model, livekit = getattr(request, "param", (ToneModel, SIGNALS))
+    monkeypatch.setattr("reactor_runtime.runner.runner.import_model_class", lambda ref: model)
+    runner = Runner(RuntimeConfig(model_ref=f"tone:{model.__name__}", livekit=livekit))
     await runner.start()
     try:
         yield runner
@@ -239,7 +251,9 @@ async def runner(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Runner]:
 async def http(runner: Runner) -> AsyncIterator[httpx.AsyncClient]:
     """The runtime's HTTP surface with the LiveKit routes, on the test's own loop."""
     metrics = RuntimeMetrics(version="0.0.0", model="tone:ToneModel")
-    app = build_app(runner, [LiveKitRouter(SIGNALS)], runner.health, metrics)
+    app = build_app(
+        runner, [LiveKitRouter(livekit_config=runner.livekit_config)], runner.health, metrics
+    )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://runtime") as client:
         yield client
@@ -888,6 +902,24 @@ async def test_a_byte_stream_reaches_the_input_track_sample_for_sample(
         assert heard["samples"] == speech.size
         assert heard["digest"] == hashlib.sha256(speech.tobytes()).hexdigest()
         assert heard["streams"] == [stream_id]
+        assert heard["ended"] == [stream_id]
+    finally:
+        await agent.leave()
+
+
+@pytest.mark.parametrize("runner", [(MappedToneModel, LiveKitConfig())], indirect=True)
+async def test_a_byte_stream_feeds_the_track_the_model_class_maps_it_to(
+    runner: Runner, http: httpx.AsyncClient, room_name: str
+) -> None:
+    await _joined(runner, http, room_name)
+    agent = await _client_in_session(runner, room_name, "agent")
+    try:
+        speech = np.arange(RATE // 2, dtype="<i2")
+
+        stream_id = await _stream(agent, speech.tobytes(), RATE, 1)
+        heard = await _heard_ended(agent, stream_id, "mapped")
+
+        assert heard["samples"] == speech.size
         assert heard["ended"] == [stream_id]
     finally:
         await agent.leave()
