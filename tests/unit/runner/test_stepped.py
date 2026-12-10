@@ -181,6 +181,7 @@ class Harness:
     metrics: FakeMetrics
     journal: list[tuple[SessionEvent, dict[str, Any]]]
     spawned: list[Coroutine[Any, Any, None]]
+    streamed: list[InboundPush]
 
 
 def _requests(
@@ -202,6 +203,7 @@ def _requests(
     metrics = FakeMetrics()
     journalled: list[tuple[SessionEvent, dict[str, Any]]] = []
     spawned: list[Coroutine[Any, Any, None]] = []
+    streamed: list[InboundPush] = []
 
     def journal(event: SessionEvent, /, **detail: Any) -> None:
         journalled.append((event, detail))
@@ -219,9 +221,16 @@ def _requests(
         command_label=lambda name: name,
         codec_for=protocol.select,
         spawn=spawned.append,
+        push_streams=streamed.append,
     )
     return Harness(
-        StepRequests(host, upload_wait=0.0), connections, bridge, metrics, journalled, spawned
+        StepRequests(host, upload_wait=0.0),
+        connections,
+        bridge,
+        metrics,
+        journalled,
+        spawned,
+        streamed,
     )
 
 
@@ -648,6 +657,46 @@ async def test_frames_pushed_outside_a_running_stepped_session_are_dropped_unans
 
     assert harness.bridge.pushed == []
     assert harness.connections.replies == []
+
+
+@pytest.mark.parametrize("generation", [Generation.STEPPED, Generation.STREAMED])
+async def test_stream_entries_go_to_the_streams_and_never_to_the_pushed_frames(
+    generation: Generation,
+) -> None:
+    harness = _requests(generation=generation)
+    push = _push(
+        step_pb2.TrackFrames(track="mic", stream_id="reply", frames=[_frame(1)]),
+        step_pb2.TrackFrames(track="webcam", frames=[_frame(2)]),
+    )
+
+    await harness.steps.submit_client_push(push)
+
+    assert harness.streamed == [push]
+    pushed = [list(media_input) for media_input, _ in harness.bridge.pushed]
+    assert pushed == ([["webcam"]] if generation is Generation.STEPPED else [])
+
+
+async def test_streams_pushed_outside_a_running_session_are_dropped() -> None:
+    harness = _requests(running=False)
+
+    await harness.steps.submit_client_push(
+        _push(step_pb2.TrackFrames(track="mic", stream_id="reply", frames=[_frame(1)]))
+    )
+
+    assert harness.streamed == []
+
+
+async def test_a_step_request_naming_a_stream_is_refused() -> None:
+    harness = _requests()
+    entry = step_pb2.TrackFrames(track="webcam", stream_id="clip", frames=[_frame(1)])
+
+    await harness.steps.submit_client_step(_step(media_input=[entry]))
+
+    [reply] = harness.connections.replies
+    assert reply.step_result.failure_code == step_pb2.STEP_FAILURE_CODE_REFUSED
+    assert reply.step_result.entry == "media_input[0]"
+    assert "PushFrames" in reply.step_result.error
+    assert harness.bridge.log == []
 
 
 async def test_pushes_keep_their_place_among_steps_and_commands_that_wait() -> None:

@@ -240,8 +240,7 @@ def test_closing_ends_every_open_stream_once() -> None:
 @pytest.mark.parametrize(
     ("track", "attributes", "held_by", "reason"),
     [
-        ("no_such_track", {}, None, "is not an audio input track"),
-        ("camera", {}, None, "is not an audio input track"),
+        ("no_such_track", {}, None, "is not an input track"),
         ("agent_audio", {"sample_rate": "1000"}, None, "out of range"),
         ("agent_audio", {"num_channels": "two"}, None, "out of range"),
         ("agent_audio", {}, BOB, "another client holds"),
@@ -340,3 +339,67 @@ def test_a_second_stream_with_an_id_its_sender_has_open_is_refused() -> None:
     assert "already open" in refused
     inputs.end(ALICE, "reply")
     assert sink.metadata() == [{"stream_id": "reply", "ended": True}]
+
+
+def test_decoded_audio_frames_are_cut_like_bytes() -> None:
+    sink = Sink()
+    inputs = streams(sink)
+    inputs.open(ALICE, "reply", "agent_audio", {"sample_rate": "24000"})
+
+    inputs.feed_frame(ALICE, "reply", InputFrame(data=np.ones((1, 300), np.int16)))
+    inputs.feed_frame(ALICE, "reply", InputFrame(data=np.ones((1, 200), np.int16)))
+    inputs.end(ALICE, "reply")
+
+    assert [f.data.shape for _, _, f in sink.frames] == [(1, 240), (1, 240), (1, 20), (1, 0)]
+
+
+def test_decoded_audio_at_another_rate_is_resampled_to_the_tracks() -> None:
+    t = np.arange(48_000) / 48_000
+    tone = (8000 * np.sin(2 * np.pi * 440 * t)).astype(np.int16).reshape(1, -1)
+    sink = Sink()
+    inputs = streams(sink)
+    inputs.open(ALICE, "reply", "agent_audio", {"sample_rate": "48000"})
+
+    for start in range(0, tone.shape[1], 4800):
+        inputs.feed_frame(ALICE, "reply", InputFrame(data=tone[:, start : start + 4800]))
+    inputs.end(ALICE, "reply")
+    out = np.concatenate([f.data for _, _, f in sink.frames], axis=1)[0]
+
+    assert abs(out.size - 24_000) <= 240
+    spectrum = np.abs(np.fft.rfft(out.astype(np.float64)))
+    assert abs(np.fft.rfftfreq(out.size, 1 / 24_000)[spectrum.argmax()] - 440) < 3
+
+
+def test_a_video_stream_passes_each_frame_on_and_ends_with_an_empty_picture() -> None:
+    sink = Sink()
+    inputs = streams(sink)
+    picture = np.full((4, 6, 3), 7, np.uint8)
+
+    assert inputs.open(ALICE, "clip", "camera", {}) is None
+    inputs.feed_frame(ALICE, "clip", InputFrame(data=picture, metadata=b"own", capture_time_us=12))
+    inputs.feed(ALICE, "clip", b"bytes feed only an audio stream")
+    inputs.end(ALICE, "clip")
+
+    (_, track, first), (_, _, last) = sink.frames
+    assert track == "camera"
+    assert first.data is picture
+    assert first.capture_time_us == 12
+    assert sink.metadata() == [
+        {"stream_id": "clip", "attributes": {}},
+        {"stream_id": "clip", "ended": True},
+    ]
+    assert last.data.shape == (0, 0, 3)
+
+
+def test_open_streams_are_counted_and_found_by_sender_and_id() -> None:
+    inputs = streams(Sink())
+    inputs.open(ALICE, "a", "agent_audio", {})
+    inputs.open(BOB, "b", "camera", {})
+
+    assert inputs.open_count == 2
+    assert inputs.track_of(ALICE, "a") == "agent_audio"
+    assert inputs.track_of(BOB, "a") is None
+
+    inputs.end_from(BOB)
+
+    assert inputs.open_count == 1

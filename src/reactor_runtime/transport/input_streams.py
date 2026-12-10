@@ -1,28 +1,35 @@
-"""Input tracks fed from streams: audio a client sends with a start and an end.
+"""Input tracks fed from streams: media a client sends with a start and an end.
 
-A stream is how a client sends audio to an input track as one piece with a
+A stream is how a client sends media to an input track as one piece with a
 known start and end, such as one utterance, and as fast as it has it rather
-than in real time. It feeds one declared input track and carries ``pcm_s16le``
-audio. Each transport hands its streams here, so a model reads them the same
-way whichever transport they came over: the LiveKit transport hands over its
-participants' byte streams, once it has mapped each one's topic to its track.
+than in real time. It feeds one declared input track. Each transport hands its
+streams here, so a model reads them the same way whichever transport they came
+over: the LiveKit transport hands over its participants' byte streams, once it
+has mapped each one's topic to its track, and the runner hands over the
+streams a client pushes on the data channel.
 
-A stream is cut into 10 ms frames at the track's declared rate, in mono, using
-the stream's ``sample_rate`` and ``num_channels`` attributes. Each frame's
-``metadata`` names the stream, as JSON::
+Audio arrives as ``pcm_s16le`` bytes or as decoded mono samples, and is cut
+into 10 ms frames at the track's declared rate, in mono, using the stream's
+``sample_rate`` and ``num_channels`` attributes. Each frame's ``metadata``
+names the stream, as JSON::
 
     {"stream_id": "AUDIO_x7Kq", "attributes": {"sample_rate": "24000", "num_channels": "1"}}
 
 and after its last frame comes one with no samples, ``data`` of shape
-``(1, 0)``, and ``{"stream_id": "AUDIO_x7Kq", "ended": true}``. A stream ends when
-it closes or when its sender leaves. A new stream on the track never ends one
-that is still open: up to :data:`MAX_OPEN_INPUT_STREAMS` feed the track at
-once, each to its own end, and their frames interleave in the order they
-arrive. A model that plays streams one after another, such as one utterance
-each, tells them apart by ``stream_id``. A stream past the bound is refused.
+``(1, 0)``, and ``{"stream_id": "AUDIO_x7Kq", "ended": true}``. Video frames
+pass through one by one, keeping their capture time, with the stream's
+metadata in place of their own; after the last one comes an empty frame of
+shape ``(0, 0, 3)`` with the same end metadata.
 
-A stream without the attributes is taken to be at the track's rate, in mono;
-one whose ``sample_rate`` is not between :data:`MIN_STREAM_RATE` and
+A stream ends when it closes or when its sender leaves. A new stream on the
+track never ends one that is still open: up to :data:`MAX_OPEN_INPUT_STREAMS`
+feed the track at once, each to its own end, and their frames interleave in
+the order they arrive. A model that plays streams one after another, such as
+one utterance each, tells them apart by ``stream_id``. A stream past the bound
+is refused.
+
+An audio stream without the attributes is taken to be at the track's rate, in
+mono; one whose ``sample_rate`` is not between :data:`MIN_STREAM_RATE` and
 :data:`MAX_STREAM_RATE`, or whose ``num_channels`` is not between 1 and
 :data:`MAX_STREAM_CHANNELS`, is refused. So is a stream for an input track that
 another client holds: each input track has one owner across the session,
@@ -76,10 +83,11 @@ InputClaim = Callable[[ConnId, str], bool]
 
 
 class StreamFramer:
-    """Cut one stream's ``pcm_s16le`` bytes into 10 ms mono frames at the track's rate.
+    """Cut one audio stream into 10 ms mono frames at the track's rate.
 
-    Bytes arrive in chunks of any size, so a sample split between two chunks
-    is carried over. A stream at the track's rate is cut as it is, sample for
+    The stream arrives as ``pcm_s16le`` bytes in chunks of any size, so a
+    sample split between two chunks is carried over, or as samples already
+    mixed down to mono. A stream at the track's rate is cut as it is, sample for
     sample; any other rate is resampled.
 
     Args:
@@ -110,7 +118,13 @@ class StreamFramer:
         samples = np.frombuffer(data[:whole], dtype=_PCM_S16LE).astype(np.int16, copy=False)
         if self._channels > 1:
             samples = samples.reshape(-1, self._channels).mean(axis=1).round().astype(np.int16)
-        return self._frames(self._resample(samples))
+        return self.push_samples(samples)
+
+    def push_samples(self, samples: npt.NDArray[np.int16]) -> list[npt.NDArray[np.int16]]:
+        """Take mono samples of the stream and return the whole frames they complete."""
+        if not samples.size:
+            return []
+        return self._frames(self._resample(samples.reshape(-1)))
 
     def flush(self) -> list[npt.NDArray[np.int16]]:
         """Return what the stream left: the resampler's tail and the last, shorter frame."""
@@ -151,7 +165,8 @@ class _Stream:
     stream_id: str
     conn_id: ConnId
     track: str
-    framer: StreamFramer
+    framer: StreamFramer | None
+    """Cuts an audio stream into frames; ``None`` for a video stream."""
     metadata: bytes
     on_end: Callable[[], None] | None
 
@@ -181,6 +196,16 @@ class InputStreams:
         # Each input track, and the streams open on it in the order they opened.
         self._open: dict[str, dict[tuple[ConnId, str], _Stream]] = {}
 
+    @property
+    def open_count(self) -> int:
+        """How many streams are open, on every track."""
+        return sum(len(streams) for streams in self._open.values())
+
+    def track_of(self, conn_id: ConnId, stream_id: str) -> str | None:
+        """Return the track *conn_id*'s stream *stream_id* feeds; ``None`` when it is not open."""
+        stream = self._find(conn_id, stream_id)
+        return None if stream is None else stream.track
+
     def open(
         self,
         conn_id: ConnId,
@@ -198,35 +223,40 @@ class InputStreams:
             stream_id: The stream's id: not empty, and unique among its sender's
                 open streams.
             track: The input track the stream feeds.
-            attributes: The stream's ``sample_rate`` and ``num_channels``, both optional.
+            attributes: An audio stream's ``sample_rate`` and ``num_channels``,
+                both optional. A video stream's are only passed on in its
+                frames' metadata.
             on_end: Called once when the stream ends, however it ends.
 
         Returns:
             ``None`` when the stream feeds the track, or why it was refused: its
             id is empty or its sender already has a stream of that id open,
-            *track* is not an audio input track, its format is unusable,
-            :data:`MAX_OPEN_INPUT_STREAMS` are open on the track, or another
-            client holds the track.
+            *track* is not an input track of the model, an audio stream's
+            format is unusable, :data:`MAX_OPEN_INPUT_STREAMS` are open on the
+            track, or another client holds the track.
         """
         if not stream_id:
             return "a stream needs a stream_id"
         if self._find(conn_id, stream_id) is not None:
             return f"a stream with the id {stream_id!r} is already open"
         info = self._inputs.get(track)
-        if info is None or info.kind is not TrackKind.AUDIO:
-            return f"{track!r} is not an audio input track"
-        rate = _attribute(
-            attributes, "sample_rate", int(info.rate), MIN_STREAM_RATE, MAX_STREAM_RATE
-        )
-        channels = _attribute(attributes, "num_channels", 1, 1, MAX_STREAM_CHANNELS)
-        if rate is None or channels is None:
-            logger.warning(
-                "refused an input stream with an unusable audio format",
-                track=track,
-                sample_rate=attributes.get("sample_rate"),
-                num_channels=attributes.get("num_channels"),
+        if info is None:
+            return f"{track!r} is not an input track of the model"
+        framer: StreamFramer | None = None
+        if info.kind is TrackKind.AUDIO:
+            rate = _attribute(
+                attributes, "sample_rate", int(info.rate), MIN_STREAM_RATE, MAX_STREAM_RATE
             )
-            return "the stream's sample_rate or num_channels is out of range"
+            channels = _attribute(attributes, "num_channels", 1, 1, MAX_STREAM_CHANNELS)
+            if rate is None or channels is None:
+                logger.warning(
+                    "refused an input stream with an unusable audio format",
+                    track=track,
+                    sample_rate=attributes.get("sample_rate"),
+                    num_channels=attributes.get("num_channels"),
+                )
+                return "the stream's sample_rate or num_channels is out of range"
+            framer = StreamFramer(int(info.rate), rate, channels)
         open_count = len(self._open.get(track, {}))
         if open_count >= MAX_OPEN_INPUT_STREAMS:
             logger.warning(
@@ -242,19 +272,47 @@ class InputStreams:
             stream_id=stream_id,
             conn_id=conn_id,
             track=track,
-            framer=StreamFramer(int(info.rate), rate, channels),
+            framer=framer,
             metadata=json.dumps({"stream_id": stream_id, "attributes": dict(attributes)}).encode(),
             on_end=on_end,
         )
         return None
 
     def feed(self, conn_id: ConnId, stream_id: str, data: bytes) -> None:
-        """Feed a chunk of an open stream to its track, as the whole frames it completes."""
+        """Feed a chunk of an open audio stream's ``pcm_s16le`` bytes to its track.
+
+        The track gets the whole frames the chunk completes.
+        """
         stream = self._find(conn_id, stream_id)
-        if stream is None:
+        if stream is None or stream.framer is None:
             return
         for samples in stream.framer.push(data):
             self._push(stream, samples)
+
+    def feed_frame(self, conn_id: ConnId, stream_id: str, frame: InputFrame) -> None:
+        """Feed one decoded frame of an open stream to its track.
+
+        An audio frame holds mono samples at the stream's rate, and the track
+        gets the whole frames they complete. A video frame goes on as it is,
+        with its capture time and the stream's metadata.
+        """
+        stream = self._find(conn_id, stream_id)
+        if stream is None:
+            return
+        if stream.framer is None:
+            self._sink(
+                stream.conn_id,
+                stream.track,
+                InputFrame(
+                    data=frame.data,
+                    metadata=stream.metadata,
+                    capture_time_us=frame.capture_time_us,
+                ),
+            )
+            return
+        samples = np.asarray(frame.data, dtype=np.int16)
+        for cut in stream.framer.push_samples(samples):
+            self._push(stream, cut)
 
     def end(self, conn_id: ConnId, stream_id: str) -> None:
         """End an open stream: send what it left, then its end frame."""
@@ -266,6 +324,12 @@ class InputStreams:
         """End every stream a client has open, when it leaves."""
         for stream in self._streams():
             if stream.conn_id == conn_id:
+                self._end(stream)
+
+    def end_track(self, conn_id: ConnId, track: str) -> None:
+        """End every stream a client has open on *track*, when it gives the track up."""
+        for stream in self._streams():
+            if stream.conn_id == conn_id and stream.track == track:
                 self._end(stream)
 
     def close(self) -> None:
@@ -296,14 +360,14 @@ class InputStreams:
             del self._open[stream.track]
         if stream.on_end is not None:
             stream.on_end()
-        for samples in stream.framer.flush():
-            self._push(stream, samples)
+        if stream.framer is None:
+            empty: npt.NDArray[np.generic] = np.zeros((0, 0, 3), dtype=np.uint8)
+        else:
+            for samples in stream.framer.flush():
+                self._push(stream, samples)
+            empty = np.zeros((1, 0), dtype=np.int16)
         ended = json.dumps({"stream_id": stream.stream_id, "ended": True}).encode()
-        self._sink(
-            stream.conn_id,
-            stream.track,
-            InputFrame(data=np.zeros((1, 0), dtype=np.int16), metadata=ended),
-        )
+        self._sink(stream.conn_id, stream.track, InputFrame(data=empty, metadata=ended))
 
     def _push(self, stream: _Stream, samples: npt.NDArray[np.int16]) -> None:
         self._sink(stream.conn_id, stream.track, InputFrame(data=samples, metadata=stream.metadata))

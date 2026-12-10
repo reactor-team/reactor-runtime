@@ -107,7 +107,9 @@ class ModelSchema:
 
         Commands become ``post`` operations under ``paths`` (a required field is
         one with no default); messages become ``webhooks``; tracks ride on the
-        ``x-reactor`` extension. Every message is defined once under
+        ``x-reactor`` extension, each input track with ``"streams": true``, as
+        every input track takes streams a client pushes (experimental). Every
+        message is defined once under
         ``components/schemas`` by its type name, and both its webhook and any
         command that returns it reference that one definition — so a command's
         reply shape is never duplicated. A command that returns nothing renders a
@@ -155,7 +157,12 @@ class ModelSchema:
             },
             "x-reactor": {
                 "tracks": [
-                    {"name": name, "kind": track.kind, "direction": track.direction}
+                    {
+                        "name": name,
+                        "kind": track.kind,
+                        "direction": track.direction,
+                        **({"streams": True} if track.direction == "in" else {}),
+                    }
                     for name, track in self.tracks.items()
                 ]
             },

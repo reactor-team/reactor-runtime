@@ -116,16 +116,22 @@ class InboundPush:
     """Frames a client pushed to the model's input tracks outside any step.
 
     Attributes:
-        tracks: The frames for each input track, still encoded.
+        tracks: The frames for each input track, still encoded. An entry that
+            sets ``stream_id`` belongs to a stream.
         conn_id: The connection that pushed them.
         pictures: The picture the transport decoded each encoded frame to, by
             ``(entry, position)`` in *tracks*. An encoded frame with no picture
             here did not decode, and is not written.
+        wire: The connection's wire when the push arrived, as the runner
+            numbers them; ``None`` when the caller does not say. A connection
+            id can outlive one wire, so this tells a push from a wire that has
+            since closed or been replaced.
     """
 
     tracks: tuple[step_pb2.TrackFrames, ...]
     conn_id: ConnId
     pictures: Mapping[tuple[int, int], npt.NDArray[np.uint8]] = field(default_factory=dict)
+    wire: int | None = None
 
 
 PushHandler = Callable[[InboundPush], Awaitable[None]]
@@ -188,6 +194,7 @@ class MessageGateway:
         *,
         received_at: float,
         pictures: Mapping[tuple[int, int], npt.NDArray[np.uint8]] | None = None,
+        wire: int | None = None,
     ) -> None:
         """Decode one inbound frame and route it.
 
@@ -206,7 +213,8 @@ class MessageGateway:
 
         *pictures* are what the transport decoded the encoded frames of a step
         request or a push to, and ride the :class:`InboundStep` or
-        :class:`InboundPush` the frame carries.
+        :class:`InboundPush` the frame carries. *wire* is the connection's wire
+        when the frame arrived, and rides an :class:`InboundPush`.
         """
         try:
             message = self._codec_for(version).decode_inbound(payload, channel)
@@ -271,6 +279,7 @@ class MessageGateway:
                     tracks=tuple(message.push_frames.tracks),
                     conn_id=conn_id,
                     pictures=pictures or {},
+                    wire=wire,
                 )
             )
             return
