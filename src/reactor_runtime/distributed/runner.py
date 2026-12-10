@@ -61,7 +61,9 @@ class DistributedRunner:
             and a no-argument constructor. Constructed in each rank's process,
             never in the caller's.
         world_size: How many ranks to start, one per GPU. Explicit; never
-            read from the machine or a manifest.
+            read from the machine or a manifest. When fewer CUDA devices are
+            visible, each rank raises ``ValueError`` before ``load()``, naming
+            both counts, and ``start()`` re-raises it.
         load_kwargs: Keyword arguments for ``load()``. They cross a process
             boundary, so paths and scalars, not live objects.
         call_timeout: Seconds a ``generate()`` or ``reset()`` may take before

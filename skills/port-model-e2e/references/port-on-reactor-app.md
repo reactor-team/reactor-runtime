@@ -135,19 +135,22 @@ self.engine.start()
 - **The GPU count is a decision of the port, written down once.** It is the
   number of GPUs the model needs, chosen when the port is planned. Keep it in
   the model's config and pass it as `world_size`; never derive it from the GPUs
-  the machine shows. Give the deployment at least that many
-  (`model.resources.gpu.count` in `reactor.yaml`); when fewer are visible, each
-  rank raises at start, before `load()`, and the error names both counts.
+  the machine shows. Give the deployment at least that many with
+  `--gpu TYPExN`: the GPU type and count are environment settings, not part of
+  `reactor.yaml`. When fewer are visible, the runner fails at start, before
+  `load()`, with an error naming both counts
+  (`reactor_runtime.distributed.DistributedRunner`); the port needs no check of
+  its own.
 - **Only paths and scalars in `load_kwargs`**, and only `generate()` and
   `reset()` cross the runner. Anything else the application read from the
   engine (an example input, a load report) moves into a torch-free helper, or
   into a log line on each rank.
 - **Rank 0's result is the one returned.** When the ranks compute separate parts
   of the output, rank 0's `generate()` collects them and returns the whole.
-- **The default split is Ulysses sequence parallel: every rank holds the whole
-  input.** The runner sends every rank the same request; each rank runs the
-  whole model on it, and attention splits the sequence across ranks and gathers
-  it back. So every random tensor must also be the same on every rank. Resolve a
+- **The usual model-side split is Ulysses sequence parallel: every rank holds
+  the whole input.** The runner sends every rank the same request; each rank
+  runs the whole model on it, and the model's own attention code splits the
+  sequence across ranks and gathers it back. The runtime selects no split. So every random tensor must also be the same on every rank. Resolve a
   random seed (`-1`) once in the application and pass the number in the input;
   then rank 0 draws each random tensor and broadcasts it, or every rank seeds the
   same generator. Randomness drawn per rank makes the ranks diverge with no

@@ -93,13 +93,16 @@ reactor auth login                       # or export REACTOR_API_KEY; REACTOR_SE
 reactor whoami                           # "Account Slug": the <org> of every project name
 ```
 
-Read the account's GPU allocation from the Platform API. Send the key as a header from a process substitution, never
-in argv:
+Read the account's GPU allocation from the Platform API. This call and Phase 7's token request read the API key from
+the shell as `REACTOR_API_KEY`. `reactor auth login` keeps its key in the system keychain, where the shell cannot read
+it, so export an API key before these calls; on a host without a keychain, login writes the key to `~/.reactor/env`,
+and `source ~/.reactor/env` exports it. Send it as a header from a process substitution, never in argv:
 
 ```sh
+: "${REACTOR_API_KEY:?export an API key: the Platform API calls do not read the CLI login}"
 auth() { printf 'Authorization: Bearer %s\n' "$REACTOR_API_KEY"; }
 S="${REACTOR_SERVER:-https://api.reactor.inc}"
-ACCOUNT_ID="$(curl -sS -H @<(auth) "$S/me" | jq -r .account_id)"
+ACCOUNT_ID="$(reactor whoami --json | jq -r .account_id)"
 curl -sS -H @<(auth) "$S/accounts/$ACCOUNT_ID/accelerators" | jq -c '.accelerators[] | {region, gpu_type, gpu_count, held, available}'
 ```
 
@@ -229,7 +232,8 @@ In the client:
 - `track_received` receives the Track object; pick the video track by `track.name`.
 - Send and log seeds as strings, so a 64-bit seed replays exactly.
 
-Set `--var REACTOR_LOG_LEVEL=DEBUG` and read the serve log's `step completed` records for the session too (`elapsed_seconds` per step): frames per second at
+Set `--var REACTOR_LOG_LEVEL=DEBUG` and read the runtime's per-step timing for the session too
+([`port-additions.md`](references/port-additions.md) §5): frames per second at
 the client is the playout rate; the generate time per step says whether the model keeps up.
 
 Then a person tests it by hand from a frontend built on the JS SDK, its controls generated from the served schema as

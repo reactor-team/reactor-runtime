@@ -28,13 +28,13 @@ Add `--instance <id>` (from `reactor environment instances`) to read one instanc
 
 ## The rules
 
-1. **Locate with the instance table, explain with the serve log.** The PHASE says where the instance stopped
-   (`pending`, `pulling_image`, `syncing_weights`, `loading`, `failed`, `unhealthy`) and the REASON why the platform
-   thinks so (`waiting_for_capacity`, `image_pull_failed`, `load_failed`, `crash_loop`, `out_of_memory`); the serve log
-   says what the model did. A load
+1. **Locate with the instance table, explain with the serve log.** The PHASE says where the instance stopped (the
+   phases and what to check in each: [instance status](https://docs.reactor.inc/deploy/platform/status)) and the
+   REASON why the platform thinks so (for example `waiting_for_capacity`, `image_pull_failed`, `load_failed`,
+   `crash_loop`, `out_of_memory`); the serve log says what the model did. A load
    failure's traceback is the `exc_info` of the `model failed to load` record; read that record first, before the
    shutdown lines that follow it.
-2. **Read the port's own lines for what happens inside a chunk.** How long each session step took is in the runtime's `step completed` record (`elapsed_seconds`, at `REACTOR_LOG_LEVEL=DEBUG`), and each warm-up
+2. **Read the port's own lines for what happens inside a chunk.** How long each session step took is in the runtime's per-step timing ([`port-additions.md`](port-additions.md) §5), and each warm-up
    chunk's in the port's timing line;
    where a chunk or warm-up that keeps running is stuck is in the stuck-chunk timer's stack; memory growth and host
    memory against the container limit are in the memory line. A `crash_loop` whose log ends at a load step, with the
@@ -96,5 +96,5 @@ reactor environment update <env> --image <tag|digest>      # an image already pu
 reactor scale <env> --desired 0                            # instance count; 0 stops every instance
 ```
 
-Use it to flip a switch the code reads from the environment (a debug flag, a stuck-chunk bound, `call_timeout`),
-change the GPU count of a port that derives `world_size` from the visible GPUs, or scale.
+Use it to flip a switch the code reads from the environment (a debug flag, a stuck-chunk bound, `call_timeout`), or
+to scale. To change the GPU count, update the `world_size` in the model's config and pass a matching `--gpu TYPExN`.
