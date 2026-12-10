@@ -333,6 +333,12 @@ Each names the public symbol whose docstring states it.
 - **A class can bring its own LiveKit block.** Its `manifest` class attribute
   holds the `livekit` block of `reactor.yaml` that describes the model, and
   the manifest's own block adds to it (`reactor_runtime.ReactorApp.manifest`).
+- **A robot policy is a `reactor_runtime.apps.robot.ReactorRobotApp`.** It
+  writes `load()` and `generate(obs)`, and turns an `Observation`, the camera
+  frames and robot state of one capture joined by their capture stamp, into
+  `Actions`; the class runs the readers, the synchronizer, the roles and the
+  episodes, in streamed and stepped sessions (`reactor_runtime.apps.robot`).
+  This interface is experimental and may change in a minor release.
 - **A talking avatar is a `reactor_runtime.apps.avatar.ReactorAvatarApp`.** It
   declares `fps` and `chunk_frames` and writes `generate()`; the class runs
   the rest (`skills/avatar-app`). This interface is experimental and may
