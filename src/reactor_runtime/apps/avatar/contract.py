@@ -110,6 +110,11 @@ class AvatarInput:
             the session's first call; ``None`` on every other call.
         controls: The controls in force for this call, a copy of the session's
             :class:`AvatarControls` (or the model's subclass of it).
+        portrait_description: What the portrait shows, in free text, as the
+            starting input's ``set_avatar`` gave it with the portrait: the
+            person and the place, for a model that conditions on text. On the
+            session's first call, with ``portrait``; ``None`` on every other
+            call, and when the starting input gave none.
     """
 
     call: int
@@ -118,6 +123,7 @@ class AvatarInput:
     kind: CallKind
     portrait: npt.NDArray[np.uint8] | None
     controls: AvatarControls
+    portrait_description: str | None = None
 
 
 @dataclass(frozen=True)

@@ -139,12 +139,17 @@ class Harness[AppT: ReactorAvatarApp]:
         self.post(CommandEnvelope(command, conn, request_id))
         return request_id
 
-    def set_avatar(self, data: bytes, mime_type: str = "image/png") -> str:
+    def set_avatar(
+        self, data: bytes, mime_type: str = "image/png", description: str | None = None
+    ) -> str:
         """Send ``set_avatar`` from the system client, as a starting input does."""
         self._requests += 1
         request_id = f"c{self._requests}"
         contract = ModelContract.of(type(self.app))
-        command = contract.validate("set_avatar", {"image": {"upload_id": "u"}})
+        args: dict[str, Any] = {"image": {"upload_id": "u"}}
+        if description is not None:
+            args["description"] = description
+        command = contract.validate("set_avatar", args)
         upload = UploadedFile(name="portrait.png", mime_type=mime_type, data=data)
         object.__setattr__(command, "image", upload)
         self.post(CommandEnvelope(command, SYSTEM, request_id))

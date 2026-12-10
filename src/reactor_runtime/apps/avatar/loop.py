@@ -128,6 +128,7 @@ class _Session:
     number: int
     replies: Replies = field(default_factory=Replies)
     portrait_sent: bool = False
+    portrait_description: str | None = None
     calls: int = 0
     failed: bool = False
     rendering: _Call | None = None
@@ -234,10 +235,11 @@ class _AvatarLoop:
         cast(InputBuffer, self.app.media.agent_audio).clear()
         self._wake()
 
-    def set_portrait(self, portrait: npt.NDArray[np.uint8]) -> None:
+    def set_portrait(self, portrait: npt.NDArray[np.uint8], description: str | None = None) -> None:
         s = self.session
         if s is not None:
             s.portrait = portrait
+            s.portrait_description = description
             s.portrait_sent = False
             self._wake()
 
@@ -354,6 +356,7 @@ class _AvatarLoop:
             kind=kind,
             portrait=portrait,
             controls=copy.copy(state),
+            portrait_description=s.portrait_description if portrait is not None else None,
         )
 
     def _at_model_rate(self, speech: npt.NDArray[np.int16]) -> npt.NDArray[np.int16]:

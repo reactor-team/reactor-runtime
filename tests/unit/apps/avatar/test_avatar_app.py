@@ -259,6 +259,37 @@ async def test_the_starting_input_sets_the_portrait_of_the_first_call() -> None:
         await harness.stop()
 
 
+async def test_the_starting_input_describes_the_portrait_on_the_first_call() -> None:
+    harness = Harness(Face(), portrait=False)
+    try:
+        await harness.start(starting_input=True)
+        harness.set_avatar(png(6, 4), description=" A woman in a navy sweater, in an office. ")
+        harness.apply_starting_input()
+        harness.connect()
+        await harness.until(lambda: len(harness.app.inputs) >= 2)
+
+        first, second = harness.app.inputs[:2]
+        assert first.portrait_description == "A woman in a navy sweater, in an office."
+        assert second.portrait is None
+        assert second.portrait_description is None
+    finally:
+        await harness.stop()
+
+
+async def test_a_portrait_without_a_description_carries_none() -> None:
+    harness = Harness(Face(), portrait=False)
+    try:
+        await harness.start(starting_input=True)
+        harness.set_avatar(png(6, 4))
+        harness.apply_starting_input()
+        await harness.until(lambda: bool(harness.app.inputs))
+
+        assert harness.app.inputs[0].portrait is not None
+        assert harness.app.inputs[0].portrait_description is None
+    finally:
+        await harness.stop()
+
+
 async def test_only_the_starting_input_sets_the_portrait() -> None:
     harness = Harness(Face())
     try:

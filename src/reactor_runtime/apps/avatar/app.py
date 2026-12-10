@@ -210,8 +210,10 @@ class ReactorAvatarApp(ReactorApp):
     @event(
         name="set_avatar",
         description=(
-            "Set the portrait the avatar renders, for the whole session. Only the session's "
-            "starting input can send it. Fails with `not_allowed` from any other client, "
+            "Set the portrait the avatar renders, for the whole session, and optionally a "
+            "description of what it shows (the person and the place), which a model that "
+            "conditions on text renders under. Only the session's starting input can send it. "
+            "Fails with `not_allowed` from any other client, "
             "`unsupported_media` when the upload is not an image, `undecodable_image` when it "
             "does not decode, and `image_too_large` above 50 megapixels."
         ),
@@ -221,9 +223,18 @@ class ReactorAvatarApp(ReactorApp):
         image: UploadedFile = InputField(
             moderate=True, description="The portrait: one face, frontal."
         ),
+        description: str = InputField(
+            default="",
+            max_length=8000,
+            moderate=True,
+            description=(
+                "What the portrait shows, in free text: the person and the place. Empty for "
+                "none; a model that conditions on text then uses its own."
+            ),
+        ),
         client: ClientInfo | None = None,
     ) -> None:
-        """Decode the upload and make it the session's portrait."""
+        """Decode the upload and make it, and its description, the session's portrait."""
         if client is None or not client.system:
             raise CommandError(
                 "not_allowed", "Only the session's starting input sets the portrait."
@@ -232,7 +243,7 @@ class ReactorAvatarApp(ReactorApp):
             portrait = await asyncio.to_thread(decode_portrait, image.data, image.mime_type)
         except PortraitError as error:
             raise CommandError(error.code, f"{image.name}: {error}") from error
-        self._avatar.set_portrait(portrait)
+        self._avatar.set_portrait(portrait, description.strip() or None)
 
     @event(
         name="clear_buffer",
