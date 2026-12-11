@@ -153,7 +153,12 @@ class Planner:
             self.speech_until = self.playout.end
         return start, cut
 
-    def interrupted(self, now: float) -> None:
-        """Cut the playout clock at an interrupt."""
-        self.playout.cut(now)
+    def interrupted(self, now: float, *, keep_video: bool = False) -> None:
+        """End the speech at an interrupt, and cut the playout clock unless the video plays on.
+
+        With *keep_video* the queued frames play out silent, so the next reply
+        may cut them like any silent frames.
+        """
+        if not keep_video:
+            self.playout.cut(now)
         self.speech_until = now

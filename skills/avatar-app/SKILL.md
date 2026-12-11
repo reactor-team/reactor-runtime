@@ -83,8 +83,8 @@ last frame and renders nothing more until the session ends.
 A model that renders in a pipeline, finishing a call's frames during a later
 call, returns them with `audio`: the `input.audio` of the call they show, the
 earliest still due, unchanged. Its first call returns no frames and an empty
-`audio`. The class plays each frame with the speech it shows, and drops the
-frames of speech an interrupt cut:
+`audio`. The class plays each frame with the speech it shows, and with the
+default `interrupted_frames` drops the frames of speech an interrupt cut:
 
 ```python
 def generate(self, input: AvatarInput) -> AvatarOutput:
@@ -125,15 +125,29 @@ order they arrived.
 
 ## Interrupts
 
-`clear_buffer` drops the speech not yet played, holds the frame on screen and
-reports every reply it cut once: the one playing at its position, a queued one
-at 0. An empty `generate()` result is only for a call the model stopped early;
-any other fails the session with `avatar_failed`.
+`clear_buffer` drops the speech not yet played and reports every reply it cut
+once: the one playing at its position, a queued one at 0. An empty
+`generate()` result is only for a call the model stopped early; any other
+fails the session with `avatar_failed`.
+
+What happens to the frames already rendered of the reply playing, queued for
+playout or still with the model, is the class setting `interrupted_frames`
+(`reactor_runtime.apps.avatar.ReactorAvatarApp` documents it):
+
+- `"drop"`, the default: they are dropped and the frame on screen holds. The
+  picture resumes from the model's next call.
+- `"play_silent"`: they play out with the sound cut, so the picture carries on.
+- `"play_with_speech"`: they play out with their speech, so the face finishes
+  the words it was already saying; `playback_position` is where that sound
+  stops. The next reply plays after them.
+
+A model whose frames continue from the last one it rendered, so that dropping
+frames shows as a jump, picks one of the `play_` settings.
 
 A model that can stop a render early writes `on_interrupt()`: the class calls
-it, from the model's loop, with the call that was rendering. The call's result
-is dropped whatever it returns, so a model that cannot stop early writes
-nothing.
+it, from the model's loop, with the call that was rendering, when that call's
+frames are dropped. The call's result is dropped whatever it returns, so a
+model that cannot stop early writes nothing.
 
 ## Stepped sessions
 

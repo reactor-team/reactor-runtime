@@ -42,6 +42,16 @@ MAX_DELAY_CALLS = 4
 CallKind = Literal["speech", "silent", "listening"]
 """What a ``generate()`` call renders: a reply's speech, silence, or listening."""
 
+InterruptedFrames = Literal["drop", "play_silent", "play_with_speech"]
+"""What ``clear_buffer`` does with the frames already rendered of the reply it cuts.
+
+``drop`` drops them and keeps the last frame on screen. ``play_silent`` plays
+them with the sound cut. ``play_with_speech`` plays them with their speech, so
+the face finishes the words it was already saying.
+"""
+
+INTERRUPTED_FRAMES: tuple[InterruptedFrames, ...] = ("drop", "play_silent", "play_with_speech")
+
 
 class AgentAudio(Audio):
     """The speech the avatar says, mono at 24 kHz, one stream per reply."""
@@ -189,10 +199,13 @@ class PlaybackFinished(ModelMessage):
 
     `clear_buffer` cuts every reply received and not yet reported: the one
     playing reports how far it played, and a queued one that never played
-    reports 0.
+    reports 0. When the avatar plays the cut reply's rendered frames out with
+    their speech, the one playing reports where its sound will stop.
     """
 
-    playback_position: float = MessageField(description="Seconds of the reply that played.")
+    playback_position: float = MessageField(
+        description="Seconds of the reply that played, or will have played when its sound stops."
+    )
     interrupted: bool = MessageField(description="Whether `clear_buffer` cut the reply short.")
 
 

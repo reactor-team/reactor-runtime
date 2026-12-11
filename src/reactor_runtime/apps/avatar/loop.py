@@ -103,6 +103,14 @@ class _Call:
     elapsed: float = 0.0
 
 
+@dataclass(frozen=True)
+class _Emitted:
+    """Frames handed to the output, kept while they may still be queued for playout."""
+
+    start: float
+    frames: npt.NDArray[np.uint8]
+
+
 @dataclass
 class _Clipped:
     """A stepped clip's call whose frames come back with a later call."""
@@ -137,6 +145,12 @@ class _Session:
     shown: deque[_Shown] = field(default_factory=deque)
     on_screen: tuple[str, dict[str, Any]] | None = None
     warned_unstreamed: bool = False
+    # Replies an interrupt cut whose rendered frames still play out
+    # (interrupted_frames "play_silent" or "play_with_speech").
+    tails: list[Reply] = field(default_factory=list)
+    # With interrupted_frames "play_silent": the frames handed to the output that may
+    # not have played yet, so an interrupt can hand them over again silent.
+    emitted: deque[_Emitted] = field(default_factory=deque)
 
 
 class _AvatarLoop:
@@ -158,6 +172,12 @@ class _AvatarLoop:
         # before the latest one lands to no effect.
         self.epoch = 0
         self.wake = asyncio.Event()
+        # Held while media is handed to the output, so frames an interrupt
+        # hands over again keep their place ahead of the calls landing after.
+        self.emit_lock = asyncio.Lock()
+        # The background hand-over of an interrupt with interrupted_frames
+        # "play_silent", kept so it is not collected while it runs.
+        self.replay: asyncio.Task[None] | None = None
 
     @property
     def held(self) -> int:
@@ -175,6 +195,7 @@ class _AvatarLoop:
 
     def loop_ready(self) -> None:
         self.wake = asyncio.Event()
+        self.emit_lock = asyncio.Lock()
 
     def connect(self) -> None:
         """Connect to the model server, as the application half of a split."""
@@ -426,7 +447,10 @@ class _AvatarLoop:
         reply = call.reply
         if reply is not None:
             reply.rendering -= call.speech_samples
-        if s is not self.session or (reply is not None and call.epoch != self.epoch):
+        # A call of a reply an interrupt cut lands only when the reply's
+        # rendered frames play out (interrupted_frames "play_silent" or "play_with_speech").
+        tail = reply is not None and _holds(s.tails, reply)
+        if s is not self.session or (reply is not None and call.epoch != self.epoch and not tail):
             return
         n = int(frames.shape[0])
         if not n:
@@ -436,30 +460,80 @@ class _AvatarLoop:
             return
         used = min(n * self.pacing.samples_per_frame, self.pacing.chunk_samples)
         speech_used = min(call.speech_samples, used)
-        if reply is not None and call.speech_samples > used:
+        if reply is not None and call.speech_samples > used and not reply.cleared:
             # The call showed less than the speech it took: the rest leads the next call.
             reply.give_back(call.speech[used : call.speech_samples])
+        audio = call.speech[:used]
+        if tail and self.app.interrupted_frames == "play_silent":
+            audio = np.zeros_like(audio)
+            speech_used = 0
         now = self.clock()
-        opens_reply = reply is not None and not reply.blocks
+        opens_reply = reply is not None and not reply.blocks and not tail
         start, cut = s.planner.place(now, n, speech=speech_used > 0, opens_reply=opens_reply)
-        if cut:
-            # Only silent frames were queued ahead of the reply: drop them so it plays now.
-            self.app.output.flush(hold=True)
         if reply is not None and speech_used:
             reply.blocks.append(Block(start, speech_used / SPEECH_RATE))
         s.shown.append(_Shown(start, call.input.kind, call.controls))
-        out = AvatarMedia(main_video=frames, main_audio=call.speech[:used].reshape(1, -1))
-        # The call's media and report belong to the session it began in, even
-        # if that session ends while the emit waits for room downstream.
+        out = AvatarMedia(main_video=frames, main_audio=audio.reshape(1, -1))
+        async with self.emit_lock:
+            if cut:
+                # Only silent frames were queued ahead of the reply: drop them so it plays now.
+                self.app.output.flush(hold=True)
+                s.emitted.clear()
+            await self._emit(s, out)
+            if self.app.interrupted_frames == "play_silent":
+                self._keep_emitted(s, start, frames)
+        report, files = await self.app._take_returned_files(
+            StepCompleted(output=out, elapsed=call.elapsed)
+        )
+        self.app._report_step(report, s.number, files=files)
+
+    async def _emit(self, s: _Session, out: AvatarMedia) -> None:
+        """Hand media to the output as the session's own."""
+        # The media belongs to the session it began in, even if that session
+        # ends while the emit waits for room downstream.
         token = STEP_SESSION.set(s.number)
         try:
             await self.app.emit(out)
         finally:
             STEP_SESSION.reset(token)
-        report, files = await self.app._take_returned_files(
-            StepCompleted(output=out, elapsed=call.elapsed)
-        )
-        self.app._report_step(report, s.number, files=files)
+
+    def _keep_emitted(self, s: _Session, start: float, frames: npt.NDArray[np.uint8]) -> None:
+        """Keep frames just handed over, and forget those that have played."""
+        now = self.clock()
+        fps = self.pacing.fps
+        while s.emitted and s.emitted[0].start + s.emitted[0].frames.shape[0] / fps <= now:
+            s.emitted.popleft()
+        s.emitted.append(_Emitted(start, frames))
+
+    async def _replay_silent(self, s: _Session) -> None:
+        """Hand the frames not yet played over again with the sound cut.
+
+        The output can only drop what is queued, sound and picture together,
+        so the interrupt flushes at once and this hands the unplayed frames
+        over again, silent, once no other media is being handed over. It
+        flushes again first, for a chunk that was being handed over when the
+        interrupt came. Which frames have played is read from the playout
+        clock, so a frame either side of the cut may repeat or drop.
+        """
+        async with self.emit_lock:
+            if s is not self.session:
+                return
+            now = self.clock()
+            fps = self.pacing.fps
+            spf = self.pacing.samples_per_frame
+            unplayed: list[_Emitted] = []
+            for kept in s.emitted:
+                skip = max(0, int(np.ceil((now - kept.start) * fps)))
+                if skip < kept.frames.shape[0]:
+                    unplayed.append(_Emitted(kept.start + skip / fps, kept.frames[skip:]))
+            self.app.output.flush(hold=True)
+            s.emitted.clear()
+            for part in unplayed:
+                if s is not self.session:
+                    return
+                silence = np.zeros((1, part.frames.shape[0] * spf), dtype=np.int16)
+                await self._emit(s, AvatarMedia(main_video=part.frames, main_audio=silence))
+                s.emitted.append(part)
 
     async def _fail(self, s: _Session, reason: str, error: BaseException | None = None) -> None:
         """Stop rendering for the session and tell its clients why; the runtime stays up."""
@@ -530,8 +604,15 @@ class _AvatarLoop:
         if playing is None and not speech_rendering:
             await self._send_all(natural)
             return
+        mode = self.app.interrupted_frames
+        # The cut replies whose frames already went to playout; with either
+        # "play_" setting their rendered frames, and those still rendering, play out.
+        tails = [r for r in active if r.blocks] if mode != "drop" else []
         cut = [
-            PlaybackFinished(playback_position=round(reply.position(now), 3), interrupted=True)
+            PlaybackFinished(
+                playback_position=round(self._cut_position(reply, now, _holds(tails, reply)), 3),
+                interrupted=True,
+            )
             for reply in active
         ]
         for reply in s.replies:
@@ -541,17 +622,36 @@ class _AvatarLoop:
         for reply in active:
             reply.finished_reported = True
         self.epoch += 1
-        self.app.output.flush(hold=True)
-        s.planner.interrupted(now)
-        while s.shown and s.shown[-1].start > now:
-            s.shown.pop()
+        s.tails.extend(tails)
+        if mode == "drop":
+            self.app.output.flush(hold=True)
+            s.emitted.clear()
+            s.planner.interrupted(now)
+            while s.shown and s.shown[-1].start > now:
+                s.shown.pop()
+        elif mode == "play_silent" and tails:
+            for reply in tails:
+                reply.stop_at(now)
+            s.planner.interrupted(now, keep_video=True)
         self._wake()
-        if rendering is not None and speech_rendering:
+        dropped = rendering is not None and speech_rendering and not _holds(tails, rendering.reply)
+        if rendering is not None and dropped:
             try:
                 self.app.on_interrupt(AvatarInterrupt(call=rendering.input.call))
             except Exception:
                 logger.exception("on_interrupt() raised")
+        if mode == "play_silent" and tails:
+            # The sound stops now; the picture is handed over again in the
+            # background, so a full downstream never holds up the commands.
+            self.app.output.flush(hold=True)
+            self.replay = asyncio.get_running_loop().create_task(self._replay_silent(s))
         await self._send_all([*natural, *cut])
+
+    def _cut_position(self, reply: Reply, now: float, tail: bool) -> float:
+        """Seconds of a cut reply its listener hears: up to now, or until its sound runs out."""
+        if tail and self.app.interrupted_frames == "play_with_speech":
+            return sum(b.seconds for b in reply.blocks) + reply.rendering / SPEECH_RATE
+        return reply.position(now)
 
     async def _report(self, s: _Session) -> None:
         """Send the playback reports and ``avatar_state`` as the clock passes them."""
@@ -591,10 +691,13 @@ class _AvatarLoop:
         current: _Shown | None = None
         while s.shown and s.shown[0].start <= now:
             current = s.shown.popleft()
+        speaking = any(b.start <= now < b.start + b.seconds for r in s.replies for b in r.blocks)
         if current is None:
+            # Speech an interrupt cut stops mid-call: the call on screen goes on, silent.
+            if s.on_screen is not None and s.on_screen[0] == "speaking" and not speaking:
+                return "silent", s.on_screen[1]
             return s.on_screen
         s.shown.appendleft(current)
-        speaking = any(b.start <= now < b.start + b.seconds for r in s.replies for b in r.blocks)
         if speaking:
             return "speaking", current.controls
         return ("listening" if current.kind == "listening" else "silent"), current.controls
@@ -835,3 +938,8 @@ def _shown_value(value: Any) -> Any:
 
 def _nothing() -> None:
     """Return at once: a no-op the render thread runs once the call before it is done."""
+
+
+def _holds(replies: list[Reply], reply: Reply | None) -> bool:
+    """Whether *reply* is one of *replies*, by identity."""
+    return any(r is reply for r in replies)

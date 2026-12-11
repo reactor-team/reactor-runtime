@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, ClassVar, cast
 
 from reactor_runtime.apps.avatar.contract import (
+    INTERRUPTED_FRAMES,
     SPEECH_RATE,
     AvatarControls,
     AvatarInput,
@@ -23,6 +24,7 @@ from reactor_runtime.apps.avatar.contract import (
     AvatarOutput,
     AvatarSpeech,
     AvatarState,
+    InterruptedFrames,
 )
 from reactor_runtime.apps.avatar.loop import _AvatarLoop
 from reactor_runtime.apps.avatar.portrait import PortraitError, decode_portrait
@@ -121,6 +123,21 @@ class ReactorAvatarApp(ReactorApp):
         buffer_size: Left unset, four chunks: the class keeps at most one
             render time plus two chunks of video queued, and one more is
             handed over without waiting.
+        interrupted_frames: What ``clear_buffer`` does with the frames already
+            rendered of a reply it cuts that has started going to playout:
+            those queued for playout and those the model is still rendering.
+            ``"drop"`` (the default) drops them and keeps the last frame on
+            screen; the picture resumes from the next call, which a model whose
+            frames continue from the last one it rendered shows as a jump.
+            ``"play_silent"`` plays them out with the sound cut, so the picture
+            carries on without a jump while the lips move silently.
+            ``"play_with_speech"`` plays them out with their speech, so the face
+            finishes the words it was already saying and then falls silent;
+            the next reply plays after them. With either ``play_`` setting the
+            calls rendering those frames are not interrupted
+            (:meth:`on_interrupt` is not called for them). Speech not yet
+            handed to the model, and every reply with no frames in playout
+            yet, are dropped with every setting.
 
     The model-server split:
         A class that writes no ``generate()`` is the application half of a
@@ -144,6 +161,7 @@ class ReactorAvatarApp(ReactorApp):
     sample_rate: ClassVar[int] = SPEECH_RATE
     lookahead: ClassVar[bool] = False
     default_portrait: ClassVar[str | None] = None
+    interrupted_frames: ClassVar[InterruptedFrames] = "drop"
 
     manifest: ClassVar[Mapping[str, Any]] = _LIVEKIT_AVATAR_PROTOCOL
 
@@ -196,7 +214,9 @@ class ReactorAvatarApp(ReactorApp):
 
         Called on the model's loop while ``generate()`` runs on the render
         thread, once per interrupt that lands during a call that carries
-        speech. The call's result is dropped whatever it returns, so a model
+        speech the class drops: any call with ``interrupted_frames = "drop"``, and
+        otherwise a call of a reply that had not started playing. The call's
+        result is dropped whatever it returns, so a model
         that cannot stop early ignores this; one that can returns from
         ``generate()`` sooner, with any frames, none included. The default
         sends the interrupt to the model server's ``signal()``.
@@ -249,9 +269,11 @@ class ReactorAvatarApp(ReactorApp):
         name="clear_buffer",
         description=(
             "Stop the reply playing now and drop the speech not yet played. The sound stops and "
-            "the last frame holds; `playback_finished` follows with `interrupted` true for every "
-            "reply received and not yet reported: how far the one playing played, 0 for one "
-            "queued. Speech of a cut reply still arriving is dropped."
+            "the last frame holds, or, as the model chooses, the frames already rendered play "
+            "out, silent or finishing the words they show; `playback_finished` follows with "
+            "`interrupted` true for every reply received and not yet reported: how far the one "
+            "playing played (or will have played once its sound stops), 0 for one queued. "
+            "Speech of a cut reply still arriving is dropped."
         ),
     )
     async def clear_buffer(self) -> None:
@@ -319,6 +341,9 @@ def _check_settings(cls: type[ReactorAvatarApp]) -> None:
         raise TypeError(f"{cls.__name__}.lookahead must be a bool")
     if "default_portrait" in defined and not isinstance(defined["default_portrait"], str | None):
         raise TypeError(f"{cls.__name__}.default_portrait must be a path string or None")
+    if "interrupted_frames" in defined and defined["interrupted_frames"] not in INTERRUPTED_FRAMES:
+        choices = ", ".join(map(repr, INTERRUPTED_FRAMES))
+        raise TypeError(f"{cls.__name__}.interrupted_frames must be one of {choices}")
 
 
 def _require_settings(cls: type[ReactorAvatarApp]) -> None:
