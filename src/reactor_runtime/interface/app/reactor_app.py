@@ -893,6 +893,8 @@ class ReactorApp(ReactorCore):
         end drops the gate before its hook runs, so a ``run()`` loop that
         checks the gate between units of work stops at the next boundary
         instead of waiting for the hook to take the step lock.
+        :meth:`_before_session_ended` runs under the same lock acquisition,
+        just before the hook.
         """
         hooks = self.__reactor_contract__.lifecycle
         if isinstance(event, ClientConnected):
@@ -929,6 +931,7 @@ class ReactorApp(ReactorCore):
             self._failed_step_calls.clear()
             self._set_connected(0)
             async with self._step_lock:
+                await self._before_session_ended()
                 await self._call_hook(hooks.session_ended, None)
                 self._clients.clear()
                 if self.__app_state__ is not None:
@@ -945,6 +948,17 @@ class ReactorApp(ReactorCore):
             release_session_id(event._log_binding)
         elif isinstance(event, FileUploaded):
             await self._invoke_hook(hooks.file_uploaded, event.conn_id, uploaded_file=event.file)
+
+    async def _before_session_ended(self) -> None:
+        """Close what the class holds for the ending session, before ``@session_ended`` runs.
+
+        Called once per session end, after the live gate has dropped and under
+        the step lock the ``@session_ended`` hook then runs under, so no step
+        runs between the two and the hook sees what this left. Does nothing
+        here. A class built on :class:`ReactorApp` inside this package
+        overrides it to end its own units of work at the session's end; an
+        author writes a ``@session_ended`` hook instead.
+        """
 
     async def _invoke_hook(
         self, hook: Callable[..., Any] | None, conn_id: ConnId | None, **extra: Any

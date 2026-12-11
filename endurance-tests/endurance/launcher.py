@@ -263,6 +263,48 @@ def _avatar_replies(runner: Runner) -> int:
     return avatar.held if avatar is not None else 0
 
 
+def _observed_states(runner: Runner) -> int:
+    """Count the stamped inputs a robot model keeps, none for any other model.
+
+    These are the states its ``observe`` messages left, the states and
+    camera frames its synchronizer holds for a capture not yet joined, and
+    those its history window keeps for the observations to come.
+    """
+    model = runner._bridge._model if runner._bridge is not None else None
+    held = len(getattr(model, "_observed", ()))
+    sync = getattr(model, "_sync", None)
+    if sync is not None:
+        held += sum(sync.stats().buffered.values())
+    history = getattr(model, "_history", None)
+    if history is not None:
+        held += history.held()
+    return held
+
+
+def _connection_roles(runner: Runner) -> int:
+    """Count the connections a robot model keeps a role for, none for any other model."""
+    model = runner._bridge._model if runner._bridge is not None else None
+    return len(getattr(model, "_roles", ()))
+
+
+def _executed_reports(runner: Runner) -> int:
+    """Count what a robot model keeps of its ``executed`` reports, none for any other model.
+
+    These are the step of the newest chunk it sent, the report it waits for
+    and the rows reported for the next observation.
+    """
+    model = runner._bridge._model if runner._bridge is not None else None
+    reports = getattr(model, "_reports", None)
+    return 0 if reports is None else reports.held()
+
+
+def _running_episodes(runner: Runner) -> int:
+    """Count the episodes a robot model keeps running, none for any other model."""
+    model = runner._bridge._model if runner._bridge is not None else None
+    episodes = getattr(model, "_episodes", None)
+    return 1 if episodes is not None and episodes.running else 0
+
+
 # The threads a recording runs for its own session; the reaper outlives sessions.
 _RECORDER_THREADS = frozenset({"recording-feed", "recording-watch"})
 
@@ -379,6 +421,10 @@ def build_app(
             "step_requests": _step_requests(runner),
             "input_streams": _input_streams(runner),
             "avatar_replies": _avatar_replies(runner),
+            "observed_states": _observed_states(runner),
+            "connection_roles": _connection_roles(runner),
+            "executed_reports": _executed_reports(runner),
+            "running_episodes": _running_episodes(runner),
             "recorder_threads": _recorder_threads(runner),
             "tasks": len(asyncio.all_tasks()),
             "executor_threads": _executor_threads(),

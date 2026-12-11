@@ -2082,6 +2082,64 @@ async def test_each_reported_step_is_journalled_with_its_number(started_runner: 
     assert move.from_state is move.to_state
 
 
+def _step_records(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
+    """The fields of each ``step completed`` record, as a log line shows them: ``None`` left out."""
+    return [
+        {
+            key: value
+            for key, value in getattr(record, "reactor_fields", {}).items()
+            if value is not None
+        }
+        for record in caplog.records
+        if record.getMessage() == "step completed" and record.levelno == logging.DEBUG
+    ]
+
+
+async def test_each_reported_step_is_logged_with_its_number_and_time(
+    started_runner: Runner, caplog: pytest.LogCaptureFixture
+) -> None:
+    started_runner.start_session({})
+    with caplog.at_level(logging.DEBUG, logger="reactor_runtime.runner.runner"):
+        started_runner._record_step(
+            CompletedStep(bundle=None, elapsed=0.25, session=started_runner._sessions_posted)
+        )
+        started_runner._record_step(
+            CompletedStep(
+                bundle=None,
+                error="RuntimeError: out of memory",
+                elapsed=0.5,
+                session=started_runner._sessions_posted,
+            )
+        )
+
+    assert _step_records(caplog) == [
+        {"step": 1, "elapsed_seconds": 0.25},
+        {"step": 2, "elapsed_seconds": 0.5, "error": "RuntimeError: out of memory"},
+    ]
+
+
+async def test_a_step_reported_without_a_time_is_logged_without_one(
+    started_runner: Runner, caplog: pytest.LogCaptureFixture
+) -> None:
+    started_runner.start_session({})
+    with caplog.at_level(logging.DEBUG, logger="reactor_runtime.runner.runner"):
+        started_runner._record_step(_step(started_runner))
+
+    assert _step_records(caplog) == [{"step": 1}]
+
+
+async def test_a_step_is_not_logged_at_info(
+    started_runner: Runner, caplog: pytest.LogCaptureFixture
+) -> None:
+    started_runner.start_session({})
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.runner.runner"):
+        started_runner._record_step(
+            CompletedStep(bundle=None, elapsed=0.25, session=started_runner._sessions_posted)
+        )
+
+    assert not [record for record in caplog.records if record.getMessage() == "step completed"]
+
+
 async def test_step_numbers_start_over_with_each_session(started_runner: Runner) -> None:
     started_runner.start_session({})
     started_runner._record_step(_step(started_runner))
@@ -2175,6 +2233,28 @@ async def test_a_starting_command_failure_fails_the_remaining_steps(
     await started_runner._drain_teardown()
     _expect_state(started_runner, SessionState.READY)
     assert called == []
+
+
+async def test_a_starting_command_failure_logs_the_range_of_failed_steps_once(
+    started_runner: Runner, caplog: pytest.LogCaptureFixture
+) -> None:
+    started_runner.start_session({"steps": 4})
+    started_runner._record_step(_step(started_runner))
+
+    with caplog.at_level(logging.DEBUG, logger="reactor_runtime.runner.runner"):
+        started_runner._emit_handler_failure(
+            _REFUSAL, SYSTEM_CONN_ID, _starting_request(started_runner)
+        )
+
+    summaries = [
+        getattr(record, "reactor_fields", {})
+        for record in caplog.records
+        if record.getMessage() == "a starting command's handler failed; failing the remaining steps"
+    ]
+    assert len(summaries) == 1
+    assert (summaries[0]["first"], summaries[0]["last"]) == (2, 4)
+    # The failed steps never ran, so none gets a step completed record.
+    assert not [r for r in caplog.records if r.getMessage() == "step completed"]
 
 
 async def test_a_starting_command_failure_before_any_step_fails_every_step(
@@ -2365,6 +2445,10 @@ def _saved_result(runner: Runner, step: int) -> dict[str, Any]:
     assert store.root is not None
     path = store.root / _SAVING_SESSION_ID / str(step) / "result.json"
     return json.loads(path.read_text())
+
+
+async def test_the_loaded_model_is_told_how_steps_are_saved(saving_runner: Runner) -> None:
+    assert created_models[-1]._step_results is saving_runner._cfg.step_results
 
 
 async def test_a_saved_step_is_journalled_saved_then_ready(saving_runner: Runner) -> None:
@@ -2770,7 +2854,7 @@ async def test_moderated_stop_ends_the_session_as_moderated(
     events = _record_reactor_events(started_runner, monkeypatch)
     started_runner.start_session({})
     started_runner.stop_session(moderated=True)
-    await asyncio.sleep(0.01)
+    await _until_ready(started_runner)
     ended = [e for e in events if isinstance(e, SessionEnded)]
     assert len(ended) == 1
     assert ended[0].reason is EndReason.MODERATED
@@ -2854,7 +2938,7 @@ async def test_reasoned_stop_ends_the_session_as_stopped(
     events = _record_reactor_events(started_runner, monkeypatch)
     started_runner.start_session({})
     started_runner.stop_session(reason="deployment")
-    await asyncio.sleep(0.01)
+    await _until_ready(started_runner)
     ended = [e for e in events if isinstance(e, SessionEnded)]
     assert len(ended) == 1
     assert ended[0].reason is EndReason.STOPPED

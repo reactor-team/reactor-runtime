@@ -43,7 +43,9 @@ class StepCompleted:
             returns on the default step loop. See :class:`LocalFile` for when
             the original may be removed, the copy's cost, and its errors.
         error: Why the step failed, or ``None`` when it worked.
-        elapsed: Wall-clock seconds the step took, when measured.
+        elapsed: Wall-clock seconds the step took, when measured. The runtime
+            logs it with each step; :meth:`ReactorCore.complete_step`
+            documents the record.
         data: What the step returned besides its media, for the client that
             requested it: an action chunk, a score, a dict. Bytes are sent as
             they are, and a dict is encoded as compact UTF-8 JSON when the

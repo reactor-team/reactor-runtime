@@ -138,6 +138,10 @@ def test_exact_metrics_cover_every_count() -> None:
         "live_recorder_threads",
         "live_input_streams",
         "live_avatar_replies",
+        "live_observed_states",
+        "live_connection_roles",
+        "live_executed_reports",
+        "live_episodes",
         "tasks",
         "child_processes",
     ]
@@ -159,6 +163,42 @@ def test_a_recorder_thread_left_alive_fails_its_cycle() -> None:
     [threads] = [m for m in exact_metrics(samples) if m.name == "live_recorder_threads"]
 
     assert threads.status == "fail"
+
+
+def test_an_observed_state_left_behind_fails_its_cycle() -> None:
+    samples = _samples(4)
+    samples[2] = dataclasses.replace(samples[2], live_observed_states=1)
+
+    [states] = [m for m in exact_metrics(samples) if m.name == "live_observed_states"]
+
+    assert states.status == "fail"
+
+
+def test_a_connection_role_left_behind_fails_its_cycle() -> None:
+    samples = _samples(4)
+    samples[2] = dataclasses.replace(samples[2], live_connection_roles=1)
+
+    [roles] = [m for m in exact_metrics(samples) if m.name == "live_connection_roles"]
+
+    assert roles.status == "fail"
+
+
+def test_an_executed_report_left_behind_fails_its_cycle() -> None:
+    samples = _samples(4)
+    samples[2] = dataclasses.replace(samples[2], live_executed_reports=1)
+
+    [reports] = [m for m in exact_metrics(samples) if m.name == "live_executed_reports"]
+
+    assert reports.status == "fail"
+
+
+def test_an_episode_left_running_fails_its_cycle() -> None:
+    samples = _samples(4)
+    samples[2] = dataclasses.replace(samples[2], live_episodes=1)
+
+    [episodes] = [m for m in exact_metrics(samples) if m.name == "live_episodes"]
+
+    assert episodes.status == "fail"
 
 
 def test_a_step_decoder_left_alive_fails_its_cycle() -> None:

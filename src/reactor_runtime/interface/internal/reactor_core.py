@@ -27,6 +27,7 @@ import numpy.typing as npt
 
 from reactor_runtime.core.local_file import LocalFile, OwnedLocalFile, adopt_files, discard_files
 from reactor_runtime.core.model import Command, ReactorEvent
+from reactor_runtime.core.service import StepResultsConfig
 from reactor_runtime.core.values import (
     CommandFailure,
     CompletedStep,
@@ -204,9 +205,32 @@ class OutputStream:
             compute_time: Wall-clock seconds spent producing it, if measured.
             drop: Discard overflow downstream instead of waiting for room.
         """
+        await self._emit_bundle(self._core._to_bundle(output), compute_time=compute_time, drop=drop)
+
+    async def _emit_together(
+        self,
+        outputs: Sequence[Output],
+        *,
+        compute_time: float | None = None,
+        drop: bool = False,
+    ) -> None:
+        """Hand several outputs, each one frame of distinct tracks, downstream as one chunk.
+
+        Their frames play on the same tick, at one rate, as if one output held
+        every track; a connection's pacer then sees one stream of chunks
+        rather than one per output, each overwriting the other's rate.
+        """
+        tracks: dict[str, TrackData] = {}
+        for output in outputs:
+            tracks.update(self._core._to_bundle(output).tracks)
+        await self._emit_bundle(MediaBundle(tracks=tracks), compute_time=compute_time, drop=drop)
+
+    async def _emit_bundle(
+        self, bundle: MediaBundle, *, compute_time: float | None, drop: bool
+    ) -> None:
+        """Hand *bundle* to the bound media sink as a chunk, as :meth:`emit` does."""
         emitted_at = time.perf_counter()
         core = self._core
-        bundle = core._to_bundle(output)
         n_frames = bundle.frame_count
         fps = core._playout_rate(n_frames, compute_time)
         core._last_emit_fps = fps
@@ -397,6 +421,7 @@ class ReactorCore:
     _out_command_timing: CommandTimingSink | None
     _out_frame_timing: FrameTimingSink | None
     _out_step_refusal: StepRefusalSink | None
+    _step_results: StepResultsConfig
     _sessions_started: int
     _last_emit_fps: float | None
     _media_ops: MediaOps | None
@@ -452,6 +477,9 @@ class ReactorCore:
         self._out_command_timing = None
         self._out_frame_timing = None
         self._out_step_refusal = None
+        # How the runtime saves each finished step, as the manifest says; off
+        # until the bridge binds the runtime's.
+        self._step_results = StepResultsConfig()
         # How many session starts the model has received, kept by the
         # subclass's dispatcher. A step report carries it, so the runtime can
         # set apart a late report from a session that has ended.
@@ -531,7 +559,11 @@ class ReactorCore:
         its own ``run()`` calls it each time it finishes a unit of work, for
         example a built clip. The runtime counts each report against the
         session's step limit and, when the model's manifest turns step results
-        on, saves it. The output is handed over as it is, so a model must not
+        on, saves it. It also logs each report once at DEBUG as ``step
+        completed``, with the step's number in the session as ``step``, its
+        ``elapsed`` as ``elapsed_seconds`` when set, and its ``error`` when the
+        step failed; the record shows when the process runs with
+        ``REACTOR_LOG_LEVEL=DEBUG``. The output is handed over as it is, so a model must not
         change its arrays after reporting them.
 
         Each :class:`LocalFile` in ``step.files`` is copied before this call
@@ -681,6 +713,15 @@ class ReactorCore:
         is: a model's override of that keeps working.
         """
         self._out_step_refusal = step_refusal
+
+    def _bind_step_results(self, config: StepResultsConfig) -> None:
+        """Bind how the runtime saves each finished step. Called once by the bridge.
+
+        A model reads it to skip work for files the runtime would not keep,
+        and to encode the ones it keeps with the manifest's codec settings.
+        Until it is called, step results are off.
+        """
+        self._step_results = config
 
     def bind_output(
         self,
