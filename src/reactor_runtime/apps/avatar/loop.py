@@ -162,6 +162,7 @@ class _AvatarLoop:
         self.pacing = Pacing(
             fps=round(cls.fps),
             chunk_frames=cast(int, cls.chunk_frames),
+            min_queued_video_s=cls.min_queued_video_s,
         )
         self.clock: Callable[[], float] = time.monotonic
         self.client: ModelClient[AvatarInput, AvatarOutput] | None = None

@@ -219,3 +219,17 @@ async def test_a_session_ending_while_the_frames_are_handed_over_again_drops_the
 def test_an_unknown_setting_is_refused_at_definition(value: object) -> None:
     with pytest.raises(TypeError, match="interrupted_frames"):
         type("Bad", (Face,), {"interrupted_frames": value})
+
+
+@pytest.mark.parametrize("value", [0, -0.1, "0.2", True])
+def test_a_minimum_queue_that_is_not_a_positive_number_is_refused(value: object) -> None:
+    with pytest.raises(TypeError, match="min_queued_video_s"):
+        type("Bad", (Face,), {"min_queued_video_s": value})
+
+
+def test_the_minimum_queue_reaches_the_planner() -> None:
+    class Close(Face):
+        min_queued_video_s = 0.15
+
+    assert Close()._avatar.pacing.speech_margin == 0.15
+    assert Face()._avatar.pacing.speech_margin == Face.chunk_frames / Face.fps

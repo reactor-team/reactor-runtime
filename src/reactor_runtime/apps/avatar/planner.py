@@ -6,8 +6,10 @@ playout rate. The playback reports and ``avatar_state`` are timed on it.
 
 :class:`Planner` decides what the next ``generate()`` call renders. A reply's
 speech goes first, once a chunk of it is in or its end has arrived, as soon
-as the queued video has dropped to one render time plus one chunk: the next
-chunk then lands before playback runs out, with a chunk to spare. Otherwise
+as the queued video has dropped to one render time plus a margin, one chunk
+unless the class sets ``min_queued_video_s``: the next chunk then lands
+before playback runs out, with that margin to spare, so while a reply plays
+between the margin and the margin plus one chunk stays queued. Otherwise
 the planner waits until the queued video runs low, then plans a silent call,
 or a listening one while the user talks.
 
@@ -61,15 +63,25 @@ class Pacing:
         fps: The playout rate, in frames per second.
         chunk_frames: The frames of one chunk, what one ``generate()`` call
             renders at most.
+        min_queued_video_s: The least video, in seconds, kept queued ahead
+            of playback while a reply plays; ``None`` for one chunk.
     """
 
     fps: int
     chunk_frames: int
+    min_queued_video_s: float | None = None
 
     @property
     def chunk_seconds(self) -> float:
         """Seconds of video one full chunk plays for."""
         return self.chunk_frames / self.fps
+
+    @property
+    def speech_margin(self) -> float:
+        """Seconds of video queued, beyond one render time, when a reply's next call starts."""
+        if self.min_queued_video_s is None:
+            return self.chunk_seconds
+        return self.min_queued_video_s
 
     @property
     def samples_per_frame(self) -> int:
@@ -117,7 +129,7 @@ class Planner:
         lead = self.playout.lead(now)
         reply = replies.next_speech()
         if reply is not None and (reply.pending >= self.pacing.chunk_samples or reply.ended):
-            if lead > self.render_s + self.pacing.chunk_seconds:
+            if lead > self.render_s + self.pacing.speech_margin:
                 return None
             return Plan("speech", reply)
         if lead > self.render_s + IDLE_MARGIN_S:

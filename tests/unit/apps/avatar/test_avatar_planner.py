@@ -135,3 +135,41 @@ def test_an_interrupt_cuts_the_clock() -> None:
 
     assert planner.playout.lead(0.2) == 0.0
     assert kind(planner.next(Replies(), 0.2)) == "silent"
+
+
+def test_speech_starts_once_the_queued_video_drops_to_a_render_time_and_the_set_minimum() -> None:
+    pacing = Pacing(fps=25, chunk_frames=10, min_queued_video_s=0.1)
+    planner = Planner(pacing, now=0.0)
+    planner.playout.schedule(0.0, 2.0)
+    replies = Replies()
+    replies.receive("r", speech(pacing.chunk_samples))
+    due = 2.0 - (planner.render_s + 0.1)
+
+    assert planner.next(replies, due - 0.01) is None
+    assert kind(planner.next(replies, due + 0.01)) == "speech"
+
+
+def test_while_a_reply_plays_between_the_minimum_and_one_chunk_more_stays_queued() -> None:
+    for minimum in (None, 0.1):
+        pacing = Pacing(fps=25, chunk_frames=10, min_queued_video_s=minimum)
+        planner = Planner(pacing, now=0.0)
+        render = planner.render_s
+        replies = Replies()
+        replies.receive("r", speech(pacing.chunk_samples * 40))
+        now, lowest, highest = 0.0, float("inf"), 0.0
+        for step in range(30):
+            while planner.next(replies, now) is None:
+                now += 0.001
+            plan = planner.next(replies, now)
+            assert plan is not None
+            assert plan.reply is not None
+            plan.reply.take(pacing.chunk_samples)
+            now += render
+            before = planner.playout.lead(now)
+            planner.place(now, pacing.chunk_frames, speech=True, opens_reply=False)
+            if step >= 10:  # once the queue has filled from empty
+                lowest = min(lowest, before)
+                highest = max(highest, planner.playout.lead(now))
+        margin = pacing.speech_margin
+        assert margin - 0.002 <= lowest <= margin + 0.002
+        assert abs(highest - (margin + pacing.chunk_seconds)) <= 0.002

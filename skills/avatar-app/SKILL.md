@@ -47,12 +47,15 @@ class Talker(ReactorAvatarApp):
   frames, as it was trained to; each `generate()` call gets one chunk's speech
   and returns one chunk. The class needs it before the first call, to know how
   much speech to hand over and when enough of a reply has arrived.
-- **Optional settings:** `sample_rate` (24 kHz), `lookahead`, and
-  `default_portrait` (relative to the model's module). The docstring of
-  `reactor_runtime.apps.avatar.ReactorAvatarApp` states each limit. How far
-  ahead of playback the class renders is not a setting: it starts the next
-  chunk of a reply once the queued video drops to one measured render time
-  plus one chunk.
+- **Optional settings:** `sample_rate` (24 kHz), `lookahead`,
+  `default_portrait` (relative to the model's module), `interrupted_frames`
+  (see Interrupts) and `min_queued_video_s`. The docstring of
+  `reactor_runtime.apps.avatar.ReactorAvatarApp` states each limit. The class
+  starts the next chunk of a reply once the queued video drops to one measured
+  render time plus `min_queued_video_s` (one chunk unless set), so that much
+  to that much plus a chunk stays queued while a reply plays. A model whose
+  render times vary little sets it lower, above their spread, to bring the
+  picture closer to the speech and shorten what plays out after an interrupt.
 - **Reset per session** in a `@session_started` hook. The class runs it before
   the session's first call and never while a call renders.
 - **Never write `run()`**, and never a private name the class already uses: a

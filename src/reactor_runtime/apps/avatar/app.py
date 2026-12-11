@@ -138,6 +138,16 @@ class ReactorAvatarApp(ReactorApp):
             (:meth:`on_interrupt` is not called for them). Speech not yet
             handed to the model, and every reply with no frames in playout
             yet, are dropped with every setting.
+        min_queued_video_s: The least video, in seconds, kept queued ahead of
+            playback while a reply plays; ``None`` (the default) for one
+            chunk. A reply's next call starts once the queued video drops to
+            one measured render time plus this, so between this and this plus
+            one chunk stays queued: it is how far the picture runs ahead of
+            the speech it shows, and, with a ``play_`` setting of
+            ``interrupted_frames``, part of what plays out after an interrupt.
+            A call that renders slower than usual by more than this leaves
+            playback with nothing to show for that much: set it above the
+            spread of the model's render times. A positive number of seconds.
 
     The model-server split:
         A class that writes no ``generate()`` is the application half of a
@@ -162,6 +172,7 @@ class ReactorAvatarApp(ReactorApp):
     lookahead: ClassVar[bool] = False
     default_portrait: ClassVar[str | None] = None
     interrupted_frames: ClassVar[InterruptedFrames] = "drop"
+    min_queued_video_s: ClassVar[float | None] = None
 
     manifest: ClassVar[Mapping[str, Any]] = _LIVEKIT_AVATAR_PROTOCOL
 
@@ -344,6 +355,10 @@ def _check_settings(cls: type[ReactorAvatarApp]) -> None:
     if "interrupted_frames" in defined and defined["interrupted_frames"] not in INTERRUPTED_FRAMES:
         choices = ", ".join(map(repr, INTERRUPTED_FRAMES))
         raise TypeError(f"{cls.__name__}.interrupted_frames must be one of {choices}")
+    if "min_queued_video_s" in defined and not _positive_seconds(defined["min_queued_video_s"]):
+        raise TypeError(
+            f"{cls.__name__}.min_queued_video_s must be a positive number of seconds or None"
+        )
 
 
 def _require_settings(cls: type[ReactorAvatarApp]) -> None:
@@ -365,3 +380,9 @@ def _require_settings(cls: type[ReactorAvatarApp]) -> None:
 
 def _positive_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _positive_seconds(value: object) -> bool:
+    if value is None:
+        return True
+    return isinstance(value, int | float) and not isinstance(value, bool) and value > 0
