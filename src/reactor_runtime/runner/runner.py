@@ -1235,7 +1235,9 @@ class Runner(ServiceComponent, ConnectionSink):
             )
 
     def _save_step(self, step: CompletedStep, messages: tuple[dict[str, Any], ...] = ()) -> bool:
-        """Number a step of the current session, offer it to the store, and journal it.
+        """Number a step of the current session, log it, offer it to the store, and journal it.
+
+        The log record is the one :meth:`ReactorCore.complete_step` documents.
 
         Returns:
             Whether the store took the step, so a folder follows for it.
@@ -1246,6 +1248,12 @@ class Runner(ServiceComponent, ConnectionSink):
             self._steps_completed = step.request.index
         else:
             self._steps_completed += 1
+        logger.debug(
+            "step completed",
+            step=self._steps_completed,
+            elapsed_seconds=None if step.elapsed is None else round(step.elapsed, 4),
+            error=step.error,
+        )
         saved = self._step_store is not None and self._step_store.admit(
             self._recording_id, self._steps_completed, step, messages
         )
@@ -2185,6 +2193,8 @@ class Runner(ServiceComponent, ConnectionSink):
             logger.info(
                 "a starting command's handler failed; failing the remaining steps",
                 code=failure.code,
+                first=self._steps_completed + 1,
+                last=limit,
             )
             self._fail_remaining_steps(limit, failure.message, captured)
 
