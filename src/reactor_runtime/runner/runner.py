@@ -1237,12 +1237,7 @@ class Runner(ServiceComponent, ConnectionSink):
     def _save_step(self, step: CompletedStep, messages: tuple[dict[str, Any], ...] = ()) -> bool:
         """Number a step of the current session, log it, offer it to the store, and journal it.
 
-        Each step is logged once at DEBUG as ``step completed``, with its number
-        in the session as ``step``, the wall-clock seconds it took as
-        ``elapsed_seconds`` (left out when the report carries no time), and,
-        for a failed step, its ``error``. So every model's per-step time is in
-        the server log without code of its own, when the process runs with
-        ``REACTOR_LOG_LEVEL=DEBUG``.
+        The log record is the one :meth:`ReactorCore.complete_step` documents.
 
         Returns:
             Whether the store took the step, so a folder follows for it.
@@ -2198,6 +2193,8 @@ class Runner(ServiceComponent, ConnectionSink):
             logger.info(
                 "a starting command's handler failed; failing the remaining steps",
                 code=failure.code,
+                first=self._steps_completed + 1,
+                last=limit,
             )
             self._fail_remaining_steps(limit, failure.message, captured)
 

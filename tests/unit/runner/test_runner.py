@@ -2235,6 +2235,28 @@ async def test_a_starting_command_failure_fails_the_remaining_steps(
     assert called == []
 
 
+async def test_a_starting_command_failure_logs_the_range_of_failed_steps_once(
+    started_runner: Runner, caplog: pytest.LogCaptureFixture
+) -> None:
+    started_runner.start_session({"steps": 4})
+    started_runner._record_step(_step(started_runner))
+
+    with caplog.at_level(logging.DEBUG, logger="reactor_runtime.runner.runner"):
+        started_runner._emit_handler_failure(
+            _REFUSAL, SYSTEM_CONN_ID, _starting_request(started_runner)
+        )
+
+    summaries = [
+        getattr(record, "reactor_fields", {})
+        for record in caplog.records
+        if record.getMessage() == "a starting command's handler failed; failing the remaining steps"
+    ]
+    assert len(summaries) == 1
+    assert (summaries[0]["first"], summaries[0]["last"]) == (2, 4)
+    # The failed steps never ran, so none gets a step completed record.
+    assert not [r for r in caplog.records if r.getMessage() == "step completed"]
+
+
 async def test_a_starting_command_failure_before_any_step_fails_every_step(
     started_runner: Runner,
 ) -> None:
