@@ -27,6 +27,7 @@ import numpy.typing as npt
 
 from reactor_runtime.core.local_file import LocalFile, OwnedLocalFile, adopt_files, discard_files
 from reactor_runtime.core.model import Command, ReactorEvent
+from reactor_runtime.core.service import StepResultsConfig
 from reactor_runtime.core.values import (
     CommandFailure,
     CompletedStep,
@@ -42,6 +43,7 @@ from reactor_runtime.core.values import (
 )
 from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.internal.input_buffer import InputBuffer
+from reactor_runtime.interface.internal.subclass_guard import refuse_replaced_private_names
 from reactor_runtime.interface.tracks import MediaInput, Metadata, Output
 from reactor_runtime.interface.tracks.output import encode_metadata
 
@@ -203,9 +205,32 @@ class OutputStream:
             compute_time: Wall-clock seconds spent producing it, if measured.
             drop: Discard overflow downstream instead of waiting for room.
         """
+        await self._emit_bundle(self._core._to_bundle(output), compute_time=compute_time, drop=drop)
+
+    async def _emit_together(
+        self,
+        outputs: Sequence[Output],
+        *,
+        compute_time: float | None = None,
+        drop: bool = False,
+    ) -> None:
+        """Hand several outputs, each one frame of distinct tracks, downstream as one chunk.
+
+        Their frames play on the same tick, at one rate, as if one output held
+        every track; a connection's pacer then sees one stream of chunks
+        rather than one per output, each overwriting the other's rate.
+        """
+        tracks: dict[str, TrackData] = {}
+        for output in outputs:
+            tracks.update(self._core._to_bundle(output).tracks)
+        await self._emit_bundle(MediaBundle(tracks=tracks), compute_time=compute_time, drop=drop)
+
+    async def _emit_bundle(
+        self, bundle: MediaBundle, *, compute_time: float | None, drop: bool
+    ) -> None:
+        """Hand *bundle* to the bound media sink as a chunk, as :meth:`emit` does."""
         emitted_at = time.perf_counter()
         core = self._core
-        bundle = core._to_bundle(output)
         n_frames = bundle.frame_count
         fps = core._playout_rate(n_frames, compute_time)
         core._last_emit_fps = fps
@@ -218,6 +243,7 @@ class OutputStream:
                 wait=not drop,
                 session=core._sessions_started if session is None else session,
                 emitted_at=emitted_at,
+                flushes=core._flushes,
             )
             await asyncio.to_thread(core._out_media, chunk)
         await asyncio.sleep(0)
@@ -227,7 +253,9 @@ class OutputStream:
 
         Call it when generation resets or restarts, so nothing of the old
         content plays after the cut. Releases a producer blocked in
-        :meth:`emit` and discards the rest of its chunk. The audio a
+        :meth:`emit` and discards the rest of its chunk, and a chunk an
+        :meth:`emit` started before the flush handed over, which may still be
+        on its way to the connections, does not play either. The audio a
         transport holds for its wire is dropped too, so the sound stops at
         the cut. The session recording is not flushed — a playout cut is not
         an archive boundary.
@@ -240,6 +268,7 @@ class OutputStream:
         """
         ops = self._core._media_ops
         if ops is not None:
+            self._core._flushes += 1
             ops.flush(hold)
 
 
@@ -378,12 +407,48 @@ class ReactorCore:
     output: OutputStream
     """The model's handle onto its outbound media stream."""
 
+    # Set in __init__, and declared here so that a subclass naming one of them
+    # in its class body is refused like any other private name of the runtime.
+    _loop: asyncio.AbstractEventLoop
+    _thread: threading.Thread | None
+    _loop_task: asyncio.Task[None] | None
+    _inbound_q: asyncio.Queue[Inbound] | None
+    _queued_push: tuple[PushEnvelope, dict[str, deque[FrameSource]]] | None
+    _out_broadcast: BroadcastSink | None
+    _out_addressed: AddressedSink | None
+    _out_media: MediaSink | None
+    _out_step: StepSink | None
+    _out_command_timing: CommandTimingSink | None
+    _out_frame_timing: FrameTimingSink | None
+    _out_step_refusal: StepRefusalSink | None
+    _step_results: StepResultsConfig
+    _sessions_started: int
+    _last_emit_fps: float | None
+    _media_ops: MediaOps | None
+    _flushes: int
+    _on_failure: FailureSink | None
+    _crash: BaseException | None
+    _crash_closed: bool
+    _crash_lock: threading.Lock
+    _input_buffers: dict[str, InputBuffer]
+
     def __init_subclass__(cls, **kwargs: object) -> None:
-        """Refuse a subclass that overrides a method the runtime owns.
+        """Refuse a subclass that replaces a method or a private name the runtime owns.
+
+        The runtime calls its private methods and reads its private attributes
+        by name, so a subclass that defines one of them, even as an unrelated
+        helper, breaks the runtime with no error of its own: a ``_fail`` helper,
+        for example, stops command dispatch at the first refused command. A
+        private name is one with a single leading underscore, defined or
+        annotated in the body of a runtime class. Classes inside the
+        ``reactor_runtime`` package, such as the applications built on
+        :class:`ReactorApp`, may override the hooks meant for them.
 
         Raises:
             TypeError: The subclass defines ``crash``, or inherits one other than the
-                runtime's (from a mixin before the runtime's base).
+                runtime's (from a mixin before the runtime's base); or the subclass,
+                or a class before the runtime's in its bases, defines a private
+                name a runtime class defines.
         """
         super().__init_subclass__(**kwargs)
         if getattr(cls, "crash", None) is not ReactorCore.crash:
@@ -392,42 +457,50 @@ class ReactorCore:
                 'the method another name, and use @event(name="crash") if clients send a '
                 "command called crash"
             )
+        refuse_replaced_private_names(cls)
 
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
-        self._thread: threading.Thread | None = None
-        self._loop_task: asyncio.Task[None] | None = None
+        self._thread = None
+        self._loop_task = None
 
-        self._inbound_q: asyncio.Queue[Inbound] | None = None
+        self._inbound_q = None
         # The push last put on the inbound queue, and its frames by track, until
         # the queue takes it or anything else is put behind it. Kept on the
         # model loop only.
-        self._queued_push: tuple[PushEnvelope, dict[str, deque[FrameSource]]] | None = None
+        self._queued_push = None
 
-        self._out_broadcast: BroadcastSink | None = None
-        self._out_addressed: AddressedSink | None = None
-        self._out_media: MediaSink | None = None
-        self._out_step: StepSink | None = None
-        self._out_command_timing: CommandTimingSink | None = None
-        self._out_frame_timing: FrameTimingSink | None = None
-        self._out_step_refusal: StepRefusalSink | None = None
+        self._out_broadcast = None
+        self._out_addressed = None
+        self._out_media = None
+        self._out_step = None
+        self._out_command_timing = None
+        self._out_frame_timing = None
+        self._out_step_refusal = None
+        # How the runtime saves each finished step, as the manifest says; off
+        # until the bridge binds the runtime's.
+        self._step_results = StepResultsConfig()
         # How many session starts the model has received, kept by the
         # subclass's dispatcher. A step report carries it, so the runtime can
         # set apart a late report from a session that has ended.
         self._sessions_started = 0
         # The rate the last emission played at, which a step reported through
         # complete_step() is saved at.
-        self._last_emit_fps: float | None = None
-        self._media_ops: MediaOps | None = None
-        self._on_failure: FailureSink | None = None
-        self._crash: BaseException | None = None
+        self._last_emit_fps = None
+        self._media_ops = None
+        # How many flushes the model has asked for since its outbound ops were
+        # bound. Each emitted chunk carries it, so a flush cuts a chunk the
+        # model emitted before it even while the chunk is on its way.
+        self._flushes = 0
+        self._on_failure = None
+        self._crash = None
         # Set with the lifecycle's last read of _crash: a crash() after it
         # changes nothing, as its docstring says.
         self._crash_closed = False
         self._crash_lock = threading.Lock()
         self.output = OutputStream(self)
 
-        self._input_buffers: dict[str, InputBuffer] = {}
+        self._input_buffers = {}
         self._wire_input_buffers()
 
     # -- author hooks ---------------------------------------------------------
@@ -640,6 +713,15 @@ class ReactorCore:
         is: a model's override of that keeps working.
         """
         self._out_step_refusal = step_refusal
+
+    def _bind_step_results(self, config: StepResultsConfig) -> None:
+        """Bind how the runtime saves each finished step. Called once by the bridge.
+
+        A model reads it to skip work for files the runtime would not keep,
+        and to encode the ones it keeps with the manifest's codec settings.
+        Until it is called, step results are off.
+        """
+        self._step_results = config
 
     def bind_output(
         self,

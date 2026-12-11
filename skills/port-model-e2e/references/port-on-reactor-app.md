@@ -43,9 +43,9 @@ does (below).
   tests/                # GPU-free tests
 ```
 
-## 1. Vendor the source whole, then edit in place
+## 1. Pin the complete source
 
-Copy the research repo into the model directory **whole**, at the exact commit
+For a standalone port, copy the research repo into the model directory **whole**, at the exact commit
 Phase 2 recorded plus the Phase 3 refactor commits when there were any, with
 its licence file. Edit it in place and keep the edits
 small enough to read as a diff against that commit. Do not cherry-pick the
@@ -53,7 +53,11 @@ modules the example imports: research code reaches helpers through dynamic
 imports, config-named classes and relative paths, and a partial copy fails at
 the first code path the example did not exercise.
 
-The model half wraps the vendored code. It imports nothing from
+For a Cookbook contribution, check out the pinned source in `build.run` and put edits to upstream
+modules in `upstream_patched/`. Follow the [Cookbook authoring guidelines](https://github.com/reactor-team/reactor-cookbook/blob/main/GUIDELINES.md)
+for loading and verifying those modules.
+
+The model half wraps the pinned source. It imports nothing from
 `reactor_runtime`, so the replay driver and the unit tests can construct it
 without a server.
 
@@ -166,6 +170,11 @@ pattern). Live controls ride every step input.
   session itself ends, its connections are torn down without `@disconnected` (see that
   decorator's docstring), so the counter never returns to zero and the next session
   runs on the last one's state.
+- **A seed reset invalidates in-flight chunks.** Extend the
+  [`seed_id` / `applied_seed_id` handshake](../../../examples/waypoint/waypoint.py) by advancing
+  `seed_id` on every reset, even when the seed image stays the same. Echo the input's `seed_id` in
+  each result. In `process_output()`, drop a result with an old ID before updating `applied_seed_id`
+  or publishing frames or progress. Test a reset while a chunk is in flight.
 
 ## 6. Warm-up covers every shape a client can produce
 
@@ -312,6 +321,28 @@ Each names the public symbol whose docstring states it.
   subclass extends an inherited hook by overriding the method and calling
   `super()`. A second method marked with the same hook fails when the class is
   defined (`reactor_runtime.ReactorApp`).
+- **The runtime's private names are its own.** A subclass that defines a name
+  the runtime uses privately, such as `_fail`, fails when the class is defined
+  (`reactor_runtime.ReactorApp`). Give a port's helpers names of their own.
+- **Every input track takes streams.** A client can push a run of frames with
+  a start and an end, such as one utterance, in a streamed session or a
+  stepped one; the model reads it frame by frame, tagged with its stream id,
+  and an empty frame ends it (`TrackFrames.stream_id` in the wire protocol,
+  `proto/reactor_wire/v1/step.proto`). A stream's frames are raw, never
+  encoded. This interface is experimental and may change in a minor release.
+- **A class can bring its own LiveKit block.** Its `manifest` class attribute
+  holds the `livekit` block of `reactor.yaml` that describes the model, and
+  the manifest's own block adds to it (`reactor_runtime.ReactorApp.manifest`).
+- **A robot policy is a `reactor_runtime.apps.robot.ReactorRobotApp`.** It
+  writes `load()` and `generate(obs)`, and turns an `Observation`, the camera
+  frames and robot state of one capture joined by their capture stamp, into
+  `Actions`; the class runs the readers, the synchronizer, the roles and the
+  episodes, in streamed and stepped sessions (`reactor_runtime.apps.robot`).
+  This interface is experimental and may change in a minor release.
+- **A talking avatar is a `reactor_runtime.apps.avatar.ReactorAvatarApp`.** It
+  declares `fps` and `chunk_frames` and writes `generate()`; the class runs
+  the rest (`skills/avatar-app`). This interface is experimental and may
+  change in a minor release.
 - **Session hooks, not connection hooks, for per-session work.**
   `reactor_runtime.session_started` and `reactor_runtime.session_ended` fire
   once per session; `reactor_runtime.disconnected` does not fire when the

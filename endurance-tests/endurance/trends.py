@@ -132,6 +132,28 @@ class Sample:
     # The recorder's per-session threads still alive while no session is
     # being recorded: a recording that did not unwind with its session.
     live_recorder_threads: int = 0
+    # Streams a client pushed on the data channel that the runtime still
+    # holds open, with no client connected.
+    live_input_streams: int = 0
+    # The replies and calls a talking avatar holds for a session, with no
+    # session running.
+    live_avatar_replies: int = 0
+    # Stamped robot states a robot model still keeps from observe messages,
+    # with no client connected.
+    # Stamped robot inputs a robot model still keeps, observe states and the
+    # frames and states its synchronizer and history window hold, with no
+    # client connected.
+    live_observed_states: int = 0
+    # Connections a robot model still keeps a role for, with no client
+    # connected.
+    live_connection_roles: int = 0
+    # What a robot model still keeps of its executed reports, the chunk it
+    # sent, the report it waits for and the rows reported, with no client
+    # connected.
+    live_executed_reports: int = 0
+    # Episodes a robot model still keeps running, with no client connected:
+    # the robot left without its episode ending.
+    live_episodes: int = 0
 
 
 def cpu_deltas(samples: list[Sample]) -> list[float]:
@@ -437,6 +459,12 @@ ZERO_FIELDS = (
     "live_step_encoders",
     "live_local_files",
     "live_recorder_threads",
+    "live_input_streams",
+    "live_avatar_replies",
+    "live_observed_states",
+    "live_connection_roles",
+    "live_executed_reports",
+    "live_episodes",
 )
 
 

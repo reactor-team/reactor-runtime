@@ -1,5 +1,8 @@
+import logging
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import pytest
 
@@ -17,7 +20,7 @@ from reactor_runtime.core import (
     SharedMemoryConfig,
     StepResultsConfig,
 )
-from reactor_runtime.manifest import import_model_class, load_config
+from reactor_runtime.manifest import import_model_class, load_config, resolve_livekit
 
 _MANIFEST = """\
 model:
@@ -462,6 +465,199 @@ def test_livekit_check_refuses_a_name_the_model_does_not_declare(
         config.check(commands={"c"}, messages={"d"}, input_tracks={"t"})
 
 
+def test_a_livekit_block_names_the_keys_it_holds(tmp_path: Path) -> None:
+    manifest = tmp_path / "reactor.yaml"
+    manifest.write_text("runtime:\n  import: pipeline:Demo\n  livekit:\n    rpc: []\n")
+
+    assert dict(load_config(manifest).livekit.named) == {"rpc": "runtime.livekit"}
+
+
+def test_a_manifest_without_a_livekit_block_names_no_key(tmp_path: Path) -> None:
+    manifest = tmp_path / "reactor.yaml"
+    manifest.write_text(_MANIFEST)
+
+    assert dict(load_config(manifest).livekit.named) == {}
+
+
+def test_a_layer_leaves_the_keys_it_does_not_name_to_the_layers_below() -> None:
+    base = LiveKitConfig.parse(
+        {"rpc": [{"method": "m", "command": "c"}], "topics": ["base"]}, "Base.manifest.livekit"
+    )
+    top = LiveKitConfig.parse({"topics": [], "media_inputs": {"s": "t"}}, "runtime.livekit")
+
+    laid = top.over(base)
+
+    assert laid.rpc == base.rpc
+    assert laid.topics == ()
+    assert dict(laid.media_inputs) == {"s": "t"}
+    assert dict(laid.named) == {
+        "rpc": "Base.manifest.livekit",
+        "rpc.m": "Base.manifest.livekit",
+        "topics": "runtime.livekit",
+        "media_inputs": "runtime.livekit",
+        "media_inputs.s": "runtime.livekit",
+    }
+
+
+_AVATAR_BLOCK: dict[str, Any] = {
+    "rpc": [
+        {"method": "lk.clear_buffer", "command": "clear_buffer"},
+        {"method": "lk.playback_started", "message": "playback_started"},
+    ],
+    "media_inputs": {"lk.audio_stream": "agent_audio"},
+}
+
+
+def test_a_layer_adds_rpc_methods_and_media_inputs_to_the_ones_below() -> None:
+    base = LiveKitConfig.parse(_AVATAR_BLOCK, "Avatar.manifest.livekit")
+    top = LiveKitConfig.parse(
+        {
+            "rpc": [{"method": "lk.set_mood", "command": "set_mood"}],
+            "media_inputs": {"lk.mic": "mic"},
+        },
+        "runtime.livekit",
+    )
+
+    laid = top.over(base)
+
+    assert [entry.method for entry in laid.rpc] == [
+        "lk.clear_buffer",
+        "lk.playback_started",
+        "lk.set_mood",
+    ]
+    assert dict(laid.media_inputs) == {"lk.audio_stream": "agent_audio", "lk.mic": "mic"}
+
+
+def test_a_layer_replaces_every_entry_below_for_a_method_it_names_again() -> None:
+    base = LiveKitConfig.parse(_AVATAR_BLOCK, "Avatar.manifest.livekit")
+    top = LiveKitConfig.parse(
+        {
+            "rpc": [{"method": "lk.clear_buffer", "message": "cleared"}],
+            "media_inputs": {"lk.audio_stream": "speech"},
+        },
+        "runtime.livekit",
+    )
+
+    laid = top.over(base)
+
+    assert laid.rpc == (
+        LiveKitRpcMethod(method="lk.playback_started", message="playback_started"),
+        LiveKitRpcMethod(method="lk.clear_buffer", message="cleared"),
+    )
+    assert dict(laid.media_inputs) == {"lk.audio_stream": "speech"}
+
+
+def test_a_null_target_removes_the_method_or_source_from_the_layers_below() -> None:
+    base = LiveKitConfig.parse(_AVATAR_BLOCK, "Avatar.manifest.livekit")
+    top = LiveKitConfig.parse(
+        {
+            "rpc": [{"method": "lk.playback_started", "message": None}],
+            "media_inputs": {"lk.audio_stream": None},
+        },
+        "runtime.livekit",
+    )
+
+    laid = top.over(base)
+
+    assert laid.rpc == (LiveKitRpcMethod(method="lk.clear_buffer", command="clear_buffer"),)
+    assert dict(laid.media_inputs) == {}
+    assert "rpc.lk.playback_started" not in laid.named
+    assert "media_inputs.lk.audio_stream" not in laid.named
+
+
+def test_an_empty_rpc_list_or_media_inputs_mapping_keeps_the_entries_below() -> None:
+    base = LiveKitConfig.parse(_AVATAR_BLOCK, "Avatar.manifest.livekit")
+    top = LiveKitConfig.parse({"rpc": [], "media_inputs": {}}, "runtime.livekit")
+
+    laid = top.over(base)
+
+    assert laid.rpc == base.rpc
+    assert dict(laid.media_inputs) == dict(base.media_inputs)
+
+
+def test_a_block_that_removes_and_sets_one_method_is_refused() -> None:
+    block = {
+        "rpc": [
+            {"method": "lk.clear_buffer", "command": None},
+            {"method": "lk.clear_buffer", "command": "clear_buffer"},
+        ]
+    }
+
+    with pytest.raises(LiveKitBlockError, match=r"'lk\.clear_buffer' is both removed and set"):
+        LiveKitConfig.parse(block, "runtime.livekit")
+
+
+def test_a_refusal_names_the_layer_that_set_the_entry_it_refuses() -> None:
+    base = LiveKitConfig.parse(
+        {"rpc": [{"method": "lk.gone", "command": "gone"}]}, "Avatar.manifest.livekit"
+    )
+    top = LiveKitConfig.parse(
+        {"rpc": [{"method": "lk.clear_buffer", "command": "clear_buffer"}]}, "runtime.livekit"
+    )
+
+    with pytest.raises(
+        LiveKitBlockError, match=r"^Avatar\.manifest\.livekit\.rpc: method 'lk\.gone'"
+    ):
+        top.over(base).check(commands={"clear_buffer"}, messages=set(), input_tracks=set())
+
+
+def test_a_field_replaced_in_code_takes_part_in_the_layering() -> None:
+    manifest = LiveKitConfig.parse({"rpc": [{"method": "m", "command": "c"}]}, "runtime.livekit")
+    base = LiveKitConfig.parse({"topics": ["class"]}, "Base.manifest.livekit")
+
+    laid = replace(manifest, topics=("override",)).over(base)
+
+    assert laid.topics == ("override",)
+    assert laid.named["topics"] == "runtime.livekit"
+
+
+class _Room(ReactorApp):
+    manifest: ClassVar[Mapping[str, Any]] = {
+        "livekit": {
+            "rpc": [{"method": "lk.clear_buffer", "command": "clear_buffer"}],
+            "topics": ["room"],
+            "media_inputs": {"lk.audio_stream": "agent_audio"},
+        }
+    }
+
+
+class _Narrower(_Room):
+    manifest: ClassVar[Mapping[str, Any]] = {"livekit": {"topics": ["narrower"]}}
+
+
+def test_resolve_lays_each_subclass_over_its_bases_and_the_manifest_over_all() -> None:
+    manifest = LiveKitConfig.parse({"media_inputs": {"lk.mic": "mic"}}, "runtime.livekit")
+
+    livekit = resolve_livekit(_Narrower, manifest)
+
+    assert livekit.rpc == (LiveKitRpcMethod(method="lk.clear_buffer", command="clear_buffer"),)
+    assert livekit.topics == ("narrower",)
+    assert dict(livekit.media_inputs) == {"lk.audio_stream": "agent_audio", "lk.mic": "mic"}
+
+
+def test_resolve_takes_a_block_from_a_mixin() -> None:
+    class Signals:
+        manifest: ClassVar[Mapping[str, Any]] = {"livekit": {"topics": ["mixin"]}}
+
+    class Mixed(Signals, ReactorApp):
+        pass
+
+    assert resolve_livekit(Mixed, LiveKitConfig()).topics == ("mixin",)
+
+
+def test_resolve_keeps_the_manifests_block_for_a_class_that_brings_none() -> None:
+    manifest = LiveKitConfig(rpc=(LiveKitRpcMethod(method="m", command="c"),))
+
+    assert resolve_livekit(ReactorApp, manifest) == manifest
+
+
+def test_a_refusal_names_where_the_key_it_refuses_was_set() -> None:
+    livekit = resolve_livekit(_Narrower, LiveKitConfig())
+
+    with pytest.raises(LiveKitBlockError, match=r"^_Room\.manifest\.livekit\.rpc: method"):
+        livekit.check(commands=set(), messages=set(), input_tracks={"agent_audio"})
+
+
 _SPLIT_MANIFEST = """\
 model:
   name: acme/plasma
@@ -469,7 +665,7 @@ model:
     gpu: {type: NVIDIA_H100, count: 1}
     cpu: {request: "4", limit: "8"}
     memory: {request: 32Gi, limit: 48Gi}
-    workers:
+    sessions:
       count: 4
       cpu: {request: "1", limit: "2"}
       memory: {request: 2Gi, limit: 4Gi}
@@ -576,8 +772,8 @@ def test_load_config_refuses_a_model_server_block_of_the_wrong_shape(
         load_config(manifest)
 
 
-def _with_shared_memory(block: str) -> str:
-    return f"model:\n  resources:\n    workers:\n      {block}\nruntime:\n  import: plasma:Plasma\n"
+def _with_shared_memory(block: str, key: str = "sessions") -> str:
+    return f"model:\n  resources:\n    {key}:\n      {block}\nruntime:\n  import: plasma:Plasma\n"
 
 
 # Each value as the Kubernetes quantity grammar reads it, and the whole number of
@@ -659,7 +855,7 @@ def test_a_shared_memory_size_that_is_not_whole_bytes_is_refused_naming_its_key(
         load_config(manifest)
 
     assert str(refused.value) == (
-        "model.resources.workers.shared_memory.output must be a quantity of whole bytes, "
+        "model.resources.sessions.shared_memory.output must be a quantity of whole bytes, "
         f"at least 1, such as 24Mi; got {shown}"
     )
 
@@ -674,7 +870,7 @@ def test_a_shared_memory_size_yaml_reads_as_a_float_is_refused_asking_for_a_stri
     with pytest.raises(
         ValueError,
         match=(
-            r"^model\.resources\.workers\.shared_memory\.input must be a quantity of whole "
+            r"^model\.resources\.sessions\.shared_memory\.input must be a quantity of whole "
             r"bytes, at least 1, such as 24Mi; got [0-9.e+]+, which YAML reads as a float: "
             "write the quantity as a string"
         ),
@@ -723,7 +919,7 @@ def test_load_config_refuses_a_shared_memory_block_of_the_wrong_shape(
     manifest = tmp_path / "reactor.yaml"
     manifest.write_text(_with_shared_memory(block))
 
-    with pytest.raises(ValueError, match=rf"^model\.resources\.workers\.{match}"):
+    with pytest.raises(ValueError, match=rf"^model\.resources\.sessions\.{match}"):
         load_config(manifest)
 
 
@@ -733,9 +929,10 @@ def test_load_config_refuses_a_shared_memory_block_of_the_wrong_shape(
         "model: {name: plasma}",
         "model: {resources: 4}",
         "model: {resources: {gpu: {type: NVIDIA_H100, count: 1}}}",
+        "model: {resources: {sessions: 4}}",
         "model: {resources: {workers: 4}}",
-        "model: {resources: {workers: {count: 4, cpu: {request: '1'}, memory: {limit: 4Gi}}}}",
-        "model: {resources: {workers: {count: 4, gpu: banana, shm: 1}, storage: 1Ti}}",
+        "model: {resources: {sessions: {count: 4, cpu: {request: '1'}, memory: {limit: 4Gi}}}}",
+        "model: {resources: {sessions: {count: 4, gpu: banana, shm: 1}, storage: 1Ti}}",
     ],
 )
 def test_everything_under_model_resources_but_shared_memory_is_left_to_the_deployment(
@@ -840,4 +1037,45 @@ def test_load_config_refuses_a_webrtc_block_of_the_wrong_shape(
     manifest.write_text(_with_webrtc(block))
 
     with pytest.raises(ValueError, match=rf"^runtime\.{match}"):
+        load_config(manifest)
+
+
+def test_the_former_workers_block_logs_a_deprecation_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    manifest = tmp_path / "reactor.yaml"
+    with caplog.at_level(logging.WARNING, logger="reactor_runtime.manifest"):
+        manifest.write_text(_with_shared_memory("count: 2", "workers"))
+        load_config(manifest)
+        manifest.write_text(_with_shared_memory("count: 2"))
+        load_config(manifest)
+    [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert warning.getMessage() == (
+        "model.resources.workers is deprecated: rename it to model.resources.sessions; "
+        "reactor-runtime 3.13.0 refuses it"
+    )
+
+
+def test_the_former_workers_block_sizes_shared_memory_as_sessions_does(tmp_path: Path) -> None:
+    manifest = tmp_path / "reactor.yaml"
+    manifest.write_text(_with_shared_memory("shared_memory: {input: 2Mi, output: 24Mi}", "workers"))
+
+    assert load_config(manifest).shared_memory == SharedMemoryConfig(
+        input_bytes=2 << 20, output_bytes=24 << 20
+    )
+    manifest.write_text(_with_shared_memory("shared_memory: {outptu: 24Mi}", "workers"))
+    with pytest.raises(
+        ValueError, match=r"^model\.resources\.workers\.shared_memory has unknown keys"
+    ):
+        load_config(manifest)
+
+
+def test_a_manifest_that_sets_both_sessions_and_workers_is_refused(tmp_path: Path) -> None:
+    manifest = tmp_path / "reactor.yaml"
+    manifest.write_text(
+        "model:\n  resources:\n    sessions: {count: 2}\n    workers: {count: 2}\n"
+        "runtime:\n  import: plasma:Plasma\n"
+    )
+
+    with pytest.raises(ValueError, match="sets both `sessions` and `workers`"):
         load_config(manifest)

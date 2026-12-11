@@ -52,8 +52,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Any, ClassVar, get_type_hints
 
 from reactor_runtime.codes import INTERNAL_ERROR
@@ -74,6 +75,7 @@ from reactor_runtime.core.values import (
     StepRefusal,
     StepRefusalKind,
 )
+from reactor_runtime.interface.app.class_manifest import class_livekit_layers
 from reactor_runtime.interface.app.input_state import InputState
 from reactor_runtime.interface.app.outcome import StepOutcome
 from reactor_runtime.interface.app.step_completed import StepCompleted
@@ -141,6 +143,34 @@ class ReactorApp(ReactorCore):
             ``@event`` of the same name wins over the generated one. A subclass
             that names its own state class gets setters for that class, so a
             field declared again there is set with its new constraints.
+        manifest: Optional. The settings of ``reactor.yaml``'s ``runtime``
+            section that the class brings itself, written as the manifest
+            writes them. Only settings that describe the model, and not one
+            deployment of it, may be set: today only ``livekit``, the room
+            signals. Deployment settings such as ``max_batch`` stay in
+            ``reactor.yaml``. A subclass inherits the block, and the runtime
+            lays the layers when the model loads: the base classes first,
+            then each subclass, then ``reactor.yaml``. Each layer adds RPC
+            methods and media inputs to the ones below it, replaces those it
+            names again, and removes those it sets to null (an RPC entry's
+            ``command`` or ``message``, a media input's track); ``topics``
+            is replaced whole. The block takes the shapes YAML reads into:
+            the ``livekit`` block, each RPC entry, and ``media_inputs`` are
+            ``dict`` objects, and ``rpc`` and ``topics`` are ``list`` objects;
+            other mapping and sequence types are refused. A ``manifest`` that
+            is not a mapping (``None`` included), a key the class cannot set,
+            or a block of the wrong shape raises :class:`TypeError` when the
+            class is defined; a block that names a command, message, or input
+            track the model lacks stops the model from loading, as the
+            manifest's does::
+
+                class Talker(ReactorApp):
+                    manifest: ClassVar[Mapping[str, Any]] = {
+                        "livekit": {
+                            "rpc": [{"method": "lk.clear_buffer", "command": "clear_buffer"}],
+                            "media_inputs": {"lk.audio_stream": "agent_audio"},
+                        },
+                    }
 
     Lifecycle:
         connected: An :class:`asyncio.Event` set while at least one client is
@@ -155,6 +185,7 @@ class ReactorApp(ReactorCore):
     __reactor_contract__: ClassVar[ModelContract]
     __app_state__: ClassVar[type[InputState] | None] = None
 
+    manifest: ClassVar[Mapping[str, Any]] = MappingProxyType({})
     state: Any = None
     connected: asyncio.Event
     _clients: dict[ConnId, ClientInfo]
@@ -175,6 +206,7 @@ class ReactorApp(ReactorCore):
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
+        class_livekit_layers(cls)
         # Stamp the state's auto-setters before the contract is built, so they
         # are discovered as ordinary commands.
         state_cls = _resolve_state_class(cls)
@@ -523,28 +555,36 @@ class ReactorApp(ReactorCore):
         """
         async with self._step_lock:
             session = self._sessions_started
-            for track, frames in request.media_input.items():
-                buffer = self._input_buffers.get(track)
-                if buffer is not None:
-                    for decode in frames:
-                        buffer.push(decode(), request.conn_id, session)
+            self._write_step_media(request, session)
             try:
                 input = await self.process_input()
             except ApplicationError as refused:
                 self._refuse_step(request, session, str(refused) or type(refused).__name__)
                 return
-            self._steps_accepted += 1
-            accepted = RequestedStep(
-                request.conn_id,
-                request.request_id,
-                self._steps_accepted,
-                max_message_size=request.max_message_size,
-                stream_generation=request.stream_generation,
-            )
+            accepted = self._accept_step(request)
             outcome = self._generate(input)
             returned = await self.process_output(outcome)
         report, files = await self._take_returned_files(_step_report(returned, outcome))
         self._report_step(report, session, request=accepted, files=files)
+
+    def _write_step_media(self, request: StepEnvelope, session: int) -> None:
+        """Write a step request's frames to their input tracks. The caller holds the step lock."""
+        for track, frames in request.media_input.items():
+            buffer = self._input_buffers.get(track)
+            if buffer is not None:
+                for decode in frames:
+                    buffer.push(decode(), request.conn_id, session)
+
+    def _accept_step(self, request: StepEnvelope) -> RequestedStep:
+        """Give a step request that will run the next step number in the session."""
+        self._steps_accepted += 1
+        return RequestedStep(
+            request.conn_id,
+            request.request_id,
+            self._steps_accepted,
+            max_message_size=request.max_message_size,
+            stream_generation=request.stream_generation,
+        )
 
     async def _take_returned_files(
         self, report: StepCompleted
@@ -853,6 +893,8 @@ class ReactorApp(ReactorCore):
         end drops the gate before its hook runs, so a ``run()`` loop that
         checks the gate between units of work stops at the next boundary
         instead of waiting for the hook to take the step lock.
+        :meth:`_before_session_ended` runs under the same lock acquisition,
+        just before the hook.
         """
         hooks = self.__reactor_contract__.lifecycle
         if isinstance(event, ClientConnected):
@@ -889,6 +931,7 @@ class ReactorApp(ReactorCore):
             self._failed_step_calls.clear()
             self._set_connected(0)
             async with self._step_lock:
+                await self._before_session_ended()
                 await self._call_hook(hooks.session_ended, None)
                 self._clients.clear()
                 if self.__app_state__ is not None:
@@ -905,6 +948,17 @@ class ReactorApp(ReactorCore):
             release_session_id(event._log_binding)
         elif isinstance(event, FileUploaded):
             await self._invoke_hook(hooks.file_uploaded, event.conn_id, uploaded_file=event.file)
+
+    async def _before_session_ended(self) -> None:
+        """Close what the class holds for the ending session, before ``@session_ended`` runs.
+
+        Called once per session end, after the live gate has dropped and under
+        the step lock the ``@session_ended`` hook then runs under, so no step
+        runs between the two and the hook sees what this left. Does nothing
+        here. A class built on :class:`ReactorApp` inside this package
+        overrides it to end its own units of work at the session's end; an
+        author writes a ``@session_ended`` hook instead.
+        """
 
     async def _invoke_hook(
         self, hook: Callable[..., Any] | None, conn_id: ConnId | None, **extra: Any

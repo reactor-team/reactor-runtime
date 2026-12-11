@@ -32,9 +32,15 @@ async def test_start_session_returns_the_descriptor(harness: Harness) -> None:
     assert capabilities["protocol_version"] == "v0"
     assert capabilities["commands"] == []
     # Track directions are client-perspective: a track the model emits is one
-    # the client receives (recvonly), an input track is one it sends (sendonly).
+    # the client receives (recvonly), an input track is one it sends (sendonly),
+    # and every input track takes streams a client pushes.
     assert {"name": "main", "kind": "video", "direction": "recvonly"} in capabilities["tracks"]
-    assert {"name": "webcam", "kind": "video", "direction": "sendonly"} in capabilities["tracks"]
+    assert {
+        "name": "webcam",
+        "kind": "video",
+        "direction": "sendonly",
+        "streams": True,
+    } in capabilities["tracks"]
     assert body["recording"] == {"enabled": True, "chunk_seconds": 4}
     assert body["step_results"] == {"enabled": False}
 

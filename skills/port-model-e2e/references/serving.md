@@ -144,6 +144,9 @@ model's schema. Both are the same kind of client. It decides nothing
 about correctness: the replay (Phase 5) and the checks in §3 already ran on
 the node, through the same runtime, with the client on `localhost`.
 
+When the model emits pre-roll, wait for a progress message confirming a
+generated chunk before recording Sandbox output as evidence.
+
 Two kinds of traffic go from the person's browser to the node:
 
 - **Signalling** is plain HTTP on the serve port. When the browser can reach

@@ -82,7 +82,7 @@ class SessionEvent(Enum):
     crash.
 
     ``INITIALIZATION_FAIL`` records that the model did not come up: its class
-    did not import, the manifest's ``runtime.livekit`` block does not match it,
+    did not import, its LiveKit block (the manifest's over the class's) does not match it,
     or building, loading or starting it raised. It moves ``CREATED`` to
     ``TERMINATED`` and carries the exception's message in ``detail.error`` (its
     ``repr`` when the message is empty); the traceback stays in the log.

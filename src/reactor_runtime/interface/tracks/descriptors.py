@@ -41,7 +41,9 @@ class Audio(Track):
 
     Attributes:
         sample_rate: Native sample rate in Hz. An input track's audio
-            arrives at this rate on every transport.
+            arrives at this rate on every transport, and an output track's
+            audio is read at this rate on every transport, each resampling
+            to what its wire carries.
         buffer_seconds: How many seconds of audio an input track buffers
             before dropping the oldest, or ``None`` to buffer 128 frames.
             The buffer also holds at most one frame per millisecond of the

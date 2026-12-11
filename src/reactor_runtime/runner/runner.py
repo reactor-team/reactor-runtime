@@ -18,15 +18,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import importlib.metadata
+import itertools
 import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from typing import Any
 
-from reactor_runtime.codes import INVALID_COMMAND, UNRESOLVED_UPLOAD
+from reactor_runtime.codes import INVALID_COMMAND, STREAM_REFUSED, UNRESOLVED_UPLOAD
 from reactor_runtime.core import (
     JOURNAL_EVENTS,
     ClientConnected,
@@ -45,6 +47,7 @@ from reactor_runtime.core import (
     HealthStatus,
     InputFrame,
     LiveKitBlockError,
+    LiveKitConfig,
     MediaChunk,
     MessageObserver,
     ReplyRoute,
@@ -70,8 +73,8 @@ from reactor_runtime.interface.internal.bridge import ModelBridge
 from reactor_runtime.interface.internal.reactor_core import CommandTimes, MediaOps
 from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.log import get_logger, set_session_id, set_state
-from reactor_runtime.manifest import check_livekit_block, import_model_class
-from reactor_runtime.message_gateway import InboundCommand, MessageGateway
+from reactor_runtime.manifest import check_livekit_block, import_model_class, resolve_livekit
+from reactor_runtime.message_gateway import InboundCommand, InboundPush, MessageGateway
 from reactor_runtime.metrics import (
     UNKNOWN_COMMAND,
     CommandMetrics,
@@ -86,6 +89,7 @@ from reactor_runtime.runner import client_stats, runtime_stats
 from reactor_runtime.runner.client_stats import ClientStatsGate
 from reactor_runtime.runner.connection_manager import ConnectionManager
 from reactor_runtime.runner.offer_epochs import OfferEpochs
+from reactor_runtime.runner.pushed_streams import PushedStreams
 from reactor_runtime.runner.runtime_stats import ModelInput, ModelOutput
 from reactor_runtime.runner.session_start import (
     Generation,
@@ -107,6 +111,7 @@ from reactor_runtime.transport.router import (
     UnknownSessionError,
 )
 from reactor_runtime.upload_store import UnknownUploadError, UploadStore
+from reactor_wire.v1 import common_pb2, data_pb2
 
 _RUNNING_STATES = frozenset({SessionState.WAITING, SessionState.STREAMING, SessionState.ORPHANED})
 
@@ -166,6 +171,11 @@ def _is_recording_id(session_id: str) -> bool:
 # and unexpected key), and the journal replays it to every consumer.
 _ERROR_TEXT_LIMIT = 4096
 _TRUNCATED = "… (truncated)"
+
+
+def _same_frame(frame: InputFrame) -> InputFrame:
+    """Return *frame*: the source of a stream frame the runtime already decoded."""
+    return frame
 
 
 def _error_text(error: BaseException) -> str:
@@ -289,6 +299,9 @@ class Runner(ServiceComponent, ConnectionSink):
                 serves them.
         """
         self._cfg = cfg
+        # The manifest's LiveKit block until the model class is imported, then
+        # that block laid over the ones the class and its bases bring.
+        self._livekit = cfg.livekit
         self._metrics = metrics or RuntimeMetrics(version=_server_version(), model=cfg.model_ref)
         self._sm = SessionStateMachine()
         # The log's state context starts at the machine's starting state, so the
@@ -355,6 +368,14 @@ class Runner(ServiceComponent, ConnectionSink):
         # Which client stats batches are journalled: each connection's last
         # accepted time, to drop a batch that follows it too soon.
         self._client_stats = ClientStatsGate()
+        # Each registered connection's current wire, numbered as it registers,
+        # so a push that arrived on a wire since closed or replaced is told apart.
+        self._wires: dict[ConnId, int] = {}
+        self._wire_numbers = itertools.count(1)
+        # The streams clients push on the data channel, in any session.
+        self._pushed_streams = PushedStreams(
+            self._write_stream_frames, self._claim_stream_track, self._refuse_stream
+        )
         # The stepped path: a client's step requests, in each connection's
         # arrival order, and the StepResult that answers each.
         self._steps = StepRequests(
@@ -371,6 +392,7 @@ class Runner(ServiceComponent, ConnectionSink):
                 command_label=self._command_label,
                 codec_for=self._codec_for,
                 spawn=self._spawn,
+                push_streams=self._push_streams,
             ),
             upload_wait=_UPLOAD_RESOLVE_TIMEOUT_SECONDS,
         )
@@ -437,7 +459,8 @@ class Runner(ServiceComponent, ConnectionSink):
         """Resolve and bring up the model, then declare the session ready.
 
         The ordering is deliberate: resolve the class, read its contract from
-        the class, check the manifest's ``runtime.livekit`` block against it,
+        the class, lay the manifest's ``runtime.livekit`` block over the ones
+        the class brings in its ``manifest`` and check the result against it,
         instantiate and load it, build the bridge and bind the outbound path
         before the model thread spins, spawn it, and only then send
         ``INITIALIZATION_SUCCESS`` so the session leaves ``CREATED``. The
@@ -474,21 +497,22 @@ class Runner(ServiceComponent, ConnectionSink):
         try:
             model_cls = import_model_class(self._cfg.model_ref)
             contract = ModelContract.of(model_cls)
+            livekit = resolve_livekit(model_cls, self._cfg.livekit)
         except Exception as error:
             load_failed(error)
             return
         try:
-            check_livekit_block(self._cfg.livekit, contract)
+            check_livekit_block(livekit, contract)
         except LiveKitBlockError as mismatch:
             # A manifest mistake, not a model that failed to load: reported on
             # its own and kept out of the load-failure count.
             logger.error(
-                "the manifest's runtime.livekit block does not match the model; "
-                "terminating the session",
+                "a LiveKit block does not match the model; terminating the session",
                 reason=str(mismatch),
             )
             self._fail_initialization(mismatch)
             return
+        self._livekit = livekit
         try:
             model = model_cls()
             await asyncio.to_thread(model.load, self._cfg.config_path)
@@ -507,6 +531,7 @@ class Runner(ServiceComponent, ConnectionSink):
                 command_timing=self._on_command_timing,
                 frame_timing=self._on_frame_timing,
                 step_refusal=self._steps.on_refusal,
+                step_results=self._cfg.step_results,
             )
             bridge.start()
         except Exception as error:
@@ -528,6 +553,13 @@ class Runner(ServiceComponent, ConnectionSink):
             if info.direction is TrackDirection.IN
         }
         self._model_input.declare(self._input_kinds.keys())
+        self._pushed_streams.declare(
+            {
+                name: info
+                for name, info in contract.tracks.items()
+                if info.direction is TrackDirection.IN
+            }
+        )
         self._sm.send(SessionEvent.INITIALIZATION_SUCCESS)
         logger.info(
             "model loaded; session ready",
@@ -635,6 +667,8 @@ class Runner(ServiceComponent, ConnectionSink):
             return False
         # A new handle on a known id is a new wire: its streams start over.
         self._steps.connection_closed(conn.id)
+        self._pushed_streams.end_from(conn.id)
+        self._wires[conn.id] = next(self._wire_numbers)
         self._connections.register(conn)
         if self._media_depth is not None:
             conn.set_media_depth(self._media_depth)
@@ -643,7 +677,9 @@ class Runner(ServiceComponent, ConnectionSink):
         return True
 
     def connection_closed(self, conn_id: ConnId) -> None:
-        """Drop a previously opened connection that has gone away."""
+        """Drop a previously opened connection that has gone away, ending the streams it pushed."""
+        self._wires.pop(conn_id, None)
+        self._pushed_streams.end_from(conn_id)
         self._connections.drop(conn_id)
         self._client_stats.forget(conn_id)
         self._steps.connection_closed(conn_id)
@@ -676,9 +712,10 @@ class Runner(ServiceComponent, ConnectionSink):
         loop is busy waits before the gateway reads it, and the wait belongs to
         the command's ingress rather than being invisible.
         """
+        wire = self._wires.get(conn_id)
         self._dispatch_inbound(
             lambda received_at: self._gateway.handle(
-                conn_id, payload, channel, version, received_at=received_at
+                conn_id, payload, channel, version, received_at=received_at, wire=wire
             )
         )
 
@@ -690,6 +727,7 @@ class Runner(ServiceComponent, ConnectionSink):
         Scheduled and stamped as :meth:`message_received` does a frame, so the
         request keeps its place among the connection's messages.
         """
+        wire = self._wires.get(conn_id)
         self._dispatch_inbound(
             lambda received_at: self._gateway.handle(
                 conn_id,
@@ -698,6 +736,7 @@ class Runner(ServiceComponent, ConnectionSink):
                 version,
                 received_at=received_at,
                 pictures=step.pictures,
+                wire=wire,
             )
         )
 
@@ -767,6 +806,70 @@ class Runner(ServiceComponent, ConnectionSink):
             if track in self._input_kinds:
                 self._model_input.received(track, dropped)
 
+    def _write_stream_frames(
+        self, conn_id: ConnId, frames: Mapping[str, Sequence[InputFrame]]
+    ) -> None:
+        """Write the frames of a client's pushed streams to their input tracks.
+
+        In a stepped session they take their place in the connection's order
+        among its step requests, as pushed frames do. In a streamed session
+        they go straight to each track's buffer, as a live track's frames do,
+        and the frames a buffer drops to make room are counted.
+        """
+        bridge = self._bridge
+        if bridge is None:
+            return
+        if self._session_start.generation is Generation.STEPPED:
+            bridge.push_frames(
+                {
+                    track: [functools.partial(_same_frame, frame) for frame in track_frames]
+                    for track, track_frames in frames.items()
+                },
+                conn_id=conn_id,
+            )
+            return
+        for track, track_frames in frames.items():
+            for frame in track_frames:
+                dropped = bridge.push_media(
+                    track, frame, source=conn_id, session=self._sessions_posted
+                )
+                self._model_input.received(track, dropped)
+
+    def _push_streams(self, push: InboundPush) -> None:
+        """Feed a push's stream entries to their streams, unless its wire has gone.
+
+        Inbound frames are decoded as tasks, so a push can be read after its
+        connection closed, or after a reconnect registered a new wire on the
+        same id; its streams would then open for a client that is not there. A
+        push that arrived before its connection registered has no wire, and is
+        taken while the connection is registered.
+        """
+        current = self._wires.get(push.conn_id)
+        if current is None or push.wire not in (None, current):
+            if any(entry.HasField("stream_id") for entry in push.tracks):
+                logger.debug("dropped stream frames pushed on a closed wire", conn_id=push.conn_id)
+            return
+        self._pushed_streams.push(push)
+
+    def _claim_stream_track(self, conn_id: ConnId, track: str) -> bool:
+        """Claim *track* for a client's stream, granted too when the client already holds it."""
+        return self._connections.publisher(track) == conn_id or self._connections.publish_track(
+            conn_id, track
+        )
+
+    def _refuse_stream(self, conn_id: ConnId, track: str, stream_id: str, reason: str) -> None:
+        """Tell a client the runtime refused a stream it pushed, with ``stream_refused``."""
+        logger.info("refused a pushed stream", track=track, reason=reason, conn_id=conn_id)
+        message = data_pb2.DataServerMessage(
+            kind=common_pb2.MessageKind.MESSAGE_KIND_NOTIFICATION,
+            error=common_pb2.Error(
+                code=STREAM_REFUSED, message=reason, track=track, stream_id=stream_id
+            ),
+        )
+        self._connections.send_response(
+            conn_id, lambda version: self._codec_for(version).encode(message)
+        )
+
     def keepalive(self, conn_id: ConnId) -> None:
         """Note liveness for a connection."""
         self._connections.note_keepalive(conn_id)
@@ -787,14 +890,19 @@ class Runner(ServiceComponent, ConnectionSink):
     def publish_requested(self, conn_id: ConnId, name: str, request_id: str) -> None:
         """Arbitrate a publish-track claim first-come-first-served, then reply.
 
-        The claim is granted only when the track is unheld; either way the
-        outcome is sent back to the requesting connection on whichever channel
-        its codec places the reply, correlated by *request_id*, so the client's
-        pending request resolves instead of timing out. Routing through
-        ``send_response`` keeps channel selection the codec's decision, the same
-        path the schema reply takes.
+        The claim is granted when the track is unheld, or already held by the
+        requesting connection, such as one that claimed it by pushing a stream
+        to it; either way the outcome is sent back to the requesting
+        connection on whichever channel its codec places the reply, correlated
+        by *request_id*, so the client's pending request resolves instead of
+        timing out. Routing through ``send_response`` keeps channel selection
+        the codec's decision, the same path the schema reply takes.
         """
-        granted = self._connections.publish_track(conn_id, name)
+        if self._connections.publisher(name) == conn_id:
+            self._connections.resume_track(conn_id, name)
+            granted = True
+        else:
+            granted = self._connections.publish_track(conn_id, name)
         self._connections.send_response(
             conn_id,
             lambda version: self._codec_for(version).encode_publish_response(
@@ -807,7 +915,8 @@ class Runner(ServiceComponent, ConnectionSink):
         return self._connections.publish_track(conn_id, name)
 
     def unpublish_track(self, conn_id: ConnId, name: str) -> None:
-        """Release an inbound track a connection had claimed."""
+        """Release an inbound track a connection had claimed, ending the streams it pushed to it."""
+        self._pushed_streams.end_track(conn_id, name)
         self._connections.unpublish_track(conn_id, name)
 
     def file_uploaded(self, conn_id: ConnId, upload_id: str) -> None:
@@ -1489,6 +1598,10 @@ class Runner(ServiceComponent, ConnectionSink):
         """Return the number of the live session's epoch, which changes at every session start."""
         return self._offer_epochs.current
 
+    def livekit_config(self) -> LiveKitConfig:
+        """Return how a LiveKit room reaches the model: the manifest's block over the class's."""
+        return self._livekit
+
     def offer_admitted(self, conn_id: ConnId) -> None:
         """Stamp an admitted offer with the session it was admitted into.
 
@@ -1564,7 +1677,10 @@ class Runner(ServiceComponent, ConnectionSink):
         contract; ``model`` and ``capabilities`` fill in once the model is
         loaded. The ``commands`` list is intentionally empty here — a client
         reads the model's command contract from the ``/schema`` endpoint, not
-        from the session descriptor.
+        from the session descriptor. Each input track in ``capabilities``
+        carries ``"streams": true``: it takes streams a client pushes on the
+        data channel (see ``TrackFrames.stream_id`` in the wire protocol).
+        Output tracks carry no ``streams`` field.
 
         ``selected_transport`` names WebRTC, the transport a client connects
         over by default, and ``transports`` lists every transport the runtime
@@ -1613,6 +1729,7 @@ class Runner(ServiceComponent, ConnectionSink):
                     "name": name,
                     "kind": info.kind.value,
                     "direction": _CLIENT_DIRECTION[info.direction.value],
+                    **({"streams": True} if info.direction is TrackDirection.IN else {}),
                 }
                 for name, info in contract.tracks.items()
             ],
@@ -1877,7 +1994,10 @@ class Runner(ServiceComponent, ConnectionSink):
             # session-end hook, say, after the next session started) still
             # plays out, but it is not this session's output.
             self._model_output.emitted(track, chunk.n_frames, chunk.session)
-        generation = self._media_generation
+        # A chunk is judged by the flushes the model had asked for when it
+        # emitted it, not when it got here: one emitted just before a flush can
+        # reach this point after the flush, and must not play.
+        generation = self._media_generation if chunk.flushes is None else chunk.flushes
         sent = self._connections.broadcast_media(
             chunk, abort=lambda: self._media_generation != generation
         )
@@ -2238,6 +2358,7 @@ class Runner(ServiceComponent, ConnectionSink):
                 self._spawn_teardown(asyncio.to_thread(self._recorder.stop))
                 self._spawn_teardown(self._connections.close_all())
                 self._steps.connections_closed()
+                self._pushed_streams.reset()
             # The event decides the exit status, so a move's detail only says
             # what happened. An eviction for an error is a model loop that
             # crashed, and the process exits as a failure. Any other end exits
@@ -2405,6 +2526,7 @@ class Runner(ServiceComponent, ConnectionSink):
                 )
             )
         if transition.is_session_end:
+            self._pushed_streams.reset()
             reason = transition.detail.get("reason", EndReason.STOPPED)
             bridge.dispatch_reactor_event(
                 # The event carries the log binding so its dispatch — the point
@@ -2565,6 +2687,7 @@ class Runner(ServiceComponent, ConnectionSink):
             )
         finally:
             self._steps.connections_closed()
+            self._pushed_streams.reset()
 
     async def _finish_recording(self) -> None:
         """Stop the recorder off the loop, logging a failure instead of raising it.

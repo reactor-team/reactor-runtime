@@ -23,6 +23,7 @@ from reactor_runtime.serve import (
     serve,
 )
 from reactor_runtime.service import Service
+from reactor_runtime.transport.livekit import LiveKitRouter
 from reactor_runtime.transport.router import Transports
 from reactor_runtime.transport.webrtc.config import CodecEntry, IceTransportPolicy, WebRtcConfig
 from reactor_runtime.transport.webrtc.peer import WebRtcPeerFactory
@@ -124,6 +125,17 @@ def test_assemble_serves_livekit_beside_webrtc_when_the_extra_is_installed() -> 
         {"protocol": "livekit", "version": "1.0"},
     ]
     assert "/sessions/{sid}/transport/livekit/connections" in paths
+
+
+def test_assemble_hands_livekit_the_runners_resolved_signals() -> None:
+    service = _assemble(RuntimeConfig(model_ref="fake:Model"), peer_factory=_UNUSED)
+    runner = service._components["runner"]
+    transports = service._components["transports"]
+    assert isinstance(runner, Runner)
+    assert isinstance(transports, Transports)
+    (router,) = [t for t in transports._routers if isinstance(t, LiveKitRouter)]
+
+    assert router._livekit_config == runner.livekit_config
 
 
 def test_assemble_serves_webrtc_alone_without_the_livekit_extra(

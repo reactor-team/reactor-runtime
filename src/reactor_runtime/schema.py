@@ -30,7 +30,13 @@ from typing import Any
 
 from reactor_runtime.core import LiveKitBlockError
 from reactor_runtime.interface.model import ModelContract
-from reactor_runtime.manifest import MANIFEST, check_livekit_block, import_model_class, load_config
+from reactor_runtime.manifest import (
+    MANIFEST,
+    check_livekit_block,
+    import_model_class,
+    load_config,
+    resolve_livekit,
+)
 
 _DEFAULT_VERSION = "v0.0.0"
 
@@ -62,10 +68,13 @@ def render(path: Path, version: str = _DEFAULT_VERSION) -> dict[str, Any]:
     Raises:
         ValueError: If *version* is not a release tag.
         LiveKitBlockError: If the manifest's ``runtime.livekit`` block is
-            malformed, or names a command, message, or input track the model
-            does not declare.
+            malformed, or the block it lays over the model class's names a
+            command, message, or input track the model does not declare.
         SystemExit: If the directory holds no manifest, or the manifest names no
             model — the same way the runtime's own manifest reader answers.
+        TypeError: If the model class, imported, brings a malformed
+            ``manifest``: one that is not a mapping, sets a key a class cannot
+            set, or holds a LiveKit block of the wrong shape.
         Exception: Whatever importing the model's own module raises, with its
             traceback, which is what names the line that failed.
     """
@@ -81,7 +90,7 @@ def render(path: Path, version: str = _DEFAULT_VERSION) -> dict[str, Any]:
     finally:
         sys.path[:] = previous_path
     contract = ModelContract.of(model_cls)
-    check_livekit_block(config.livekit, contract)
+    check_livekit_block(resolve_livekit(model_cls, config.livekit), contract)
     return contract.render_schema(tag, config.model_name).to_openapi()
 
 
@@ -115,8 +124,11 @@ def main() -> None:
 
     Raises:
         SystemExit: If an argument is malformed, the directory holds no
-            manifest, the manifest names no model, or its ``runtime.livekit``
-            block is malformed or names something the model does not declare.
+            manifest, the manifest names no model, its ``runtime.livekit``
+            block is malformed, or the block it lays over the model class's
+            names something the model does not declare.
+        TypeError: If the model class, imported, brings a malformed
+            ``manifest``.
         Exception: Whatever importing the model's own module raises.
     """
     parser = argparse.ArgumentParser(

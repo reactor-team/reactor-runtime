@@ -538,6 +538,10 @@ _V1_INTERVAL_S = 1.1
 # How long a closing v1 client waits for the replies it is still owed.
 _REPLY_WAIT_S = 3.0
 _EFFECTS = ("none", "grayscale", "invert")
+# The samples of 48 kHz audio in each push of a stream a v1 client sends.
+_STREAM_PUSH_SAMPLES = 480
+# The samples of 24 kHz speech in each push of a reply an avatar client sends.
+_AVATAR_PUSH_SAMPLES = 2_400
 
 
 class V1Client(BareClient):
@@ -549,6 +553,9 @@ class V1Client(BareClient):
     keeps. Every request it sends must be answered without an error before it
     closes; :attr:`unanswered` lists the ones that were not.
     """
+
+    sends_streams = False
+    """Whether it also pushes a short audio stream to the ``mic`` input every tick."""
 
     def __init__(self, runtime: RuntimeEndpoint, session_id: str) -> None:
         """Create a client for *session_id*; nothing connects until :meth:`run`."""
@@ -624,6 +631,34 @@ class V1Client(BareClient):
                 request_id=request_id,
                 kind=_REQUEST,
                 command=model_pb2.Command(type=name, data=args),
+            ).SerializeToString(),
+            binary=True,
+        )
+        if self.sends_streams:
+            self._send_streams(n)
+
+    def _send_streams(self, n: int) -> None:
+        """End the stream the last tick opened, and open another, 10 ms of silence each.
+
+        So the client always leaves with a stream open, which the runtime
+        ends for it.
+        """
+        silence = step_pb2.Frame(
+            encoding=step_pb2.FRAME_ENCODING_RAW,
+            dtype="int16",
+            shape=[1, _STREAM_PUSH_SAMPLES],
+            data=bytes(2 * _STREAM_PUSH_SAMPLES),
+        )
+        entries = [
+            step_pb2.TrackFrames(track="mic", frames=[silence], rate=48_000, stream_id=f"mic-{n}")
+        ]
+        if n:
+            entries.insert(
+                0, step_pb2.TrackFrames(track="mic", stream_id=f"mic-{n - 1}", stream_end=True)
+            )
+        self._data.send(
+            data_pb2.DataClientMessage(
+                kind=_NOTIFICATION, push_frames=step_pb2.PushFrames(tracks=entries)
             ).SerializeToString(),
             binary=True,
         )
@@ -727,8 +762,14 @@ class V1Client(BareClient):
 
     def _on_data_message(self, data: bytes, binary: bool) -> None:
         message = data_pb2.DataServerMessage()
-        if self._parse(message, data, "data") and message.kind == _RESPONSE:
+        if not self._parse(message, data, "data"):
+            return
+        if message.kind == _RESPONSE:
             self._answered(message.request_id, message.WhichOneof("payload"), message)
+        elif message.WhichOneof("payload") == "error":
+            # A refused stream is answered with a notification, not a reply.
+            with self._lock:
+                self._failed.append(f"a stream was refused: {message.error.code}")
 
     def _parse(self, message: Any, data: bytes, channel: str) -> bool:
         # Called on a libwebrtc thread: an exception here would go nowhere, so
@@ -760,6 +801,82 @@ class V1Client(BareClient):
                     break
             await asyncio.sleep(0.05)
         self.collect_unanswered()
+
+
+class StreamingV1Client(V1Client):
+    """A :class:`V1Client` that also pushes a short audio stream to the mic input once a second.
+
+    It ends each stream on the next tick, so it always leaves with one open.
+    """
+
+    sends_streams = True
+
+
+class AvatarClient(V1Client):
+    """A :class:`V1Client` for a talking avatar: it publishes nothing and speaks in streams.
+
+    Once a second it pings, sends client stats, and pushes a short reply as a
+    stream to ``agent_audio``. Every third reply it cuts with ``clear_buffer``,
+    a request that must be answered, and leaves that reply's stream open: the
+    runtime ends it when the client leaves.
+    """
+
+    sends_webcam = False
+
+    async def _push_frame(self, frame: tuple[bytes, int, int]) -> None:
+        await asyncio.sleep(1 / _FPS)
+
+    def _on_tick(self) -> None:
+        now = time.monotonic()
+        if now < self._next_tick:
+            return
+        self._next_tick = now + _V1_INTERVAL_S
+        n = self._sent
+        self._sent += 1
+        self._send_control(
+            control_pb2.ControlClientMessage(kind=_NOTIFICATION, ping=platform_pb2.Ping())
+        )
+        self._send_control(
+            control_pb2.ControlClientMessage(kind=_NOTIFICATION, client_stats=self._client_stats(n))
+        )
+        interrupted = n % 3 == 2
+        self._say(f"reply-{n}", end=not interrupted)
+        if interrupted:
+            request_id = f"clear-{n}"
+            with self._lock:
+                self._pending[request_id] = ("clear_buffer", frozenset({None}))
+            self._data.send(
+                data_pb2.DataClientMessage(
+                    request_id=request_id,
+                    kind=_REQUEST,
+                    command=model_pb2.Command(type="clear_buffer", data=struct_pb2.Struct()),
+                ).SerializeToString(),
+                binary=True,
+            )
+
+    def _say(self, stream_id: str, *, end: bool) -> None:
+        """Push 0.4 s of 24 kHz speech to ``agent_audio`` as one stream, in four pushes."""
+        piece = np.full(_AVATAR_PUSH_SAMPLES, 2_000, dtype="<i2").tobytes()
+        frame = step_pb2.Frame(
+            encoding=step_pb2.FRAME_ENCODING_RAW,
+            dtype="int16",
+            shape=[1, _AVATAR_PUSH_SAMPLES],
+            data=piece,
+        )
+        for index in range(4):
+            entry = step_pb2.TrackFrames(
+                track="agent_audio",
+                frames=[frame],
+                rate=24_000,
+                stream_id=stream_id,
+                stream_end=end and index == 3,
+            )
+            self._data.send(
+                data_pb2.DataClientMessage(
+                    kind=_NOTIFICATION, push_frames=step_pb2.PushFrames(tracks=[entry])
+                ).SerializeToString(),
+                binary=True,
+            )
 
 
 class Viewer(V1Client):
@@ -1353,6 +1470,12 @@ class ResourceSampler:
                 live_step_encoders=reading["live"].get("step_encoders", 0),
                 live_local_files=reading["live"].get("local_files", 0),
                 live_recorder_threads=reading.get("recorder_threads", 0),
+                live_input_streams=reading.get("input_streams", 0),
+                live_avatar_replies=reading.get("avatar_replies", 0),
+                live_observed_states=reading.get("observed_states", 0),
+                live_connection_roles=reading.get("connection_roles", 0),
+                live_executed_reports=reading.get("executed_reports", 0),
+                live_episodes=reading.get("running_episodes", 0),
             )
         self._baseline.freed_by_gc = freed
         self._baseline.holding_after_stop = holding
