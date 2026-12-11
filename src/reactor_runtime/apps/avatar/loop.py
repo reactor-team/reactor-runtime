@@ -99,10 +99,8 @@ class _Call:
     # a call that carries speech.
     epoch: int
     controls: dict[str, Any]
+    # How long generate() took for this call, once it returned.
     elapsed: float = 0.0
-    # When the call was handed to the model, on perf_counter: its frames may
-    # come back with a later call.
-    handed: float = 0.0
 
 
 @dataclass
@@ -267,6 +265,9 @@ class _AvatarLoop:
         tasks = [loop.create_task(self._pump(s)), loop.create_task(self._report(s))]
         try:
             while live() and s is self.session and not s.failed:
+                # The first call renders before any client joins, so its time
+                # includes waiting for one and does not pace the calls.
+                timed = s.preroll is None
                 if s.preroll is not None:
                     call, future = s.preroll
                     s.preroll = None
@@ -277,6 +278,10 @@ class _AvatarLoop:
                     call, future = planned, self._start_render(planned)
                 output = await self._finish_render(call, future)
                 if output is not None:
+                    if timed and s is self.session:
+                        # The render time of the call that just returned: with a
+                        # pipelined model its frames show an earlier call.
+                        s.planner.rendered(call.elapsed)
                     shown = await self._match(call, *output)
                     if shown is not None:
                         await self._land(*shown)
@@ -367,7 +372,7 @@ class _AvatarLoop:
 
     def _start_render(self, call: _Call) -> asyncio.Future[AvatarOutput]:
         call.session.rendering = call
-        call.elapsed = call.handed = time.perf_counter()
+        call.elapsed = time.perf_counter()
         loop = asyncio.get_running_loop()
         return loop.run_in_executor(self.render_pool, self.app.generate, call.input)
 
@@ -418,8 +423,6 @@ class _AvatarLoop:
     async def _land(self, call: _Call, frames: npt.NDArray[np.uint8]) -> None:
         """Pair a call's frames with their speech, put it on the clock, emit and report it."""
         s = call.session
-        if s is self.session:
-            s.planner.rendered(time.perf_counter() - call.handed)
         reply = call.reply
         if reply is not None:
             reply.rendering -= call.speech_samples

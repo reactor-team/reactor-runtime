@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import AsyncIterator
 
 import numpy as np
@@ -168,5 +169,28 @@ async def test_a_stepped_clip_whose_frames_never_come_back_fails() -> None:
         assert harness.reports[0].error is not None
         assert "did not come back" in harness.reports[0].error
         assert len(harness.app.inputs) == 1 + MAX_DELAY_CALLS
+    finally:
+        await harness.stop()
+
+
+class SlowPipelined(Pipelined):
+    """Takes a fixed time per call, as a real pipelined model does."""
+
+    def generate(self, input: AvatarInput) -> AvatarOutput:
+        time.sleep(0.03)
+        return super().generate(input)
+
+
+async def test_a_pipelined_model_is_paced_by_the_render_time_of_one_call() -> None:
+    harness = Harness(SlowPipelined())
+    await harness.start()
+    try:
+        harness.speak("reply", 3.0)
+        await harness.until(lambda: len(harness.app.inputs) > 30)
+        session = harness.app._avatar.session
+        assert session is not None
+        # 30 ms per call; the time from one call's start to the later call that
+        # returns its frames would be at least two calls.
+        assert 0.025 < session.planner.render_s < 0.045
     finally:
         await harness.stop()
