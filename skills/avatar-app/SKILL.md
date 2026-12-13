@@ -54,8 +54,8 @@ class Talker(ReactorAvatarApp):
   starts the next chunk of a reply once the queued video drops to one measured
   render time plus `min_queued_video_s` (one chunk unless set), so that much
   to that much plus a chunk stays queued while a reply plays. A model whose
-  render times vary little sets it lower, above their spread, to bring the
-  picture closer to the speech and shorten what plays out after an interrupt.
+  render times vary little sets it lower, above their spread, so controls reach
+  the screen sooner and less plays out after an interrupt.
 - **Reset per session** in a `@session_started` hook. The class runs it before
   the session's first call and never while a call renders.
 - **Never write `run()`**, and never a private name the class already uses: a

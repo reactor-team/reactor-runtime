@@ -144,9 +144,11 @@ class ReactorAvatarApp(ReactorApp):
             playback while a reply plays; ``None`` (the default) for one
             chunk. A reply's next call starts once the queued video drops to
             one measured render time plus this, so between this and this plus
-            one chunk stays queued: it is how far the picture runs ahead of
-            the speech it shows, and, with a ``play_`` setting of
-            ``interrupted_frames``, part of what plays out after an interrupt.
+            one chunk stays queued: it is how far the model runs ahead of
+            playback, so controls taken in when a call starts reach the screen
+            that much later, and, with a ``play_`` setting of
+            ``interrupted_frames``, it is part of what plays out after an
+            interrupt. Speech plays at the same times whatever its value.
             A call that renders slower than usual by more than this leaves
             playback with nothing to show for that much: set it above the
             spread of the model's render times. A positive number of seconds.
