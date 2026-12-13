@@ -151,6 +151,10 @@ class _Session:
     # With interrupted_frames "play_silent": the frames handed to the output that may
     # not have played yet, so an interrupt can hand them over again silent.
     emitted: deque[_Emitted] = field(default_factory=deque)
+    # With interrupted_frames "play_with_speech": the playback_finished reports
+    # of an interrupt, in reply order, held until the cut replies' rendered
+    # frames have landed. A position of None is a tail's: the speech it showed.
+    held_reports: list[tuple[Reply, float | None]] = field(default_factory=list)
 
 
 class _AvatarLoop:
@@ -487,6 +491,23 @@ class _AvatarLoop:
             StepCompleted(output=out, elapsed=call.elapsed)
         )
         self.app._report_step(report, s.number, files=files)
+        if tail and s.held_reports:
+            await self._send_all(self._release_reports(s))
+
+    def _release_reports(self, s: _Session) -> list[ModelMessage]:
+        """The held reports of an interrupt, once every cut reply's tail has landed."""
+        if any(reply.rendering for reply, position in s.held_reports if position is None):
+            return []
+        held, s.held_reports = s.held_reports, []
+        return [
+            PlaybackFinished(
+                playback_position=round(
+                    sum(b.seconds for b in reply.blocks) if position is None else position, 3
+                ),
+                interrupted=True,
+            )
+            for reply, position in held
+        ]
 
     async def _emit(self, s: _Session, out: AvatarMedia) -> None:
         """Hand media to the output as the session's own."""
@@ -588,7 +609,10 @@ class _AvatarLoop:
         The reports the clock already passed go first. Then each reply that
         was received and not yet reported gets one ``playback_finished`` with
         ``interrupted`` set, in the order the replies arrived: the one playing
-        at its position, a queued one at 0. Every reply is marked cleared
+        at its position, a queued one at 0. With ``interrupted_frames =
+        "play_with_speech"`` a reply whose rendered frames play out reports the
+        speech they showed, once they have landed, and the reports after it
+        wait with it. Every reply is marked cleared
         before the first await, so a second interrupt or the report loop
         landing meanwhile sends nothing more for it.
         """
@@ -609,11 +633,12 @@ class _AvatarLoop:
         # The cut replies whose frames already went to playout; with either
         # "play_" setting their rendered frames, and those still rendering, play out.
         tails = [r for r in active if r.blocks] if mode != "drop" else []
-        cut = [
-            PlaybackFinished(
-                playback_position=round(self._cut_position(reply, now, _holds(tails, reply)), 3),
-                interrupted=True,
-            )
+        # With "play_with_speech" a tail's position is the speech it shows,
+        # known once its rendered frames have landed: a call may return fewer
+        # frames than its speech fills, and the rest of that speech never plays.
+        speaking_tail = mode == "play_with_speech"
+        reports: list[tuple[Reply, float | None]] = [
+            (reply, None if speaking_tail and _holds(tails, reply) else reply.position(now))
             for reply in active
         ]
         for reply in s.replies:
@@ -646,13 +671,9 @@ class _AvatarLoop:
             # background, so a full downstream never holds up the commands.
             self.app.output.flush(hold=True)
             self.replay = asyncio.get_running_loop().create_task(self._replay_silent(s))
-        await self._send_all([*natural, *cut])
-
-    def _cut_position(self, reply: Reply, now: float, tail: bool) -> float:
-        """Seconds of a cut reply its listener hears: up to now, or until its sound runs out."""
-        if tail and self.app.interrupted_frames == "play_with_speech":
-            return sum(b.seconds for b in reply.blocks) + reply.rendering / SPEECH_RATE
-        return reply.position(now)
+        # Reports go out in reply order, so those after a held one wait with it.
+        s.held_reports.extend(reports)
+        await self._send_all([*natural, *self._release_reports(s)])
 
     async def _report(self, s: _Session) -> None:
         """Send the playback reports and ``avatar_state`` as the clock passes them."""

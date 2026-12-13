@@ -200,7 +200,8 @@ class PlaybackFinished(ModelMessage):
     `clear_buffer` cuts every reply received and not yet reported: the one
     playing reports how far it played, and a queued one that never played
     reports 0. When the avatar plays the cut reply's rendered frames out with
-    their speech, the one playing reports where its sound will stop.
+    their speech, the one playing reports the speech they showed, sent once
+    they have landed; the reports of the replies after it wait with it.
     """
 
     playback_position: float = MessageField(

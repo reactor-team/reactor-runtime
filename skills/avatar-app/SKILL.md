@@ -141,8 +141,9 @@ playout or still with the model, is the class setting `interrupted_frames`
   picture resumes from the model's next call.
 - `"play_silent"`: they play out with the sound cut, so the picture carries on.
 - `"play_with_speech"`: they play out with their speech, so the face finishes
-  the words it was already saying; `playback_position` is where that sound
-  stops. The next reply plays after them.
+  the words it was already saying. Its `playback_finished` is sent once those
+  frames have landed, with `playback_position` the speech they showed. The
+  next reply plays after them.
 
 A model whose frames continue from the last one it rendered, so that dropping
 frames shows as a jump, picks one of the `play_` settings.

@@ -233,3 +233,32 @@ def test_the_minimum_queue_reaches_the_planner() -> None:
 
     assert Close()._avatar.pacing.speech_margin == 0.15
     assert Face()._avatar.pacing.speech_margin == Face.chunk_frames / Face.fps
+
+
+async def test_play_with_speech_reports_the_speech_its_tail_actually_shows() -> None:
+    harness = Harness(PlayWithSpeech())
+    await harness.start()
+    try:
+        harness.speak("long", 3.0, end=False)
+        await harness.until(lambda: bool(harness.sent("playback_started")))
+        hold = threading.Event()
+        harness.app.hold = hold
+        harness.app.rendering.clear()
+        await harness.until(harness.app.rendering.is_set)
+        rendering = harness.app.inputs[-1]
+        assert rendering.kind == "speech"
+        harness.command("clear_buffer")
+        await harness.settle()
+        # The call rendering when the interrupt came returns fewer frames than
+        # its speech fills, as generate() may: the rest of its speech never plays.
+        harness.app.frames = 2
+        harness.app.hold = None
+        hold.set()
+        await harness.until(lambda: bool(harness.sent("playback_finished")))
+
+        (cut,) = harness.sent("playback_finished")
+        assert cut["interrupted"] is True
+        played = int((harness.audio() == 1000).sum())
+        assert cut["playback_position"] == round(played / SPEECH_RATE, 3)
+    finally:
+        await harness.stop()

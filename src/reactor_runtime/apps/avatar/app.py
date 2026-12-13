@@ -133,7 +133,9 @@ class ReactorAvatarApp(ReactorApp):
             carries on without a jump while the lips move silently.
             ``"play_with_speech"`` plays them out with their speech, so the face
             finishes the words it was already saying and then falls silent;
-            the next reply plays after them. With either ``play_`` setting the
+            the next reply plays after them, and the cut reply's
+            ``playback_finished`` is sent once those frames have landed, with
+            the speech they showed as its position. With either ``play_`` setting the
             calls rendering those frames are not interrupted
             (:meth:`on_interrupt` is not called for them). Speech not yet
             handed to the model, and every reply with no frames in playout
