@@ -143,13 +143,13 @@ async def test_fetch_keeps_waiting_while_the_bytes_keep_arriving() -> None:
     upload_id = store.create_slot("big.bin", "application/octet-stream", 2)
 
     async def deliver() -> None:
-        for _ in range(6):
-            await asyncio.sleep(0.03)
+        for _ in range(12):
+            await asyncio.sleep(0.02)
             store.note_progress(upload_id)
         store.put(upload_id, b"ok")
 
     task = asyncio.create_task(deliver())
-    file = await store.fetch(upload_id, wait_seconds=0.08)
+    file = await store.fetch(upload_id, wait_seconds=0.2)
     await task
 
     assert file.data == b"ok"

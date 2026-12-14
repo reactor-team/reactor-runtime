@@ -197,7 +197,11 @@ class UploadStore:
         nothing happening, not the whole wait: each part of the bytes that
         arrives (:meth:`note_progress`) starts it again, so a file that keeps
         arriving is waited for until it is complete, and one that stops for
-        *wait_seconds* fails. The wait is keyed by *upload_id* alone, so it also
+        *wait_seconds* fails. The wait has no overall limit: a transfer that
+        keeps delivering, however slowly, holds the fetch until it completes
+        or :meth:`clear` ends the session. The time before the first byte
+        arrives is bounded by *wait_seconds* alone. The wait is keyed by
+        *upload_id* alone, so it also
         covers a slot that has not even been reserved yet: the reference can
         arrive before either the reservation or the bytes.
 
@@ -226,6 +230,10 @@ class UploadStore:
             try:
                 await asyncio.wait_for(self._activity_event(upload_id).wait(), wait_seconds)
             except TimeoutError:
+                # The bytes can complete in the same loop step the wait times out.
+                slot = self._slots.get(upload_id)
+                if self._epoch == epoch and slot is not None and slot.data is not None:
+                    return UploadedFile(name=slot.name, mime_type=slot.mime_type, data=slot.data)
                 raise UnknownUploadError(upload_id) from None
             if self._epoch != epoch:
                 raise UnknownUploadError(upload_id)

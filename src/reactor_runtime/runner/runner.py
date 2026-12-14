@@ -1800,7 +1800,9 @@ class Runner(ServiceComponent, ConnectionSink):
         contract rejects is journalled as an error instead and never reaches the
         model. The journalled argument record carries the scalar arguments, never
         the resolved file bytes. Each upload waits for its bytes until none of
-        them arrive for *upload_wait* seconds.
+        them arrive for *upload_wait* seconds, so a transfer that keeps
+        delivering, however slowly, is waited for until it completes or the
+        session ends.
 
         This is also where the command instruments are recorded, because the
         branches below are the outcomes a command that reached the runtime can
@@ -2421,8 +2423,7 @@ class Runner(ServiceComponent, ConnectionSink):
         One that names an upload waits for the bytes until none of them arrive
         for the orphan timeout, because the caller seeds them only after the
         session has started, and a large file can take longer than that to
-        arrive in full. The
-        list stops when its session ends.
+        arrive in full. The list stops when its session ends.
 
         Once the list is submitted, the system client leaves a session that
         waits for a client, so it waits for one of its own as any live session
