@@ -14,6 +14,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from reactor_runtime.apps.robot.captures import Capture, CapturedFrame, CaptureRecorder
 from reactor_runtime.apps.robot.episodes import (
     EPISODE_MODES,
     EPISODE_RUNNING,
@@ -104,6 +105,7 @@ from reactor_runtime.apps.robot.stepped import (
 )
 from reactor_runtime.apps.robot.sync import (
     ON_LATE,
+    InputSet,
     InputSynchronizer,
     OnLate,
     Pushed,
@@ -112,6 +114,7 @@ from reactor_runtime.apps.robot.sync import (
 from reactor_runtime.apps.robot.types import Actions, Observation
 from reactor_runtime.apps.robot.views import declare_views, resolve_views
 from reactor_runtime.core.fields import InputField
+from reactor_runtime.core.local_file import LocalFile
 from reactor_runtime.core.model import (
     ClientDisconnected,
     ReactorEvent,
@@ -338,8 +341,11 @@ class ReactorRobotApp(ReactorApp):
     :mod:`~reactor_runtime.apps.robot.results` describes each file. These
     names are the class's: a file ``process_output()`` returns under one of
     them is dropped, even when the class builds no file of that name, as
-    when ``save_observations`` is off or a file cannot be encoded. A step
-    reported with an error keeps no file. Without
+    when ``save_observations`` is off or a file cannot be encoded. With
+    ``save_captures`` on, the step that ends an episode also keeps
+    ``captures.jsonl`` and ``captures.mp4``, every capture of the episode,
+    under names that are the class's too. A step reported with an error keeps
+    no file. Without
     step results, none of these files is built and no frame is encoded,
     whatever ``save_observations`` says.
 
@@ -367,6 +373,31 @@ class ReactorRobotApp(ReactorApp):
             loop's next step, on a worker thread, so turning it on slows a
             policy loop that runs back to back by the encode. A value that is
             not a ``bool`` fails when the class is defined.
+        save_captures: Whether the step results also keep every capture the
+            robot sent during each episode, whether or not a step took it:
+            each camera's frames as ``captures.mp4`` and each capture's stamp
+            and state as a line of ``captures.jsonl``, saved with the folder
+            of the step that ends the episode, by ``max_episode_steps`` or
+            from ``process_output()``. The captures of an episode that ends
+            between two steps are not saved. In a streamed session a capture
+            counts once the synchronizer can hand it out, complete or past
+            ``sync_deadline_ms``; in a stepped session it is the capture each
+            request carried. :mod:`~reactor_runtime.apps.robot.captures`
+            describes both files. Defaults to ``False``; without step results
+            nothing is kept, whatever it says. The frames are encoded as they
+            come, on a thread of their own with the manifest's
+            ``step_results:`` codec settings, into a temporary file, so memory
+            holds at most
+            :data:`~reactor_runtime.apps.robot.captures.CAPTURE_BACKLOG`
+            captures waiting to be encoded, and one line per capture; a
+            capture that finds that backlog full keeps its line without its
+            frames. As a guide, three 640x480 cameras at 30 Hz with the
+            default ``veryfast`` preset and CRF 23 took about 2.5 ms of
+            encoding per capture and 12 MB of video per minute on an Apple M5
+            Max, three 320x240 cameras about 1.1 ms and 3 MB, and a state of
+            seven joints about 0.8 MB of ``captures.jsonl`` per minute; the
+            video's size follows what the cameras see. A value that is not a
+            ``bool`` fails when the class is defined.
         roles: The roles a connection may play, by name. Defaults to
             :data:`~reactor_runtime.apps.robot.roles.DEFAULT_ROLES`: ``robot``,
             which steps, and ``operator``, which does not. A class that is not
@@ -626,6 +657,7 @@ class ReactorRobotApp(ReactorApp):
     episodes: ClassVar[EpisodeMode] = "explicit"
     max_episode_steps: ClassVar[int | None] = None
     save_observations: ClassVar[bool] = False
+    save_captures: ClassVar[bool] = False
     roles: ClassVar[Mapping[str, Role]] = DEFAULT_ROLES
     default_role: ClassVar[str] = OPERATOR
     sync_reference: ClassVar[str | None] = None
@@ -672,6 +704,12 @@ class ReactorRobotApp(ReactorApp):
     _step_views: StepViews
     _reports: ExecutedReports
     _policy_on: asyncio.Event
+    _captures: CaptureRecorder | None
+    """The running episode's captures, with ``save_captures`` on and step results saved."""
+    _ended_captures: CaptureRecorder | None
+    """The captures of an episode the running step ended, for that step's folder."""
+    _taken: InputSet | None
+    """The capture the running streamed step's observation took from the synchronizer."""
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Build the contract as a ``ReactorApp`` does, then keep the built-in commands.
@@ -720,7 +758,9 @@ class ReactorRobotApp(ReactorApp):
                 f"{cls.__qualname__}.episodes must be one of {', '.join(EPISODE_MODES)}, "
                 f"got {cls.episodes!r}"
             )
-        _check_results(cls.__qualname__, cls.max_episode_steps, cls.save_observations)
+        _check_results(
+            cls.__qualname__, cls.max_episode_steps, cls.save_observations, cls.save_captures
+        )
         check_roles(cls.__qualname__, cls.roles, cls.default_role)
         cls.__robot_command_roles__ = _command_roles(cls, cls.roles)
         cls.__robot_views__ = declare_views(
@@ -794,6 +834,9 @@ class ReactorRobotApp(ReactorApp):
         )
         self._policy_on = asyncio.Event()
         self._policy_on.set()
+        self._captures = None
+        self._ended_captures = None
+        self._taken = None
 
     def _update_live(self) -> None:
         """Reconcile the live gate as a ``ReactorApp`` does, waking the policy loop on a drop."""
@@ -859,9 +902,11 @@ class ReactorRobotApp(ReactorApp):
         """
         if self._stepped:
             return self._requested_observation()
+        self._record_ready()
         taken = self._sync.take()
         if taken is None:
             raise ApplicationError(NO_OBSERVATION)
+        self._taken = taken
         frames: dict[str, _Received] = dict(taken.frames)
         state: _Received | None = taken.data.get(STATE_TRACK)
         parts = {**frames} if state is None else {**frames, STATE_TRACK: state}
@@ -977,6 +1022,7 @@ class ReactorRobotApp(ReactorApp):
                 # The window holds this capture now, so it is used up as a streamed one is.
                 self._requested = capture
                 self._take_requested()
+                self._record_requested(capture, None)
                 raise ApplicationError(NO_OBSERVATION)
             observed_frames = {name: np.stack(windows[name]) for name in observed_frames}
             observed_state = _stack_states(windows[STATE_TRACK])
@@ -1055,6 +1101,7 @@ class ReactorRobotApp(ReactorApp):
                 stream_generation=request.stream_generation,
             )
             if requested is not None:
+                self._record_requested(requested, step)
                 self._capture = _StepCapture(
                     step,
                     requested.capture_time_us,
@@ -1113,6 +1160,7 @@ class ReactorRobotApp(ReactorApp):
             generated = {} if saved is None else await self._step_files(saved)
             report = replace(report, files={**kept, **generated})
         report, files = await self._take_returned_files(report)
+        await self._release_captures(saved)
         self._report_step(report, session, request=accepted, files=files)
 
     def _take_requested(self) -> RequestedCapture | None:
@@ -1738,6 +1786,10 @@ class ReactorRobotApp(ReactorApp):
                 self._status_key = None
                 self._step_views.reset()
                 self._reports.reset()
+                for recorder in (self._captures, self._ended_captures):
+                    if recorder is not None:
+                        await self._drop_captures(recorder)
+                self._captures = self._ended_captures = None
                 if isinstance(event, SessionStarted):
                     self._policy_steps = 0
         if isinstance(event, ClientDisconnected):
@@ -1776,6 +1828,8 @@ class ReactorRobotApp(ReactorApp):
         self._episodes.start(task=task, seed=seed, metadata=metadata)
         episode = self._episodes.current
         assert episode is not None
+        if self.save_captures and self._step_results.enabled:
+            self._captures = CaptureRecorder(self._cameras, self._step_results, episode.index)
         logger.info("episode started", episode=episode.index, by=by, task=task, seed=seed)
         await self._call_hook(
             self.__robot_episode_hooks__.get("episode_started"), None, episode=episode
@@ -1809,6 +1863,13 @@ class ReactorRobotApp(ReactorApp):
         self._reports.reset()
         self._cut_inputs()
         index = self._episodes.started
+        captures, self._captures = self._captures, None
+        if captures is not None:
+            if self._capture is not None and self._capture.episode == index:
+                # A step of the episode ended it: the step's folder keeps them.
+                self._ended_captures = captures
+            else:
+                await self._drop_captures(captures)
         logger.info("episode ended", episode=index, by=by, result=result)
         await self._call_hook(
             self.__robot_episode_hooks__.get("episode_ended"),
@@ -1964,6 +2025,7 @@ class ReactorRobotApp(ReactorApp):
             session = self._sessions_started
             input_started = time.perf_counter()
             self._capture = None
+            self._taken = None
             try:
                 try:
                     if not self._episodes.running and self.episodes == "explicit":
@@ -1991,6 +2053,7 @@ class ReactorRobotApp(ReactorApp):
                     self._capture = replace(
                         self._capture, episode=self._episodes.started, episode_step=episode_step
                     )
+                    self._record_taken(self._capture.step)
                 self._policy_steps += 1
                 input_ms = (time.perf_counter() - input_started) * 1000.0
                 self._report_input_waits(session)
@@ -2014,6 +2077,7 @@ class ReactorRobotApp(ReactorApp):
                 )
             finally:
                 self._capture = None
+                self._taken = None
 
         report = _step_report(returned, outcome)
         if undelivered is not None:
@@ -2035,6 +2099,7 @@ class ReactorRobotApp(ReactorApp):
                 STEP_SESSION.reset(token)
             rate = self._playout_rate(self._to_bundle(report.output).frame_count, pace)
         report, files = await self._take_returned_files(report)
+        await self._release_captures(saved)
         self._report_step(report, session, rate, stages, files=files)
         return True
 
@@ -2155,22 +2220,84 @@ class ReactorRobotApp(ReactorApp):
                 ),
                 capture.step,
             )
+        captures = self._ended_captures
+        if captures is not None and captures.episode == capture.episode:
+            # The step ended its episode: its folder is the episode's last.
+            self._ended_captures = None
+        else:
+            captures = None
         if not self.save_observations or observed is None:
-            return _SavedStep(files)
+            return _SavedStep(files, captures=captures)
         _encode_into(files, STATE_FILE, dict(observed.state), capture.step)
         frames = {name: observed.frames[name] for name in self._cameras if name in observed.frames}
-        return _SavedStep(files, frames)
+        return _SavedStep(files, frames, captures)
 
-    async def _step_files(self, saved: _SavedStep) -> dict[str, bytes]:
-        """Return the files of *saved*, with its camera frames encoded on a worker thread."""
-        files = dict(saved.files)
+    async def _step_files(self, saved: _SavedStep) -> dict[str, bytes | LocalFile]:
+        """Return the files of *saved*, its frames and captures encoded on a worker thread."""
+        files: dict[str, bytes | LocalFile] = dict(saved.files)
         if saved.frames:
             inputs = await asyncio.to_thread(
                 encode_inputs, saved.frames, float(self.fps), self._step_results
             )
             if inputs is not None:
                 files[INPUTS_FILE] = inputs
+        if saved.captures is not None:
+            files.update(await asyncio.to_thread(saved.captures.finish))
         return files
+
+    async def _release_captures(self, saved: _SavedStep | None) -> None:
+        """Delete the capture files a step kept, once its report holds its own copies.
+
+        Also drops the captures of an episode the step ended when the step
+        keeps no file for them, as a step reported with an error.
+        """
+        if saved is not None and saved.captures is not None:
+            await asyncio.to_thread(saved.captures.discard)
+        ended, self._ended_captures = self._ended_captures, None
+        if ended is not None:
+            await self._drop_captures(ended)
+
+    async def _drop_captures(self, recorder: CaptureRecorder) -> None:
+        """Drop the captures of an episode no step folder keeps."""
+        if len(recorder):
+            logger.info(
+                "captures not saved: their episode ended with no step to keep them",
+                episode=recorder.episode,
+                captures=len(recorder),
+            )
+        await asyncio.to_thread(recorder.discard)
+
+    def _record_ready(self) -> None:
+        """Keep every capture the synchronizer completed since the newest one kept."""
+        recorder = self._captures
+        if recorder is None or self._stepped:
+            return
+        for ready in self._sync.ready(recorder.last_us):
+            recorder.add(_captured(ready))
+
+    def _record_taken(self, step: int) -> None:
+        """Mark the capture the running streamed step took as taken, keeping it if not kept yet."""
+        recorder, taken = self._captures, self._taken
+        if recorder is None or taken is None:
+            return
+        if not recorder.took(taken.capture_time_us, step):
+            recorder.add(_captured(taken), step=step)
+
+    def _record_requested(self, capture: RequestedCapture, step: int | None) -> None:
+        """Keep the capture of a stepped request, taken by *step* or by none."""
+        if self._captures is None:
+            return
+        self._captures.add(
+            Capture(
+                capture_time_us=capture.capture_time_us,
+                frames={
+                    name: CapturedFrame(frame.data, capture.capture_time_us + capture.skew_us[name])
+                    for name, frame in capture.frames.items()
+                },
+                state=capture.state.state,
+            ),
+            step=step,
+        )
 
     async def _send_status_every(self, interval_s: float) -> None:
         """Send ``robot_status`` to every connection each *interval_s* seconds, until cancelled."""
@@ -2245,6 +2372,7 @@ class ReactorRobotApp(ReactorApp):
         )
         self._on_pushed(STATE_TRACK, pushed)
         self._remember(STATE_TRACK, entry.capture_time_us, entry.state, pushed)
+        self._record_ready()
         return pushed
 
     def _take_frame(self, camera: str, frame: InputFrame, source: ConnId | None) -> None:
@@ -2270,6 +2398,7 @@ class ReactorRobotApp(ReactorApp):
         pushed = self._sync.push(camera, stamp, _Received(frame, now), arrived_at=now)
         self._on_pushed(camera, pushed)
         self._remember(camera, stamp, frame.data, pushed)
+        self._record_ready()
         self._pushed.set()
 
     def _refuse_unstamped(self, camera: str) -> None:
@@ -2357,10 +2486,26 @@ class _StepCapture:
 
 @dataclass(frozen=True, slots=True)
 class _SavedStep:
-    """What one step keeps in its step result: its JSON files, and the frames to encode."""
+    """What one step keeps in its step result: JSON files, frames to encode, captures."""
 
     files: dict[str, bytes]
     frames: Mapping[str, np.ndarray] | None = None
+    captures: CaptureRecorder | None = None
+
+
+def _captured(taken: InputSet) -> Capture:
+    """Return the capture a synchronizer set holds, with each camera's frame and its stamp."""
+    state = taken.data.get(STATE_TRACK)
+    return Capture(
+        capture_time_us=taken.capture_time_us,
+        frames={
+            name: CapturedFrame(part.item.data, taken.capture_time_us + taken.skew_us[name])
+            for name, part in taken.frames.items()
+        },
+        state=None if state is None else state.item,
+        repeated=taken.repeated,
+        missing=taken.missing,
+    )
 
 
 def _status_key(status: RobotStatus) -> tuple[Any, ...]:
@@ -2458,12 +2603,15 @@ def _check_late(owner: str, deadline_ms: Any, on_late: Any) -> None:
         raise TypeError(f"{owner}.on_late must be one of {', '.join(ON_LATE)}, got {on_late!r}")
 
 
-def _check_results(owner: str, max_episode_steps: Any, save_observations: Any) -> None:
-    """Check a class's ``max_episode_steps`` and ``save_observations`` settings.
+def _check_results(
+    owner: str, max_episode_steps: Any, save_observations: Any, save_captures: Any
+) -> None:
+    """Check a class's ``max_episode_steps``, ``save_observations`` and ``save_captures``.
 
     Raises:
         TypeError: ``max_episode_steps`` is neither ``None`` nor an ``int`` of
-            at least 1, or ``save_observations`` is not a ``bool``.
+            at least 1, or ``save_observations`` or ``save_captures`` is not a
+            ``bool``.
     """
     if max_episode_steps is not None and (
         isinstance(max_episode_steps, bool)
@@ -2478,6 +2626,8 @@ def _check_results(owner: str, max_episode_steps: Any, save_observations: Any) -
         raise TypeError(
             f"{owner}.save_observations must be True or False, got {save_observations!r}"
         )
+    if not isinstance(save_captures, bool):
+        raise TypeError(f"{owner}.save_captures must be True or False, got {save_captures!r}")
 
 
 def _tolerance_us(tolerance_ms: float) -> int:

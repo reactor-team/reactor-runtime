@@ -59,6 +59,11 @@ policy observed:
 ``state.json``
     The observation's ``state``, as ``generate()`` read it.
 
+With the class's ``save_captures`` on, the step that ends an episode also
+keeps every capture the robot sent during the episode, as ``captures.jsonl``
+and ``captures.mp4``; :mod:`~reactor_runtime.apps.robot.captures` describes
+them.
+
 A step reported with an error, as when ``generate()`` raised, keeps no file.
 """
 
@@ -73,6 +78,7 @@ from typing import Any
 import av
 import numpy as np
 
+from reactor_runtime.apps.robot.captures import CAPTURE_FILES
 from reactor_runtime.apps.robot.types import Actions, Observation
 from reactor_runtime.core import MediaBundle, StepResultsConfig, TrackData, TrackInfo, TrackKind
 from reactor_runtime.log import get_logger
@@ -92,7 +98,7 @@ INPUTS_FILE = "inputs.mp4"
 STATE_FILE = "state.json"
 """The file of the robot state the step observed, with ``save_observations`` on."""
 
-ROBOT_FILES = frozenset({STEP_FILE, EPISODE_FILE, INPUTS_FILE, STATE_FILE})
+ROBOT_FILES = frozenset({STEP_FILE, EPISODE_FILE, INPUTS_FILE, STATE_FILE, *CAPTURE_FILES})
 """Every file name a robot policy's step results hold besides the runtime's own."""
 
 

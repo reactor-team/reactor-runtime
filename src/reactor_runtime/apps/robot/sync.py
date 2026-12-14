@@ -519,6 +519,32 @@ class InputSynchronizer:
             return self._hand_out(stamp, joined)
         return None
 
+    def ready(self, after_us: int | None = None) -> list[InputSet]:
+        """Return every set that could be handed out now, oldest first, without taking one.
+
+        Each is the set :meth:`take` would hand out for its capture were it
+        the newest: complete, or past its deadline and filled as ``on_late``
+        says. Nothing changes: no item is discarded, no count moves, and a
+        capture ``on_late`` would discard stays held. Lets an owner see every
+        capture that completes, also those a later :meth:`take` skips.
+
+        Args:
+            after_us: Only sets stamped after it are returned. ``None`` returns
+                every set newer than the last one taken.
+        """
+        now = self._clock()
+        reference = self._rings[self._reference]
+        sets: list[InputSet] = []
+        for stamp, arrived in zip(reference.stamps, reference.arrivals, strict=True):
+            if (self._last_taken is not None and stamp <= self._last_taken) or (
+                after_us is not None and stamp <= after_us
+            ):
+                continue
+            joined = self._resolve(stamp, arrived, now)
+            if isinstance(joined, _Join):
+                sets.append(_input_set(self._tracks, self._data_tracks, stamp, joined))
+        return sets
+
     def reset(self) -> None:
         """Drop every held item and forget the last set taken, keeping the counts.
 
@@ -647,12 +673,19 @@ class InputSynchronizer:
         self._taken += 1
         if joined.repeated or joined.missing:
             self._late += 1
-        items = joined.items
-        return InputSet(
-            capture_time_us=stamp,
-            frames={name: items[name][1] for name in self._tracks if name in items},
-            data={name: items[name][1] for name in self._data_tracks if name in items},
-            skew_us={name: used - stamp for name, (used, _) in items.items()},
-            repeated=joined.repeated,
-            missing=joined.missing,
-        )
+        return _input_set(self._tracks, self._data_tracks, stamp, joined)
+
+
+def _input_set(
+    tracks: Sequence[str], data_tracks: Sequence[str], stamp: int, joined: _Join
+) -> InputSet:
+    """Return the set *joined* gives the capture *stamp*."""
+    items = joined.items
+    return InputSet(
+        capture_time_us=stamp,
+        frames={name: items[name][1] for name in tracks if name in items},
+        data={name: items[name][1] for name in data_tracks if name in items},
+        skew_us={name: used - stamp for name, (used, _) in items.items()},
+        repeated=joined.repeated,
+        missing=joined.missing,
+    )
