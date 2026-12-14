@@ -20,7 +20,7 @@ from reactor_runtime.transport.webrtc.client_stats import (
 from reactor_wire.v1 import control_pb2, platform_pb2
 
 
-def _v1_frame(stats: platform_pb2.ClientStats) -> bytes | str:
+def _v1_frame(stats: platform_pb2.ClientStats) -> bytes:
     _, frame = V1Codec().encode(control_pb2.ControlClientMessage(client_stats=stats))
     return frame
 

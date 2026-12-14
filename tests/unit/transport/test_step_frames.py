@@ -148,7 +148,7 @@ def _entries(*entries: tuple[str, list[step_pb2.Frame]]) -> data_pb2.DataClientM
     return message
 
 
-def _as_bytes(payload: bytes | str) -> bytes:
+def _as_bytes(payload: bytes) -> bytes:
     assert isinstance(payload, bytes)
     return payload
 
@@ -526,7 +526,7 @@ class _Recorder:
         self.replies: list[bytes] = []
 
     def gate(self) -> StepFrameGate:
-        def deliver(payload: bytes | str, version: ProtocolVersion, channel: Channel) -> None:
+        def deliver(payload: bytes, version: ProtocolVersion, channel: Channel) -> None:
             self.delivered.append(_as_bytes(payload))
             self.order.append("message")
 

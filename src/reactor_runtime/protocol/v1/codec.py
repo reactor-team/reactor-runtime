@@ -30,13 +30,12 @@ class V1Codec(Codec):
 
     version = ProtocolVersion.V1
 
-    def encode(self, message: Message) -> tuple[Channel, bytes | str]:
+    def encode(self, message: Message) -> tuple[Channel, bytes]:
         """Serialize a message to a binary frame on its logical channel."""
         return logical_channel(message), message.SerializeToString()
 
-    def decode(self, frame: bytes | str, channel: Channel, direction: Direction) -> Message:
+    def decode(self, frame: bytes, channel: Channel, direction: Direction) -> Message:
         """Parse a binary frame into the message type for its channel and direction."""
-        raw = frame.encode("utf-8") if isinstance(frame, str) else frame
         message = _DECODE_TYPES[(channel, direction)]()
-        message.ParseFromString(raw)
+        message.ParseFromString(frame)
         return message

@@ -504,16 +504,16 @@ class Connection:
         self.id = CLIENT
         self.capabilities = ConnectionCapabilities(carries_video=True)
         self.protocol_version = V1
-        self.sent: list[bytes | str] = []
+        self.sent: list[bytes] = []
 
     async def send_step_result(self, payload: bytes) -> bool:
         self.sent.append(payload)
         return True
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         self.sent.append(payload)
 
-    def send_control(self, payload: bytes | str) -> None: ...
+    def send_control(self, payload: bytes) -> None: ...
 
     def send_media(self, chunk: MediaChunk) -> None: ...
 

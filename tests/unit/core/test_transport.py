@@ -22,8 +22,8 @@ class FakeConnection:
         self.id = ConnId(conn_id)
         self.capabilities = ConnectionCapabilities(carries_video=True)
         self.protocol_version = ProtocolVersion.V1
-        self.sent: list[bytes | str] = []
-        self.control: list[bytes | str] = []
+        self.sent: list[bytes] = []
+        self.control: list[bytes] = []
         self.paused: list[str] = []
         self.closed = False
 
@@ -34,7 +34,7 @@ class FakeConnection:
         self.send_message(payload)
         return True
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         self.sent.append(payload)
 
     def send_media(self, chunk: MediaChunk) -> None:
@@ -55,7 +55,7 @@ class FakeConnection:
     def pause_track(self, name: str) -> None:
         self.paused.append(name)
 
-    def send_control(self, payload: bytes | str) -> None:
+    def send_control(self, payload: bytes) -> None:
         self.control.append(payload)
 
     async def close(self) -> None:
@@ -65,7 +65,7 @@ class FakeConnection:
 class FakeSink:
     def __init__(self) -> None:
         self.opened: list[ConnId] = []
-        self.messages: list[tuple[ConnId, bytes | str, Channel]] = []
+        self.messages: list[tuple[ConnId, bytes, Channel]] = []
         self.steps: list[tuple[ConnId, DecodedStep]] = []
         self.answers: list[tuple[ConnId, dict[str, str]]] = []
 
@@ -77,7 +77,7 @@ class FakeSink:
         pass
 
     def message_received(
-        self, conn_id: ConnId, payload: bytes | str, version: ProtocolVersion, channel: Channel
+        self, conn_id: ConnId, payload: bytes, version: ProtocolVersion, channel: Channel
     ) -> None:
         self.messages.append((conn_id, payload, channel))
 

@@ -63,7 +63,7 @@ class Connection(Protocol):
         mixed-version session addresses each connection in its own version.
         """
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         """Send an already-encoded frame to this client, as a binary frame."""
 
     @property
@@ -129,7 +129,7 @@ class Connection(Protocol):
     def pause_track(self, name: str) -> None:
         """Pause the named outbound track (publisher arbitration)."""
 
-    def send_control(self, payload: bytes | str) -> None:
+    def send_control(self, payload: bytes) -> None:
         """Send an already-encoded control frame to this client.
 
         The control channel carries the runtime's replies to a client's control
@@ -331,7 +331,7 @@ class ConnectionSink(Protocol):
         """
 
     def message_received(
-        self, conn_id: ConnId, payload: bytes | str, version: ProtocolVersion, channel: Channel
+        self, conn_id: ConnId, payload: bytes, version: ProtocolVersion, channel: Channel
     ) -> None:
         """Hand an inbound encoded frame up for decoding and dispatch.
 

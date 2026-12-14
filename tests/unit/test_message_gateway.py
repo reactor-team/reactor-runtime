@@ -53,7 +53,7 @@ class FakeSink:
         pass
 
     def message_received(
-        self, conn_id: ConnId, payload: bytes | str, version: ProtocolVersion, channel: Channel
+        self, conn_id: ConnId, payload: bytes, version: ProtocolVersion, channel: Channel
     ) -> None:
         pass
 

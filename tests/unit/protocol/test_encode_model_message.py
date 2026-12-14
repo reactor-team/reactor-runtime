@@ -7,7 +7,7 @@ SERVER = protocol.Direction.SERVER
 DATA = protocol.Channel.DATA
 
 
-def _decode_server(codec: protocol.Codec, frame: bytes | str) -> data_pb2.DataServerMessage:
+def _decode_server(codec: protocol.Codec, frame: bytes) -> data_pb2.DataServerMessage:
     """Decode a frame the codec produced back into the server message it carries."""
     message = codec.decode(frame, DATA, SERVER)
     assert isinstance(message, data_pb2.DataServerMessage)

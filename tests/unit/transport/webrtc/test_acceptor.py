@@ -57,7 +57,7 @@ class FakeSink:
     def __init__(self) -> None:
         self.opened: list[ConnId] = []
         self.closed: list[ConnId] = []
-        self.messages: list[tuple[ConnId, bytes | str]] = []
+        self.messages: list[tuple[ConnId, bytes]] = []
         self.steps: list[tuple[ConnId, DecodedStep]] = []
         self.media: list[tuple[ConnId, str]] = []
         self.keepalives: list[ConnId] = []
@@ -72,7 +72,7 @@ class FakeSink:
         self.closed.append(conn_id)
 
     def message_received(
-        self, conn_id: ConnId, payload: bytes | str, version: ProtocolVersion, channel: Channel
+        self, conn_id: ConnId, payload: bytes, version: ProtocolVersion, channel: Channel
     ) -> None:
         self.messages.append((conn_id, payload))
 

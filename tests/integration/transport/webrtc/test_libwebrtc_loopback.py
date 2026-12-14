@@ -668,11 +668,11 @@ async def test_a_chunking_client_exchanges_messages_past_the_plain_limits() -> N
         ProtocolVersion.V1,
     )
     assert "a=x-reactor-dc-chunking:1" in answer.sdp
-    at_peer: list[bytes | str] = []
+    at_peer: list[bytes] = []
     peer_got = asyncio.Event()
     connected = asyncio.Event()
 
-    def _on_message(payload: bytes | str, _version: ProtocolVersion, _channel: Channel) -> None:
+    def _on_message(payload: bytes, _version: ProtocolVersion, _channel: Channel) -> None:
         at_peer.append(payload)
         peer_got.set()
 
@@ -886,7 +886,7 @@ async def test_a_frame_sent_before_the_wire_opens_arrives_after_the_connected_ca
     events: list[tuple[str, Any]] = []
     delivered = asyncio.Event()
 
-    def _on_message(payload: bytes | str, version: ProtocolVersion, channel: Channel) -> None:
+    def _on_message(payload: bytes, version: ProtocolVersion, channel: Channel) -> None:
         events.append(("message", (payload, version, channel)))
         delivered.set()
 
@@ -933,7 +933,7 @@ async def test_loopback_carries_media_and_messages() -> None:
     offer_sdp = await client.create_offer()
     tracks = client.track_map()
 
-    messages: list[tuple[bytes | str, ProtocolVersion, Channel]] = []
+    messages: list[tuple[bytes, ProtocolVersion, Channel]] = []
     inbound_media: dict[str, int] = {}
     inbound_metadata: list[bytes] = []
     inbound_capture_times: list[int] = []
@@ -951,7 +951,7 @@ async def test_loopback_carries_media_and_messages() -> None:
 
     message_arrived = asyncio.Event()
 
-    def _record_message(payload: bytes | str, version: ProtocolVersion, channel: Channel) -> None:
+    def _record_message(payload: bytes, version: ProtocolVersion, channel: Channel) -> None:
         messages.append((payload, version, channel))
         message_arrived.set()
 

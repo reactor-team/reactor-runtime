@@ -697,7 +697,7 @@ class Runner(ServiceComponent, ConnectionSink):
         self._sm.send(SessionEvent.CONNECTION_ANSWERED, conn_id=conn_id, answer=dict(answer))
 
     def message_received(
-        self, conn_id: ConnId, payload: bytes | str, version: ProtocolVersion, channel: Channel
+        self, conn_id: ConnId, payload: bytes, version: ProtocolVersion, channel: Channel
     ) -> None:
         """Hand an inbound frame to the gateway for decoding and dispatch.
 

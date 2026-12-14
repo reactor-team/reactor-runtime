@@ -180,7 +180,7 @@ async def test_message_sink_delivers_binary_frames_and_reports_ping() -> None:
     peer = WebRTCPeer()
     peer._loop = asyncio.get_running_loop()
     peer._connected.set()
-    messages: list[tuple[bytes | str, ProtocolVersion, Channel]] = []
+    messages: list[tuple[bytes, ProtocolVersion, Channel]] = []
     pings: list[int] = []
     peer.on_message(lambda payload, version, channel: messages.append((payload, version, channel)))
     peer.on_ping(lambda: pings.append(1))
@@ -201,7 +201,7 @@ async def test_a_text_frame_closes_the_connection(caplog: pytest.LogCaptureFixtu
     peer = WebRTCPeer()
     peer._loop = asyncio.get_running_loop()
     peer._connected.set()
-    messages: list[tuple[bytes | str, ProtocolVersion, Channel]] = []
+    messages: list[tuple[bytes, ProtocolVersion, Channel]] = []
     disconnects: list[int] = []
     peer.on_message(lambda payload, version, channel: messages.append((payload, version, channel)))
     peer.on_ping(lambda: None)
@@ -246,10 +246,10 @@ def test_send_message_and_control_route_by_channel() -> None:
     peer._data_channel = data
     peer._control_channel = control
 
-    peer.send_message("hi")  # str encodes to a text frame
-    peer.send_control(b"\x01\x02")  # bytes send as a binary frame
+    peer.send_message(b"hi")
+    peer.send_control(b"\x01\x02")
 
-    assert data.sent == [(b"hi", False)]
+    assert data.sent == [(b"hi", True)]
     assert control.sent == [(b"\x01\x02", True)]
 
 
@@ -2390,9 +2390,9 @@ async def test_connected_fires_once_the_peer_and_both_channels_are_up() -> None:
     await _settle()
 
     assert fired == [1]
-    peer.send_message("hello")
+    peer.send_message(b"hello")
     peer.send_control(b"\x01")
-    assert data.sent == [(b"hello", False)]
+    assert data.sent == [(b"hello", True)]
     assert control.sent == [(b"\x01", True)]
 
 

@@ -208,8 +208,8 @@ class FakeConnection:
         self.id = ConnId(cid)
         self.capabilities = ConnectionCapabilities(carries_video=True)
         self.protocol_version = V1
-        self.sent: list[bytes | str] = []
-        self.control: list[bytes | str] = []
+        self.sent: list[bytes] = []
+        self.control: list[bytes] = []
         self.closed = False
         self.media_rate: float | None = None
         self.media_depth: int | None = None
@@ -222,10 +222,10 @@ class FakeConnection:
         self.send_message(payload)
         return True
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         self.sent.append(payload)
 
-    def send_control(self, payload: bytes | str) -> None:
+    def send_control(self, payload: bytes) -> None:
         self.control.append(payload)
 
     def send_media(self, chunk: MediaChunk) -> None: ...
@@ -568,7 +568,7 @@ def test_addressed_send_reaches_only_the_target() -> None:
     assert len(b.sent) == 1
 
 
-def _decode_control_reply(frame: bytes | str) -> control_pb2.ControlServerMessage:
+def _decode_control_reply(frame: bytes) -> control_pb2.ControlServerMessage:
     decoded = protocol.select(V1).decode(frame, CONTROL, SERVER)
     assert isinstance(decoded, control_pb2.ControlServerMessage)
     return decoded
@@ -824,7 +824,7 @@ def test_an_observer_that_raises_does_not_stop_the_others() -> None:
 class BrokenWire(ObservingConnection):
     """An observer whose encoded sends fail, as a wire that is not up yet does."""
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         raise RuntimeError("data path not up")
 
 
@@ -864,7 +864,7 @@ def test_a_connection_that_joins_during_a_broadcast_takes_neither_form_of_it() -
     late = ObservingConnection(2)
 
     class Slow(FakeConnection):
-        def send_message(self, payload: bytes | str) -> None:
+        def send_message(self, payload: bytes) -> None:
             # Another connection registers while this broadcast is on the wire.
             runner.connection_opened(late)
             super().send_message(payload)

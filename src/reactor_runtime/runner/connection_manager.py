@@ -513,7 +513,7 @@ class ConnectionManager:
 
     def broadcast(
         self,
-        encode: Callable[[ProtocolVersion], bytes | str],
+        encode: Callable[[ProtocolVersion], bytes],
         *,
         observe: Callable[[MessageObserver], None] | None = None,
     ) -> None:
@@ -539,7 +539,7 @@ class ConnectionManager:
     def send(
         self,
         cid: ConnId,
-        encode: Callable[[ProtocolVersion], bytes | str],
+        encode: Callable[[ProtocolVersion], bytes],
         *,
         observe: Callable[[MessageObserver], None] | None = None,
     ) -> None:
@@ -560,7 +560,7 @@ class ConnectionManager:
     def send_command_ack(
         self,
         cid: ConnId,
-        encode: Callable[[ProtocolVersion], bytes | str],
+        encode: Callable[[ProtocolVersion], bytes],
         *,
         observe: Callable[[MessageObserver], None] | None = None,
     ) -> None:
@@ -584,7 +584,7 @@ class ConnectionManager:
             _observe(conn, observe)
 
     def send_step_reply(
-        self, cid: ConnId, encode: Callable[[ProtocolVersion], tuple[Channel, bytes | str]]
+        self, cid: ConnId, encode: Callable[[ProtocolVersion], tuple[Channel, bytes]]
     ) -> None:
         """Send a reply to a step request on the data channel, where the request came in.
 
@@ -637,7 +637,7 @@ class ConnectionManager:
             return {}
         return conn.step_frame_encodings
 
-    def send_control(self, cid: ConnId, encode: Callable[[ProtocolVersion], bytes | str]) -> None:
+    def send_control(self, cid: ConnId, encode: Callable[[ProtocolVersion], bytes]) -> None:
         """Encode and send a control frame to one connection in its codec, if registered.
 
         The runtime's reply to a client's control request — a publish-track
@@ -649,7 +649,7 @@ class ConnectionManager:
             conn.send_control(encode(conn.protocol_version))
 
     def send_response(
-        self, cid: ConnId, encode: Callable[[ProtocolVersion], tuple[Channel, bytes | str]]
+        self, cid: ConnId, encode: Callable[[ProtocolVersion], tuple[Channel, bytes]]
     ) -> None:
         """Encode and send a server reply to one connection on the channel the codec picks.
 
@@ -664,7 +664,7 @@ class ConnectionManager:
         self._send_on_channel(conn, channel, frame)
 
     def broadcast_response(
-        self, encode: Callable[[ProtocolVersion], tuple[Channel, bytes | str]]
+        self, encode: Callable[[ProtocolVersion], tuple[Channel, bytes]]
     ) -> None:
         """Encode and send an unsolicited server frame to every connection.
 
@@ -684,7 +684,7 @@ class ConnectionManager:
             )
 
     @staticmethod
-    def _send_on_channel(conn: Connection, channel: Channel, frame: bytes | str) -> None:
+    def _send_on_channel(conn: Connection, channel: Channel, frame: bytes) -> None:
         """Send an already-encoded frame on the channel its codec picked for it."""
         if channel is Channel.CONTROL:
             conn.send_control(frame)

@@ -37,7 +37,7 @@ class SystemConnection:
         """The codec a reply to the system client is encoded in, before it is dropped."""
         return ProtocolVersion.V1
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         """Drop a data frame."""
 
     @property
@@ -72,7 +72,7 @@ class SystemConnection:
     def pause_track(self, name: str) -> None:
         """Do nothing; no track is sent."""
 
-    def send_control(self, payload: bytes | str) -> None:
+    def send_control(self, payload: bytes) -> None:
         """Drop a control frame."""
 
     async def close(self) -> None:

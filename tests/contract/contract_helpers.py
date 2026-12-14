@@ -294,7 +294,7 @@ class FakePeer:
         self.ice: list[IceCandidate] = []
         self.protocol_version = ProtocolVersion.V1
         self.frame_stages = FrameStageWindow()
-        self._on_message: Callable[[bytes | str, ProtocolVersion, Channel], None] | None = None
+        self._on_message: Callable[[bytes, ProtocolVersion, Channel], None] | None = None
         self._on_media: Callable[[str, InputFrame], None] | None = None
         self._on_ping: Callable[[], None] | None = None
         self._on_connected: Callable[[], None] | None = None
@@ -310,9 +310,9 @@ class FakePeer:
         self.send_message(payload)
         return True
 
-    def send_message(self, payload: bytes | str) -> None: ...
+    def send_message(self, payload: bytes) -> None: ...
 
-    def send_control(self, payload: bytes | str) -> None: ...
+    def send_control(self, payload: bytes) -> None: ...
 
     def send_media(self, bundle: MediaBundle) -> None: ...
 
@@ -325,7 +325,7 @@ class FakePeer:
 
     async def close(self) -> None: ...
 
-    def on_message(self, callback: Callable[[bytes | str, ProtocolVersion, Channel], None]) -> None:
+    def on_message(self, callback: Callable[[bytes, ProtocolVersion, Channel], None]) -> None:
         self._on_message = callback
 
     def on_media(self, callback: Callable[[str, InputFrame], None]) -> None:
@@ -383,7 +383,7 @@ class FakeConnection:
         self.send_message(payload)
         return True
 
-    def send_message(self, payload: bytes | str) -> None: ...
+    def send_message(self, payload: bytes) -> None: ...
 
     def send_media(self, chunk: MediaChunk) -> None: ...
 
@@ -397,7 +397,7 @@ class FakeConnection:
 
     def pause_track(self, name: str) -> None: ...
 
-    def send_control(self, payload: bytes | str) -> None: ...
+    def send_control(self, payload: bytes) -> None: ...
 
     async def close(self) -> None: ...
 

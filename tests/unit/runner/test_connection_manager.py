@@ -51,8 +51,8 @@ class FakeConnection:
             carries_video=True, carries_audio=True
         )
         self.protocol_version = protocol_version
-        self.messages: list[bytes | str] = []
-        self.control: list[bytes | str] = []
+        self.messages: list[bytes] = []
+        self.control: list[bytes] = []
         self.media: list[MediaChunk] = []
         self.resumed: list[str] = []
         self.paused: list[str] = []
@@ -73,11 +73,11 @@ class FakeConnection:
         self.send_message(payload)
         return True
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         self._outbound()
         self.messages.append(payload)
 
-    def send_control(self, payload: bytes | str) -> None:
+    def send_control(self, payload: bytes) -> None:
         self._outbound()
         self.control.append(payload)
 
@@ -121,7 +121,7 @@ class SilentConnection(FakeConnection):
         self.send_message(payload)
         return True
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         pass
 
     def send_media(self, chunk: MediaChunk) -> None:
@@ -527,9 +527,8 @@ def test_broadcast_reaches_every_connection() -> None:
     cm.register(a)
     cm.register(b)
     cm.broadcast(lambda _version: b"payload")
-    cm.broadcast(lambda _version: '{"type":"text-frame"}')
-    assert a.messages == [b"payload", '{"type":"text-frame"}']
-    assert b.messages == [b"payload", '{"type":"text-frame"}']
+    assert a.messages == [b"payload"]
+    assert b.messages == [b"payload"]
 
 
 def test_addressed_send_reaches_only_the_target() -> None:
@@ -553,25 +552,25 @@ def test_send_control_reaches_only_the_target() -> None:
     a, b = FakeConnection(1), FakeConnection(2)
     cm.register(a)
     cm.register(b)
-    cm.send_control(ConnId(2), lambda _version: '{"type":"response"}')
+    cm.send_control(ConnId(2), lambda _version: b"response")
     assert a.control == []
-    assert b.control == ['{"type":"response"}']
+    assert b.control == [b"response"]
 
 
 def test_send_control_to_unknown_connection_is_ignored() -> None:
     cm, _ = waiting_manager()
     cm.register(FakeConnection(1))
-    cm.send_control(ConnId(42), lambda _version: '{"type":"response"}')
+    cm.send_control(ConnId(42), lambda _version: b"response")
 
 
 def test_send_response_routes_by_the_codec_channel() -> None:
     cm, _ = waiting_manager()
     conn = FakeConnection(1)
     cm.register(conn)
-    cm.send_response(ConnId(1), lambda _v: (Channel.DATA, "on-data"))
-    cm.send_response(ConnId(1), lambda _v: (Channel.CONTROL, "on-control"))
-    assert conn.messages == ["on-data"]
-    assert conn.control == ["on-control"]
+    cm.send_response(ConnId(1), lambda _v: (Channel.DATA, b"on-data"))
+    cm.send_response(ConnId(1), lambda _v: (Channel.CONTROL, b"on-control"))
+    assert conn.messages == [b"on-data"]
+    assert conn.control == [b"on-control"]
 
 
 def test_broadcast_response_routes_each_connection_by_its_codec_channel() -> None:
@@ -688,12 +687,12 @@ def test_set_media_depth_reaches_every_connection() -> None:
 FanOut = Callable[[ConnectionManager], object]
 
 
-def _refuse_to_encode_frame(_version: ProtocolVersion) -> bytes | str:
+def _refuse_to_encode_frame(_version: ProtocolVersion) -> bytes:
     """Stand in for a codec handed a payload it cannot render."""
     raise TypeError("value is not serialisable")
 
 
-def _refuse_to_encode_response(_version: ProtocolVersion) -> tuple[Channel, bytes | str]:
+def _refuse_to_encode_response(_version: ProtocolVersion) -> tuple[Channel, bytes]:
     """The channel-picking form of :func:`_refuse_to_encode_frame`."""
     raise TypeError("value is not serialisable")
 
@@ -702,10 +701,10 @@ def _refuse_to_encode_response(_version: ProtocolVersion) -> tuple[Channel, byte
 # does. A client dropping mid-fan-out has to be survivable on all of them, not
 # only on the media path where it was first seen.
 _FAN_OUTS: list[tuple[str, FanOut]] = [
-    ("broadcast", lambda cm: cm.broadcast(lambda _version: "frame")),
+    ("broadcast", lambda cm: cm.broadcast(lambda _version: b"frame")),
     (
         "broadcast_response",
-        lambda cm: cm.broadcast_response(lambda _version: (Channel.DATA, "frame")),
+        lambda cm: cm.broadcast_response(lambda _version: (Channel.DATA, b"frame")),
     ),
     (
         "broadcast_media",

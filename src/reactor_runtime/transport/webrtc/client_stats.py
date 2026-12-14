@@ -48,7 +48,7 @@ _codecs: dict[ProtocolVersion, Codec] = {}
 
 
 def read_client_stats(
-    payload: bytes | str, version: ProtocolVersion, channel: Channel
+    payload: bytes, version: ProtocolVersion, channel: Channel
 ) -> ClientStatsBatch | None:
     """Return the client-stats batch *payload* carries, or ``None`` for any other frame.
 

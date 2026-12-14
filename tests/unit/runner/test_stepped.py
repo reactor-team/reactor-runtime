@@ -44,7 +44,7 @@ MIC = TrackInfo("mic", TrackKind.AUDIO, direction=TrackDirection.IN)
 SCREEN = TrackInfo("screen", TrackKind.VIDEO)
 
 
-def _decode(frame: bytes | str) -> data_pb2.DataServerMessage:
+def _decode(frame: bytes) -> data_pb2.DataServerMessage:
     message = protocol.select(V1).decode(frame, protocol.Channel.DATA, protocol.Direction.SERVER)
     assert isinstance(message, data_pb2.DataServerMessage)
     return message
@@ -71,7 +71,7 @@ class FakeConnections:
     def send_step_reply(
         self,
         cid: ConnId,
-        encode: Callable[[protocol.ProtocolVersion], tuple[protocol.Channel, bytes | str]],
+        encode: Callable[[protocol.ProtocolVersion], tuple[protocol.Channel, bytes]],
     ) -> None:
         _, frame = encode(V1)
         self.replies.append(_decode(frame))

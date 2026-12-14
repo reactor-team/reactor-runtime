@@ -188,7 +188,7 @@ class MessageGateway:
     async def handle(
         self,
         conn_id: ConnId,
-        payload: bytes | str,
+        payload: bytes,
         channel: Channel,
         version: ProtocolVersion,
         *,
