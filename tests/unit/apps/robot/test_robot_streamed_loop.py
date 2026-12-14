@@ -135,7 +135,7 @@ def _ready(app: RecordingPolicy) -> list[CompletedStep]:
 async def _go_live(app: RecordingPolicy) -> None:
     await app._dispatch_reactor_event(SessionStarted("s"))
     await app._dispatch_reactor_event(ClientConnected(CONN, 1))
-    app._join(role=ROBOT, client=ClientInfo(id=CONN, joined_at=0.0))
+    app._join(role=ROBOT, embodiment=None, client=ClientInfo(id=CONN, joined_at=0.0))
 
 
 @asynccontextmanager
@@ -197,7 +197,7 @@ async def test_states_sent_before_the_gate_opens_join_the_first_frames() -> None
     await app._dispatch_reactor_event(SessionStarted("s"))
     app._observe(capture_time_us=1_000, state={"n": 0})
     await app._dispatch_reactor_event(ClientConnected(CONN, 1))
-    app._join(role=ROBOT, client=ClientInfo(id=CONN, joined_at=0.0))
+    app._join(role=ROBOT, embodiment=None, client=ClientInfo(id=CONN, joined_at=0.0))
     async with _running(app):
         _capture(app, 0, state=False)
         await _until(lambda: len(app.observations) == 1)
@@ -244,7 +244,7 @@ async def test_streamed_frames_from_a_role_that_does_not_step_or_no_role_are_dro
     _ready(app)
     await _go_live(app)
     await app._dispatch_reactor_event(ClientConnected(VIEWER, 2))
-    app._join(role=OPERATOR, client=ClientInfo(id=VIEWER, joined_at=0.0))
+    app._join(role=OPERATOR, embodiment=None, client=ClientInfo(id=VIEWER, joined_at=0.0))
     stranger = ConnId(VIEWER + 1)
     await app._dispatch_reactor_event(ClientConnected(stranger, 3))
     async with _running(app):

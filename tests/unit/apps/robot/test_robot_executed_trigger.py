@@ -90,7 +90,7 @@ def _ready(app: TickPolicy) -> tuple[list[ModelMessage], list[CompletedStep]]:
 async def _go_live(app: TickPolicy) -> None:
     await app._dispatch_reactor_event(SessionStarted("s"))
     await app._dispatch_reactor_event(ClientConnected(CONN, 1))
-    app._join(role=ROBOT, client=ClientInfo(id=CONN, joined_at=0.0))
+    app._join(role=ROBOT, embodiment=None, client=ClientInfo(id=CONN, joined_at=0.0))
 
 
 @asynccontextmanager

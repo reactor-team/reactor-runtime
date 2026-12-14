@@ -10,6 +10,21 @@ command and is answered with ``joined``, sent to that connection only::
         "commands": ["observe", "executed", "join", "clock_offset", "get_robot_status",
                      "start_episode", "end_episode", "reset"]}}
 
+A robot may say what it is with an optional ``embodiment`` object, its
+``name`` and, optionally, its ``cameras``::
+
+    {"type": "join", "data": {"role": "robot",
+        "embodiment": {"name": "droid", "cameras": ["wrist", "exterior_1", "exterior_2"]}}}
+
+When the class declares an ``embodiment`` too, the two must match: the same
+name, and every camera the class declares among the robot's ``cameras``, when
+the robot sends them. A mismatch is refused with :data:`EMBODIMENT_MISMATCH`
+and a reason naming both, and the connection may join again. When either side
+has no embodiment, nothing is checked. An ``embodiment`` that is not an object
+with a string ``name``, or whose ``cameras`` is neither missing, ``null``, nor
+a list of strings, is refused with ``invalid_command``; ``null`` means the same
+as leaving ``cameras`` out.
+
 ``join`` is a connection's first command, sent once: any other command
 before it is refused with :data:`NOT_JOINED`, and a second ``join`` with
 :data:`ALREADY_JOINED`. The runtime's own connection, which sends a
@@ -47,6 +62,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, dataclass_transform
 
+from reactor_runtime.apps.robot.embodiment import Embodiment
 from reactor_runtime.apps.robot.executed import EXECUTED
 from reactor_runtime.apps.robot.status import CLOCK_OFFSET, SET_POLICY_ENABLED
 from reactor_runtime.core import fields as core_fields
@@ -71,6 +87,9 @@ NOT_JOINED = "not_joined"
 
 ALREADY_JOINED = "already_joined"
 """The error code a ``join`` is refused with when its connection already joined."""
+
+EMBODIMENT_MISMATCH = "embodiment_mismatch"
+"""The error code a ``join`` is refused with when its robot is not the policy's embodiment."""
 
 COMMAND_NOT_ALLOWED = "command_not_allowed"
 """The error code a command is refused with when the sender's role may not send it."""
@@ -101,7 +120,8 @@ DEFAULT_ROLES: Mapping[str, Role] = MappingProxyType({ROBOT: Role(step=True), OP
 class Joined(ModelMessage):
     """The answer to a ``join``: the role the connection now plays and what it may send.
 
-    Sent to the connection that joined, never broadcast. ``commands`` lists the
+    Sent to the connection that joined, never broadcast, and only once its
+    ``embodiment``, if it sent one, fits the class's. ``commands`` lists the
     commands the role may send, so a client offers those and no other: any
     other command is refused with ``command_not_allowed``. ``history`` and
     ``period_us`` are the model's: with a ``history`` above 1, a stepped robot
@@ -172,6 +192,53 @@ def unknown_role_reason(role: Any, roles: Mapping[str, Role]) -> str | None:
         return f"join needs role, one of: {names}"
     if not isinstance(role, str) or role not in roles:
         return f"join role must be one of: {names}; got {role!r}"
+    return None
+
+
+def parse_join_embodiment(sent: Any) -> tuple[str, tuple[str, ...] | None] | None:
+    """Return the name and cameras of the embodiment a ``join`` sent, or ``None`` for none.
+
+    Raises:
+        ValueError: *sent* is not an object with a string ``name``, or its
+            ``cameras`` is neither missing, ``null``, nor a list of strings.
+    """
+    if sent is None:
+        return None
+    if not isinstance(sent, Mapping) or not isinstance(sent.get("name"), str):
+        raise ValueError(f"join embodiment must be an object with a string name; got {sent!r}")
+    cameras = sent.get("cameras")
+    if cameras is None:
+        return sent["name"], None
+    if not isinstance(cameras, list) or not all(isinstance(camera, str) for camera in cameras):
+        raise ValueError(f"join embodiment cameras must be a list of strings; got {cameras!r}")
+    return sent["name"], tuple(cameras)
+
+
+def embodiment_mismatch_reason(
+    sent: tuple[str, tuple[str, ...] | None] | None,
+    embodiment: Embodiment | None,
+    cameras: tuple[str, ...],
+) -> str | None:
+    """Return why the robot a ``join`` describes is not the policy's, or ``None`` when it fits.
+
+    Args:
+        sent: The robot's embodiment name and cameras, from
+            :func:`parse_join_embodiment`.
+        embodiment: The class's ``embodiment``.
+        cameras: The cameras the class declares.
+    """
+    if sent is None or embodiment is None:
+        return None
+    name, robot_cameras = sent
+    if name != embodiment.name:
+        return f"the robot is a {name!r}, but the policy is built for a {embodiment.name!r}"
+    if robot_cameras is not None:
+        missing = [camera for camera in cameras if camera not in robot_cameras]
+        if missing:
+            return (
+                f"the policy uses camera {', '.join(map(repr, missing))}, which the "
+                f"{name!r} robot does not have; its cameras are {list(robot_cameras)}"
+            )
     return None
 
 

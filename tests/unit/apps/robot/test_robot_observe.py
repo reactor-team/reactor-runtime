@@ -67,7 +67,7 @@ def _ready(app: ReactorApp) -> list[Reply]:
 async def _live(app: ReactorRobotApp) -> None:
     await app._dispatch_reactor_event(SessionStarted("s"))
     await app._dispatch_reactor_event(ClientConnected(ROBOT, 1))
-    app._join(role="robot", client=ClientInfo(id=ROBOT, joined_at=0.0))
+    app._join(role="robot", embodiment=None, client=ClientInfo(id=ROBOT, joined_at=0.0))
 
 
 async def _observe(app: ReactorApp, request_id: str | None = None, **data: Any) -> None:

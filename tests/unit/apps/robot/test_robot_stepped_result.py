@@ -251,7 +251,7 @@ async def test_the_fields_are_the_streamed_ones_for_the_same_capture(stepped: St
     try:
         await streamed._dispatch_reactor_event(SessionStarted("s"))
         await streamed._dispatch_reactor_event(ClientConnected(ARM, 1))
-        streamed._join(role=ROBOT, client=ClientInfo(id=ARM, joined_at=0.0))
+        streamed._join(role=ROBOT, embodiment=None, client=ClientInfo(id=ARM, joined_at=0.0))
         await asyncio.sleep(0.02)
         streamed._input_buffers["scene"].push(_frame(50_000, 7), ARM, streamed._sessions_started)
         # The policy steps as soon as the capture is whole, so the frame is on

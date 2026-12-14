@@ -117,7 +117,7 @@ async def _streamed(app: Arm) -> tuple[list[Any], list[ModelMessage], list[Compl
     )
     await app._dispatch_reactor_event(SessionStarted("s"))
     await app._dispatch_reactor_event(ClientConnected(ARM, 1))
-    app._join(role=ROBOT, client=ClientInfo(id=ARM, joined_at=0.0))
+    app._join(role=ROBOT, embodiment=None, client=ClientInfo(id=ARM, joined_at=0.0))
     replies.clear()
     return replies, sent, steps
 
@@ -182,7 +182,7 @@ async def test_a_class_without_a_state_schema_takes_any_state() -> None:
     )
     await app._dispatch_reactor_event(SessionStarted("s"))
     await app._dispatch_reactor_event(ClientConnected(ARM, 1))
-    app._join(role=ROBOT, client=ClientInfo(id=ARM, joined_at=0.0))
+    app._join(role=ROBOT, embodiment=None, client=ClientInfo(id=ARM, joined_at=0.0))
     command = ModelContract.of(Free).validate("observe", {"capture_time_us": 1, "state": {}})
     await app._dispatch_command(CommandEnvelope(command, ARM, "r"))
 

@@ -76,13 +76,16 @@ from reactor_runtime.apps.robot.roles import (
     ALREADY_JOINED,
     COMMAND_NOT_ALLOWED,
     DEFAULT_ROLES,
+    EMBODIMENT_MISMATCH,
     NOT_JOINED,
     OPERATOR,
     UNKNOWN_ROLE,
     Joined,
     Role,
     check_roles,
+    embodiment_mismatch_reason,
     not_allowed_reason,
+    parse_join_embodiment,
     unknown_role_reason,
 )
 from reactor_runtime.apps.robot.roles import command_roles as _command_roles
@@ -262,7 +265,10 @@ class ReactorRobotApp(ReactorApp):
     the connection keeping its role. A role that is missing or not one of the
     class's is refused with the
     :data:`~reactor_runtime.apps.robot.roles.UNKNOWN_ROLE` code, and the
-    connection may join again. The runtime's own connection, which sends a
+    connection may join again. A robot may send its ``embodiment`` with
+    ``join``; one that is not the class's ``embodiment`` is refused with the
+    :data:`~reactor_runtime.apps.robot.roles.EMBODIMENT_MISMATCH` code, and
+    the connection may join again. The runtime's own connection, which sends a
     session's starting input and relays a LiveKit room's signals, never joins
     and plays ``default_role``. Any number of connections may play the same
     role. A connection's role is dropped when it leaves or the session ends;
@@ -523,7 +529,9 @@ class ReactorRobotApp(ReactorApp):
             use fewer of them. Defaults to ``None``: no embodiment, and any
             cameras. A value that is neither ``None`` nor an ``Embodiment``,
             or a camera the embodiment does not have, fails when the class is
-            defined.
+            defined. A ``join`` that names another embodiment, or a robot
+            without one of the class's cameras, is refused with
+            ``embodiment_mismatch``.
         state_schema: The robot state the policy reads, as a
             :class:`~reactor_runtime.apps.robot.StateSchema`: named groups of
             numbers, each with its unit, its item names and, optionally, its
@@ -1431,6 +1439,13 @@ class ReactorRobotApp(ReactorApp):
     def _join(
         self,
         role: Any = InputField(default=None, description="The role to play, by name."),
+        embodiment: Any = InputField(
+            default=None,
+            description=(
+                "The robot's embodiment, as an object with its name and, optionally, its "
+                "cameras; checked against the policy's embodiment when both are known."
+            ),
+        ),
         client: ClientInfo | None = None,
     ) -> Joined:
         """Give the sending connection *role* and answer it with ``joined``.
@@ -1441,14 +1456,35 @@ class ReactorRobotApp(ReactorApp):
         declares no ``fps``), so a stepped robot knows how many frames to send
         with each request and how far apart.
 
+        An *embodiment*, ``{name, cameras?}``, says what robot the
+        connection is. When the class declares an ``embodiment`` as well, the
+        names must be equal and, when the robot lists its ``cameras``, every
+        camera the class declares must be among them. ``cameras`` left out or
+        ``null`` lists none, so only the names are compared. With no
+        embodiment on either side, nothing is checked.
+
         Raises:
             CommandError: ``unknown_role``, when the role is missing or not one
-                of the class's ``roles``. The connection may join again.
+                of the class's ``roles``; ``invalid_command``, when
+                *embodiment* is not an object with a string ``name`` or its
+                ``cameras`` is neither missing, ``null``, nor a list of
+                strings; ``embodiment_mismatch``, when the robot is not the
+                class's embodiment, with a reason naming both. The connection
+                keeps the role it had, none, and may join again.
         """
         refused = unknown_role_reason(role, self.roles)
         if refused is not None:
             logger.debug("join refused", reason=refused)
             raise CommandError(UNKNOWN_ROLE, refused)
+        try:
+            robot = parse_join_embodiment(embodiment)
+        except ValueError as malformed:
+            logger.debug("join refused", reason=str(malformed))
+            raise CommandError(INVALID_COMMAND, str(malformed)) from None
+        mismatch = embodiment_mismatch_reason(robot, self.embodiment, _camera_names(type(self)))
+        if mismatch is not None:
+            logger.debug("join refused", reason=mismatch)
+            raise CommandError(EMBODIMENT_MISMATCH, mismatch)
         name: str = role
         if client is not None:
             self._roles[client.id] = name
