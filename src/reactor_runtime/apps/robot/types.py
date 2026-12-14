@@ -108,9 +108,14 @@ class Actions:
             caller may reuse its buffer once the constructor returns. At least
             one row and one column.
         dt_ms: Milliseconds between two consecutive rows. A finite number
-            greater than zero.
+            greater than zero. Sent as given: an ``action_schema``'s
+            ``period_ms`` is what the policy publishes, and the runtime does
+            not compare the two.
         names: The name of each column, in order, or ``None`` to leave the
-            columns unnamed. One distinct name per column.
+            columns unnamed. One distinct name per column. A policy with an
+            ``action_schema`` that leaves them ``None`` has them filled with
+            ``<group>.<item>`` once ``generate()`` returns, and
+            ``actions[group]`` reads one group's columns.
         extra: Anything else the policy returns with the chunk, as a JSON
             object for the robot: string keys, and values ``json.dumps`` encodes
             without NaN or infinity. Stored as a read-only copy. Empty by
@@ -149,6 +154,31 @@ class Actions:
     def __reduce__(self) -> tuple[type[Actions], tuple[Any, ...]]:
         """Pickle the actions as their constructor arguments, so they cross a process."""
         return (Actions, (self.chunk, self.dt_ms, self.names, dict(self.extra)))
+
+    def __getitem__(self, group: str) -> np.ndarray:
+        """Return the columns of one group, as a read-only ``(rows, n)`` array.
+
+        A group's columns are those named ``<group>.<item>``, in chunk order,
+        as the names an ``action_schema`` fills in; any chunk whose names
+        follow that form has groups. ``actions["gripper"]`` reads the
+        ``gripper.*`` columns.
+
+        Raises:
+            KeyError: No column is named ``<group>.<item>``; the message lists
+                the groups the chunk has.
+        """
+        names = self.names or ()
+        columns = [index for index, name in enumerate(names) if name.startswith(f"{group}.")]
+        if not columns:
+            known = list(dict.fromkeys(name.split(".", 1)[0] for name in names if "." in name))
+            raise KeyError(
+                f"the chunk has no group {group!r}; its groups are {known}"
+                if known
+                else f"the chunk has no group {group!r}; its columns are not named <group>.<item>"
+            )
+        view = self.chunk[:, columns]
+        view.flags.writeable = False
+        return view
 
     @property
     def rows(self) -> int:

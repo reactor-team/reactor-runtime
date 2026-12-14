@@ -90,9 +90,11 @@ from reactor_runtime.apps.robot.schemas import (
     ActionSchema,
     Group,
     StateSchema,
+    column_names,
     resolve_actions,
     resolve_state,
     robot_section,
+    state_error,
 )
 from reactor_runtime.apps.robot.status import (
     INVALID_POLICY_ENABLED,
@@ -120,6 +122,7 @@ from reactor_runtime.apps.robot.sync import (
 )
 from reactor_runtime.apps.robot.types import Actions, Observation
 from reactor_runtime.apps.robot.views import declare_views, resolve_views
+from reactor_runtime.codes import INVALID_COMMAND
 from reactor_runtime.core.fields import InputField
 from reactor_runtime.core.model import (
     ClientDisconnected,
@@ -534,6 +537,14 @@ class ReactorRobotApp(ReactorApp):
             an ``ee_pose``, an ``ee_pose`` without a rotation or a frame,
             ``open`` and ``closed`` off a gripper or equal, or items that are
             neither given nor derivable), fails when the class is defined.
+            With a ``state_schema``, every ``observe`` is checked before the
+            synchronizer takes it: a state that lacks a group, holds a group
+            of the wrong length, a value that is not a finite number, or one
+            outside its group's limits is refused with ``invalid_command``
+            and a message naming the group, and in a stepped session the
+            step of the request that carried it is refused with that failure.
+            A one-item group may be a bare number. Keys that name no group
+            are not checked.
         action_schema: The chunk the policy returns, as an
             :class:`~reactor_runtime.apps.robot.ActionSchema`: the period
             between rows, the rows per chunk if fixed, and the column groups,
@@ -546,7 +557,14 @@ class ReactorRobotApp(ReactorApp):
             fails when the class is defined. The class publishes its
             ``embodiment``, ``state_schema`` and ``action_schema``, resolved,
             in its schema's ``x-reactor.robot`` section
-            (:meth:`__reactor_robot_schema__`).
+            (:meth:`__reactor_robot_schema__`). With an ``action_schema``,
+            :class:`Actions` whose column count differs from the schema's
+            fail the step as an error ``generate()`` raised does, with
+            ``actions_failed`` naming both counts, and :class:`Actions` with
+            no ``names`` take ``<group>.<item>`` names, so
+            ``actions[group]`` reads a group's columns. ``Actions.dt_ms`` is
+            sent as the policy gives it; ``period_ms`` is not compared with
+            it.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -1303,7 +1321,18 @@ class ReactorRobotApp(ReactorApp):
 
         The contract checks both fields before the handler runs, so a malformed
         message never reaches it.
+
+        Raises:
+            CommandError: ``invalid_command``, when the class declares a
+                ``state_schema`` and *state* lacks one of its groups, holds a
+                group of the wrong length, a value that is not a finite
+                number, or one outside its group's limits. The message names
+                the group, and the state is not kept.
         """
+        problem = state_error(self.__robot_state_groups__, state)
+        if problem is not None:
+            logger.debug("observe refused", reason=problem)
+            raise CommandError(INVALID_COMMAND, problem)
         entry = StampedState(capture_time_us, state, time.monotonic())
         if self._stepped:
             # A stepped step joins its state from the buffer, not the synchronizer.
@@ -1311,6 +1340,30 @@ class ReactorRobotApp(ReactorApp):
         elif self._push_state(entry) != "stale":
             self._observed.push(entry)
         self._pushed.set()
+
+    def _generate(self, input: Any) -> StepOutcome:
+        """Call ``generate()`` as a ``ReactorApp`` does, then check its chunk against the schema.
+
+        With an ``action_schema``, :class:`Actions` whose column count differs
+        from the schema's become the step's error, as if ``generate()`` had
+        raised it, and :class:`Actions` with no ``names`` take the schema's
+        ``<group>.<item>`` names.
+        """
+        outcome = super()._generate(input)
+        groups = self.__robot_action_groups__
+        actions = outcome.result
+        if not groups or not isinstance(actions, Actions):
+            return outcome
+        names = column_names(groups)
+        if actions.columns != len(names):
+            error = ValueError(
+                f"the chunk has {actions.columns} columns, but the action_schema has {len(names)}"
+            )
+            return StepOutcome(error=error, elapsed=outcome.elapsed)
+        if actions.names is not None:
+            return outcome
+        named = Actions(actions.chunk, actions.dt_ms, names, actions.extra)
+        return StepOutcome(result=named, elapsed=outcome.elapsed)
 
     def _put(self, queue: asyncio.Queue[Inbound], item: Inbound) -> None:
         """Queue *item* as a ``ReactorApp`` does, but run a streamed ``observe`` now.

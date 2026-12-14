@@ -9,7 +9,9 @@ robot's monotonic clock, the same stamp its camera frames carry, and
 ``state`` is the robot state, a JSON object whose keys each model defines. Both
 are required: the contract refuses a message without them, with a stamp that is
 not an integer of zero or more, or a state that is not an object, with
-``invalid_command``, before the app sees it. The
+``invalid_command``, before the app sees it. A policy that declares a
+``state_schema`` refuses, with ``invalid_command`` too, a state that does not
+match it (:class:`~reactor_runtime.apps.robot.ReactorRobotApp`). The
 :class:`ObserveBuffer` keeps the newest of these in stamp order, bounded until
 they are replaced, evicted, or cleared at a session or connection boundary.
 """

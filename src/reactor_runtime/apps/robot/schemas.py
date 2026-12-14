@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import math
 import numbers
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass
 from typing import Any
 
@@ -383,7 +383,11 @@ def _as_finite(value: object) -> float | None:
     """Return *value* as a float when it is a finite real number, else ``None``."""
     if not isinstance(value, numbers.Real) or isinstance(value, bool):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        # A JSON integer has no size limit, so a client may send one no float holds.
+        return None
     return number if math.isfinite(number) else None
 
 
@@ -445,3 +449,45 @@ def _group_entry(group: Group) -> dict[str, Any]:
         if value is not None:
             entry[key] = value
     return entry
+
+
+def state_error(groups: tuple[Group, ...], state: Mapping[str, Any]) -> str | None:
+    """Return why *state* does not match the state *groups*, or ``None`` when it does.
+
+    Each group must be a key of *state* whose value holds one finite number
+    per item, as a JSON array, or as a bare number for a group of one item,
+    and each number must lie within the group's limits, bounds included.
+    Keys that name no group are not checked.
+    """
+    for group in groups:
+        if group.name not in state:
+            return f"the state lacks the {group.name!r} group"
+        value = state[group.name]
+        numbers_ = [value] if len(group.items) == 1 and _is_number(value) else value
+        if isinstance(numbers_, str) or not isinstance(numbers_, Sequence):
+            return (
+                f"the state's {group.name!r} group must be a list of {len(group.items)} "
+                f"numbers, got {value!r}"
+            )
+        if len(numbers_) != len(group.items):
+            return (
+                f"the state's {group.name!r} group holds {len(numbers_)} values, "
+                f"but has {len(group.items)} items ({', '.join(group.items)})"
+            )
+        for index, (item, raw) in enumerate(zip(group.items, numbers_, strict=True)):
+            number = _as_finite(raw)
+            if number is None:
+                return f"the state's {group.name!r} item {item!r} is not a finite number: {raw!r}"
+            if group.limits is not None:
+                low, high = group.limits[index]
+                if not low <= number <= high:
+                    return (
+                        f"the state's {group.name!r} item {item!r} is {number}, outside its "
+                        f"limits [{low}, {high}]"
+                    )
+    return None
+
+
+def column_names(groups: tuple[Group, ...]) -> tuple[str, ...]:
+    """Return the name of every column the action *groups* make: ``<group>.<item>``, in order."""
+    return tuple(f"{group.name}.{item}" for group in groups for item in group.items)
