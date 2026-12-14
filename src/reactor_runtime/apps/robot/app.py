@@ -14,6 +14,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from reactor_runtime.apps.robot.embodiment import Embodiment, check_embodiment
 from reactor_runtime.apps.robot.episodes import (
     EPISODE_MODES,
     EPISODE_RUNNING,
@@ -504,6 +505,14 @@ class ReactorRobotApp(ReactorApp):
             report comes or the wait is dropped. Ignored with ``"tick"``.
             A value that is neither ``None`` nor a finite number above 0
             fails when the class is defined.
+        embodiment: The robot the policy is built for, as an
+            :class:`~reactor_runtime.apps.robot.Embodiment`, such as
+            :data:`~reactor_runtime.apps.robot.DROID`. Every camera the class
+            declares must be one of the embodiment's cameras; the class may
+            use fewer of them. Defaults to ``None``: no embodiment, and any
+            cameras. A value that is neither ``None`` nor an ``Embodiment``,
+            or a camera the embodiment does not have, fails when the class is
+            defined.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -635,6 +644,7 @@ class ReactorRobotApp(ReactorApp):
     __robot_views__: ClassVar[Mapping[str, type[Output]]] = MappingProxyType({})
     trigger: ClassVar[Trigger] = "tick"
     executed_timeout_ms: ClassVar[float | None] = None
+    embodiment: ClassVar[Embodiment | None] = None
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
     __robot_episode_hooks__: ClassVar[Mapping[str, Callable[..., Any]]]
 
@@ -676,8 +686,9 @@ class ReactorRobotApp(ReactorApp):
         so it is refused here.
 
         Raises:
-            TypeError: The subclass rebinds a built-in command, or names a
-                camera after the state track.
+            TypeError: The subclass rebinds a built-in command, names a
+                camera after the state track, or declares a camera its
+                ``embodiment`` does not have.
         """
         super().__init_subclass__(**kwargs)
         commands = ModelContract.of(cls).commands
@@ -695,6 +706,7 @@ class ReactorRobotApp(ReactorApp):
                 f"{cls.__qualname__} declares a camera named {STATE_TRACK!r}, the name the "
                 "robot state takes in each observation; rename the camera"
             )
+        check_embodiment(cls.__qualname__, cls.embodiment, cameras)
         _check_sync(cls.__qualname__, cameras, cls.sync_reference, cls.sync_tolerance_ms)
         _check_late(cls.__qualname__, cls.sync_deadline_ms, cls.on_late)
         if not isinstance(cls.require_stamps, bool):
