@@ -1799,8 +1799,8 @@ class Runner(ServiceComponent, ConnectionSink):
         the egress stream so a consumer can audit or moderate it; a command the
         contract rejects is journalled as an error instead and never reaches the
         model. The journalled argument record carries the scalar arguments, never
-        the resolved file bytes. Each upload waits up to *upload_wait* seconds
-        for its bytes.
+        the resolved file bytes. Each upload waits for its bytes until none of
+        them arrive for *upload_wait* seconds.
 
         This is also where the command instruments are recorded, because the
         branches below are the outcomes a command that reached the runtime can
@@ -1878,8 +1878,8 @@ class Runner(ServiceComponent, ConnectionSink):
         A command that references no upload returns without waiting.
 
         Raises:
-            UnknownUploadError: An upload's bytes did not arrive within
-                *upload_wait* seconds.
+            UnknownUploadError: An upload's bytes were not complete, and none
+                of them arrived for *upload_wait* seconds.
         """
         args = dict(raw_args)
         inline = self._inline_upload_fields(name, args)
@@ -1921,7 +1921,7 @@ class Runner(ServiceComponent, ConnectionSink):
     async def _fetch_upload(
         self, upload_id: str, wait_seconds: float = _UPLOAD_RESOLVE_TIMEOUT_SECONDS
     ) -> UploadedFile:
-        """Read one upload from the store, waiting up to *wait_seconds* for its bytes."""
+        """Read one upload, waiting until none of its bytes arrive for *wait_seconds*."""
         return await self._uploads.fetch(upload_id, wait_seconds=wait_seconds)
 
     def _command_label(self, name: str) -> str:
@@ -2418,8 +2418,10 @@ class Runner(ServiceComponent, ConnectionSink):
         correction, so the first such command ends it with
         :attr:`~reactor_runtime.core.model.EndReason.START_REFUSED`, the
         refusal as its close reason, and the rest are not sent.
-        One that names an upload waits up to the orphan timeout for the bytes,
-        because the caller seeds them only after the session has started. The
+        One that names an upload waits for the bytes until none of them arrive
+        for the orphan timeout, because the caller seeds them only after the
+        session has started, and a large file can take longer than that to
+        arrive in full. The
         list stops when its session ends.
 
         Once the list is submitted, the system client leaves a session that

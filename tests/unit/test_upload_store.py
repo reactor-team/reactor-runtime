@@ -136,6 +136,61 @@ async def test_fetch_times_out_when_bytes_never_arrive() -> None:
         await store.fetch("missing", wait_seconds=0.02)
 
 
+async def test_fetch_keeps_waiting_while_the_bytes_keep_arriving() -> None:
+    # A large file can take longer than the wait to arrive in full; each part
+    # that arrives starts the wait again.
+    store = UploadStore()
+    upload_id = store.create_slot("big.bin", "application/octet-stream", 2)
+
+    async def deliver() -> None:
+        for _ in range(6):
+            await asyncio.sleep(0.03)
+            store.note_progress(upload_id)
+        store.put(upload_id, b"ok")
+
+    task = asyncio.create_task(deliver())
+    file = await store.fetch(upload_id, wait_seconds=0.08)
+    await task
+
+    assert file.data == b"ok"
+
+
+async def test_fetch_fails_once_the_bytes_stop_arriving() -> None:
+    store = UploadStore()
+    upload_id = store.create_slot("big.bin", "application/octet-stream", 2)
+
+    async def stall() -> None:
+        await asyncio.sleep(0.02)
+        store.note_progress(upload_id)
+
+    task = asyncio.create_task(stall())
+    with pytest.raises(UnknownUploadError):
+        await store.fetch(upload_id, wait_seconds=0.08)
+    await task
+
+
+def test_progress_for_an_unreserved_id_is_ignored() -> None:
+    store = UploadStore()
+    store.note_progress("nobody")
+
+
+async def test_clear_ends_a_waiting_fetch_at_once() -> None:
+    store = UploadStore()
+    upload_id = store.create_slot("a.bin", "application/octet-stream", 2)
+
+    async def end_session() -> None:
+        await asyncio.sleep(0.01)
+        store.clear()
+
+    task = asyncio.create_task(end_session())
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(UnknownUploadError):
+        await store.fetch(upload_id, wait_seconds=5.0)
+    await task
+
+    assert asyncio.get_running_loop().time() - started < 1.0
+
+
 async def test_clear_drops_every_slot() -> None:
     store = UploadStore()
     upload_id = store.create_slot("a.bin", "application/octet-stream", 2)

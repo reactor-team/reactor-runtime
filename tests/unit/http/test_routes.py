@@ -606,6 +606,15 @@ async def test_read_capped_aborts_once_the_limit_is_exceeded() -> None:
     assert raised.value.status_code == 400
 
 
+async def test_read_capped_reports_each_part_it_reads() -> None:
+    # A reader waiting for the bytes is told of each part, so it can tell a
+    # slow transfer from a stopped one.
+    parts: list[None] = []
+    request = cast(Request, _StreamingRequest([b"ab", b"", b"cd"]))
+    assert await _read_capped(request, 4, lambda: parts.append(None)) == b"abcd"
+    assert len(parts) == 2
+
+
 async def test_clips_serves_a_ready_manifest(
     client: tuple[httpx.AsyncClient, Runner], tmp_path: Path
 ) -> None:
