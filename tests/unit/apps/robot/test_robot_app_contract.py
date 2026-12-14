@@ -176,6 +176,8 @@ def test_the_package_exports_the_app_its_step_types_role_and_episode_hooks() -> 
 
     assert robot.__all__ == [
         "DROID",
+        "Action",
+        "ActionSchema",
         "Actions",
         "Embodiment",
         "Episode",
@@ -184,6 +186,8 @@ def test_the_package_exports_the_app_its_step_types_role_and_episode_hooks() -> 
         "ReactorRobotApp",
         "RobotState",
         "Role",
+        "StateSchema",
+        "StateValue",
         "episode_ended",
         "episode_started",
         "event",

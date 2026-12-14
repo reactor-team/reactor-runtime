@@ -86,6 +86,13 @@ from reactor_runtime.apps.robot.roles import (
     unknown_role_reason,
 )
 from reactor_runtime.apps.robot.roles import command_roles as _command_roles
+from reactor_runtime.apps.robot.schemas import (
+    ActionSchema,
+    Group,
+    StateSchema,
+    resolve_actions,
+    resolve_state,
+)
 from reactor_runtime.apps.robot.status import (
     INVALID_POLICY_ENABLED,
     STATUS_INTERVAL_S,
@@ -513,6 +520,29 @@ class ReactorRobotApp(ReactorApp):
             cameras. A value that is neither ``None`` nor an ``Embodiment``,
             or a camera the embodiment does not have, fails when the class is
             defined.
+        state_schema: The robot state the policy reads, as a
+            :class:`~reactor_runtime.apps.robot.StateSchema`: named groups of
+            numbers, each with its unit, its item names and, optionally, its
+            limits. Defaults to ``None``: no schema, and any state. Items a
+            group leaves out are derived from its standard name and the
+            ``embodiment`` (:data:`~reactor_runtime.apps.robot.schemas.STANDARD_NAMES`);
+            read the result with :meth:`state_groups`. A value that is neither
+            ``None`` nor a ``StateSchema``, or a group that does not resolve
+            (a name twice, an unknown unit or rotation, limits that do not
+            match the items or whose low is above their high, a rotation off
+            an ``ee_pose``, an ``ee_pose`` without a rotation or a frame,
+            ``open`` and ``closed`` off a gripper or equal, or items that are
+            neither given nor derivable), fails when the class is defined.
+        action_schema: The chunk the policy returns, as an
+            :class:`~reactor_runtime.apps.robot.ActionSchema`: the period
+            between rows, the rows per chunk if fixed, and the column groups,
+            each with its unit, its ``mode`` and its items. Defaults to
+            ``None``: no schema, and any chunk. Items resolve as in
+            ``state_schema``; read the result with :meth:`action_groups`. A
+            value that is neither ``None`` nor an ``ActionSchema``, a
+            ``period_ms`` or ``horizon`` that is not above 0, an unknown
+            ``mode``, or a group that does not resolve as in ``state_schema``
+            fails when the class is defined.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -645,6 +675,10 @@ class ReactorRobotApp(ReactorApp):
     trigger: ClassVar[Trigger] = "tick"
     executed_timeout_ms: ClassVar[float | None] = None
     embodiment: ClassVar[Embodiment | None] = None
+    state_schema: ClassVar[StateSchema | None] = None
+    action_schema: ClassVar[ActionSchema | None] = None
+    __robot_state_groups__: ClassVar[tuple[Group, ...]] = ()
+    __robot_action_groups__: ClassVar[tuple[Group, ...]] = ()
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
     __robot_episode_hooks__: ClassVar[Mapping[str, Callable[..., Any]]]
 
@@ -687,8 +721,9 @@ class ReactorRobotApp(ReactorApp):
 
         Raises:
             TypeError: The subclass rebinds a built-in command, names a
-                camera after the state track, or declares a camera its
-                ``embodiment`` does not have.
+                camera after the state track, declares a camera its
+                ``embodiment`` does not have, or declares a ``state_schema``
+                or an ``action_schema`` that does not resolve.
         """
         super().__init_subclass__(**kwargs)
         commands = ModelContract.of(cls).commands
@@ -707,6 +742,12 @@ class ReactorRobotApp(ReactorApp):
                 "robot state takes in each observation; rename the camera"
             )
         check_embodiment(cls.__qualname__, cls.embodiment, cameras)
+        cls.__robot_state_groups__ = resolve_state(
+            cls.__qualname__, cls.state_schema, cls.embodiment
+        )
+        cls.__robot_action_groups__ = resolve_actions(
+            cls.__qualname__, cls.action_schema, cls.embodiment
+        )
         _check_sync(cls.__qualname__, cameras, cls.sync_reference, cls.sync_tolerance_ms)
         _check_late(cls.__qualname__, cls.sync_deadline_ms, cls.on_late)
         if not isinstance(cls.require_stamps, bool):
@@ -743,6 +784,25 @@ class ReactorRobotApp(ReactorApp):
         ``<camera>_view``. Empty when the class views no camera.
         """
         return cls.__robot_views__
+
+    @classmethod
+    def state_groups(cls) -> tuple[Group, ...]:
+        """Return the groups of the class's ``state_schema``, resolved, in order.
+
+        Each :class:`~reactor_runtime.apps.robot.schemas.Group` names every
+        number it holds in ``items``, those the runtime derived included.
+        Empty when the class declares no ``state_schema``.
+        """
+        return cls.__robot_state_groups__
+
+    @classmethod
+    def action_groups(cls) -> tuple[Group, ...]:
+        """Return the groups of the class's ``action_schema``, resolved, in column order.
+
+        The chunk's columns are the ``items`` of each group, group after
+        group. Empty when the class declares no ``action_schema``.
+        """
+        return cls.__robot_action_groups__
 
     @classmethod
     def command_roles(cls) -> Mapping[str, frozenset[str]]:
