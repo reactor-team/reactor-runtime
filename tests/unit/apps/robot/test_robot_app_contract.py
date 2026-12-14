@@ -175,7 +175,9 @@ def test_the_package_exports_the_app_its_step_types_role_and_episode_hooks() -> 
     import reactor_runtime.apps.robot as robot
 
     assert robot.__all__ == [
+        "DROID",
         "Actions",
+        "Embodiment",
         "Episode",
         "InputField",
         "Observation",
