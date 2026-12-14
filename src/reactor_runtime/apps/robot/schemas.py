@@ -34,6 +34,7 @@ import math
 import numbers
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass
+from typing import Any
 
 from reactor_runtime.apps.robot.embodiment import Embodiment
 
@@ -389,3 +390,58 @@ def _as_finite(value: object) -> float | None:
 def _is_number(value: object) -> bool:
     """Return whether *value* is a real number other than a boolean."""
     return isinstance(value, numbers.Real) and not isinstance(value, bool)
+
+
+def robot_section(
+    embodiment: Embodiment | None,
+    state: tuple[Group, ...],
+    actions: ActionSchema | None,
+    action_groups: tuple[Group, ...],
+) -> dict[str, Any] | None:
+    """Return the ``x-reactor.robot`` section of a class's schema, or ``None`` when it has none.
+
+    The section holds ``embodiment``, ``state`` and ``actions``, each only
+    when the class declares it. Every group lists its resolved ``items``; an
+    action group also its ``start`` and ``stop`` column, ``stop`` exclusive,
+    and ``actions`` the chunk's total ``columns``.
+    """
+    section: dict[str, Any] = {}
+    if embodiment is not None:
+        section["embodiment"] = {
+            "name": embodiment.name,
+            "cameras": list(embodiment.cameras),
+            "arms": embodiment.arms,
+            "arm_joints": embodiment.arm_joints,
+            **({"gripper": embodiment.gripper} if embodiment.gripper is not None else {}),
+        }
+    if state:
+        section["state"] = [_group_entry(group) for group in state]
+    if actions is not None:
+        groups: list[dict[str, Any]] = []
+        start = 0
+        for group in action_groups:
+            stop = start + len(group.items)
+            groups.append({**_group_entry(group), "start": start, "stop": stop})
+            start = stop
+        section["actions"] = {
+            "period_ms": float(actions.period_ms),
+            **({"horizon": actions.horizon} if actions.horizon is not None else {}),
+            "columns": start,
+            "groups": groups,
+        }
+    return section or None
+
+
+def _group_entry(group: Group) -> dict[str, Any]:
+    """Return *group* as a JSON object, leaving out the fields it does not set."""
+    entry: dict[str, Any] = {"name": group.name, "unit": group.unit}
+    if group.mode is not None:
+        entry["mode"] = group.mode
+    entry["items"] = list(group.items)
+    if group.limits is not None:
+        entry["limits"] = [list(pair) for pair in group.limits]
+    for key in ("frame", "rotation", "open", "closed"):
+        value = getattr(group, key)
+        if value is not None:
+            entry[key] = value
+    return entry

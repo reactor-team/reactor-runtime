@@ -92,6 +92,7 @@ from reactor_runtime.apps.robot.schemas import (
     StateSchema,
     resolve_actions,
     resolve_state,
+    robot_section,
 )
 from reactor_runtime.apps.robot.status import (
     INVALID_POLICY_ENABLED,
@@ -542,7 +543,10 @@ class ReactorRobotApp(ReactorApp):
             value that is neither ``None`` nor an ``ActionSchema``, a
             ``period_ms`` or ``horizon`` that is not above 0, an unknown
             ``mode``, or a group that does not resolve as in ``state_schema``
-            fails when the class is defined.
+            fails when the class is defined. The class publishes its
+            ``embodiment``, ``state_schema`` and ``action_schema``, resolved,
+            in its schema's ``x-reactor.robot`` section
+            (:meth:`__reactor_robot_schema__`).
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -803,6 +807,24 @@ class ReactorRobotApp(ReactorApp):
         group. Empty when the class declares no ``action_schema``.
         """
         return cls.__robot_action_groups__
+
+    @classmethod
+    def __reactor_robot_schema__(cls) -> dict[str, Any] | None:
+        """Return the ``x-reactor.robot`` section of the class's published schema.
+
+        It holds the class's ``embodiment``, its resolved ``state`` groups and
+        its ``actions``: the period, the horizon when set, the total
+        ``columns``, and each group with its items and its ``start`` and
+        ``stop`` column. Each part is present only when the class declares
+        it; ``None`` when the class declares none of them, so its schema
+        carries no ``robot`` section.
+        """
+        return robot_section(
+            cls.embodiment,
+            cls.__robot_state_groups__,
+            cls.action_schema,
+            cls.__robot_action_groups__,
+        )
 
     @classmethod
     def command_roles(cls) -> Mapping[str, frozenset[str]]:

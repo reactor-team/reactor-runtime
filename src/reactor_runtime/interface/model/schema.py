@@ -93,6 +93,8 @@ class ModelSchema:
         tracks: Track name to its metadata.
         commands: Command name to its schema.
         messages: Message name to its schema.
+        robot: The robot section a robot policy publishes, as a JSON object,
+            or ``None`` for none. Rendered as ``x-reactor.robot``.
     """
 
     version: str = "v0.0.0"
@@ -101,6 +103,7 @@ class ModelSchema:
     tracks: dict[str, TrackSchema] = field(default_factory=dict)
     commands: dict[str, CommandSchema] = field(default_factory=dict)
     messages: dict[str, MessageSchema] = field(default_factory=dict)
+    robot: dict[str, Any] | None = None
 
     def to_openapi(self) -> dict[str, Any]:
         """Render the schema as an OpenAPI 3.1 document.
@@ -113,7 +116,9 @@ class ModelSchema:
         ``components/schemas`` by its type name, and both its webhook and any
         command that returns it reference that one definition — so a command's
         reply shape is never duplicated. A command that returns nothing renders a
-        bare ``202``. The upload reference is another shared component.
+        bare ``202``. The upload reference is another shared component. A
+        ``robot`` section rides on ``x-reactor`` next to the tracks, and only
+        when the schema has one.
         """
         paths: dict[str, Any] = {}
         for name, command in self.commands.items():
@@ -148,6 +153,19 @@ class ModelSchema:
         for message in self.messages.values():
             schemas[message.type_name] = _body(message.schema)
 
+        extension: dict[str, Any] = {
+            "tracks": [
+                {
+                    "name": name,
+                    "kind": track.kind,
+                    "direction": track.direction,
+                    **({"streams": True} if track.direction == "in" else {}),
+                }
+                for name, track in self.tracks.items()
+            ]
+        }
+        if self.robot is not None:
+            extension["robot"] = copy.deepcopy(self.robot)
         doc: dict[str, Any] = {
             "openapi": "3.1.0",
             "info": {
@@ -155,17 +173,7 @@ class ModelSchema:
                 "version": self.version,
                 "description": self.description,
             },
-            "x-reactor": {
-                "tracks": [
-                    {
-                        "name": name,
-                        "kind": track.kind,
-                        "direction": track.direction,
-                        **({"streams": True} if track.direction == "in" else {}),
-                    }
-                    for name, track in self.tracks.items()
-                ]
-            },
+            "x-reactor": extension,
         }
         if paths:
             doc["paths"] = paths

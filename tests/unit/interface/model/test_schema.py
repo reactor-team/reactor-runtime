@@ -190,6 +190,30 @@ def test_tracks_ride_on_the_x_reactor_extension() -> None:
     assert tracks == [{"name": "main_video", "kind": "video", "direction": "out"}]
 
 
+def test_a_model_without_the_robot_hook_publishes_no_robot_section() -> None:
+    assert ModelContract.of(DemoModel).robot_schema is None
+    assert list(schema()["x-reactor"]) == ["tracks"]
+
+
+def test_a_class_robot_hook_rides_on_the_x_reactor_extension(
+    register_model: Callable[[type], None],
+) -> None:
+    section = {"embodiment": {"name": "arm"}}
+
+    class Arm(ReactorApp):
+        out: Out
+
+        @classmethod
+        def __reactor_robot_schema__(cls) -> dict[str, Any] | None:
+            return section
+
+    register_model(Arm)
+    rendered = ModelContract.of(Arm).render_schema().to_openapi()["x-reactor"]
+
+    assert rendered["robot"] == section
+    assert rendered["robot"] is not section
+
+
 def test_every_input_track_says_it_takes_streams(register_model: Callable[[type], None]) -> None:
     class Microphone(MediaInput):
         mic: Audio

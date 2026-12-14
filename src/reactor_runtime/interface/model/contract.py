@@ -12,6 +12,10 @@ its response type, and collecting the lifecycle hooks — cached on the class. T
 resolved set is what validation, dispatch, and the rendered schema all read, so
 they can never disagree.
 
+A class may add a ``robot`` section to the schema's ``x-reactor`` extension by
+defining the classmethod named :data:`ROBOT_SCHEMA_HOOK`; the contract calls it
+each time the schema renders.
+
 The handler-bound parts are built once, when the model class is created;
 :meth:`ModelContract.of` is the accessor for the cached result. The message and
 track registries are read lazily, so a message class declared after the model
@@ -109,6 +113,15 @@ class LifecycleHooks:
     file_uploaded: Callable[..., Any] | None = None
 
 
+ROBOT_SCHEMA_HOOK = "__reactor_robot_schema__"
+"""The classmethod a model class defines to publish a ``robot`` section in its schema.
+
+It takes no argument and returns the section as a JSON object, or ``None`` for
+no section. The contract reads it from the class when the class is created and
+calls it each time the schema renders.
+"""
+
+
 @dataclass(frozen=True)
 class ModelContract:
     """The assembled, cached, client-facing contract of one model.
@@ -123,12 +136,15 @@ class ModelContract:
         description: Human-readable model description.
         commands: Command name to its resolved spec.
         lifecycle: The model's lifecycle hook methods.
+        robot_schema: The class's :data:`ROBOT_SCHEMA_HOOK`, bound to it, or
+            ``None`` when the class defines none.
     """
 
     model: str
     description: str
     commands: dict[str, CommandSpec]
     lifecycle: LifecycleHooks
+    robot_schema: Callable[[], dict[str, Any] | None] | None = None
 
     @property
     def tracks(self) -> dict[str, TrackInfo]:
@@ -287,6 +303,7 @@ class ModelContract:
             description=_normalize(model_cls.__doc__),
             commands=commands,
             lifecycle=LifecycleHooks(**hooks),
+            robot_schema=getattr(model_cls, ROBOT_SCHEMA_HOOK, None),
         )
 
     def validate(self, name: str, raw_args: dict[str, Any]) -> Command:
@@ -367,6 +384,7 @@ class ModelContract:
             for name, message in self.messages.items()
         }
         tracks = {name: track_schema(track) for name, track in self.tracks.items()}
+        robot = self.robot_schema() if self.robot_schema is not None else None
         return ModelSchema(
             version=version,
             name=name or self.model,
@@ -374,6 +392,7 @@ class ModelContract:
             tracks=tracks,
             commands=commands,
             messages=messages,
+            robot=robot,
         )
 
 
