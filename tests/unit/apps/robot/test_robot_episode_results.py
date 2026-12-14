@@ -241,6 +241,7 @@ async def test_each_step_keeps_step_json_with_what_it_did() -> None:
         "missing": [],
         "executed_step": None,
         "executed_rows": None,
+        "episode_end": False,
     }
     assert set(steps[0].files) == {"step.json", "episode.json"}
 
@@ -325,7 +326,6 @@ async def test_every_step_keeps_its_episode_as_it_stands_with_no_reason_while_it
 
     for n in range(3):
         assert await _step(app, 1_000 * (n + 1))
-    await _send(app, "end_episode")
 
     episodes = [_json(step, "episode.json") for step in steps]
     assert [(e["episode_id"], e["steps"], e["reason"]) for e in episodes] == [

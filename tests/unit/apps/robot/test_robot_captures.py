@@ -249,17 +249,7 @@ async def test_the_step_that_ends_its_episode_from_process_output_keeps_them() -
     ]
 
 
-async def test_an_episode_ended_between_steps_keeps_no_capture(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    discarded: list[int] = []
-    discard = CaptureRecorder.discard
-
-    def counting(self: CaptureRecorder) -> None:
-        discarded.append(len(self))
-        discard(self)
-
-    monkeypatch.setattr(CaptureRecorder, "discard", counting)
+async def test_an_episode_ended_between_steps_keeps_them_in_its_end_folder() -> None:
     app, steps = _ready(CapturingPolicy())
     await _live(app)
     await _send(app, "start_episode")
@@ -269,12 +259,16 @@ async def test_an_episode_ended_between_steps_keeps_no_capture(
     _capture(app, 2_000)
     await _send(app, "end_episode")
 
-    assert all(CAPTURES_FILE not in step.files for step in steps)
-    assert discarded == [2]
+    assert len(steps) == 2
+    assert CAPTURES_FILE not in steps[0].files
+    assert [(line["capture_time_us"], line["taken"]) for line in _lines(steps[1])] == [
+        (1_000, True),
+        (2_000, False),
+    ]
     assert app._captures is None
 
 
-async def test_a_step_that_ends_its_episode_with_an_error_keeps_no_capture() -> None:
+async def test_a_step_that_ends_its_episode_with_an_error_leaves_them_to_its_end_folder() -> None:
     app, steps = _ready(FailingEndPolicy())
     await _live(app)
     await _send(app, "start_episode")
@@ -284,9 +278,11 @@ async def test_a_step_that_ends_its_episode_with_an_error_keeps_no_capture() -> 
     _capture(app, 2_000)
     assert await _step(app)
 
+    assert len(steps) == 3
     assert steps[1].error == "RuntimeError: no grip"
     assert steps[1].files == {}
-    assert app._ended_captures is None
+    assert [line["capture_time_us"] for line in _lines(steps[2])] == [1_000, 2_000]
+    assert app._ended is None
 
 
 async def test_each_episode_keeps_its_own_captures() -> None:

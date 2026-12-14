@@ -69,6 +69,7 @@ from reactor_runtime.apps.robot.results import (
     STEP_FILE,
     encode_inputs,
     encode_json,
+    episode_end_record,
     episode_record,
     step_record,
 )
@@ -342,10 +343,13 @@ class ReactorRobotApp(ReactorApp):
     names are the class's: a file ``process_output()`` returns under one of
     them is dropped, even when the class builds no file of that name, as
     when ``save_observations`` is off or a file cannot be encoded. With
-    ``save_captures`` on, the step that ends an episode also keeps
+    ``save_captures`` on, the episode's last folder also keeps
     ``captures.jsonl`` and ``captures.mp4``, every capture of the episode,
     under names that are the class's too. A step reported with an error keeps
-    no file. Without
+    no file. An episode that ends between two steps, or at a step that keeps
+    no file, gets one more step folder, marked in its ``step.json`` as the
+    episode's end and holding its final ``episode.json``, so the folders hold
+    every episode whole; it counts as one of the session's steps. Without
     step results, none of these files is built and no frame is encoded,
     whatever ``save_observations`` says.
 
@@ -376,10 +380,10 @@ class ReactorRobotApp(ReactorApp):
         save_captures: Whether the step results also keep every capture the
             robot sent during each episode, whether or not a step took it:
             each camera's frames as ``captures.mp4`` and each capture's stamp
-            and state as a line of ``captures.jsonl``, saved with the folder
-            of the step that ends the episode, by ``max_episode_steps`` or
-            from ``process_output()``. The captures of an episode that ends
-            between two steps are not saved. In a streamed session a capture
+            and state as a line of ``captures.jsonl``, saved with the
+            episode's last folder: the step that ends it, by
+            ``max_episode_steps`` or from ``process_output()``, or the folder
+            of its end when it ends between two steps. In a streamed session a capture
             counts once the synchronizer can hand it out, complete or past
             ``sync_deadline_ms``; in a stepped session it is the capture each
             request carried. :mod:`~reactor_runtime.apps.robot.captures`
@@ -706,8 +710,8 @@ class ReactorRobotApp(ReactorApp):
     _policy_on: asyncio.Event
     _captures: CaptureRecorder | None
     """The running episode's captures, with ``save_captures`` on and step results saved."""
-    _ended_captures: CaptureRecorder | None
-    """The captures of an episode the running step ended, for that step's folder."""
+    _ended: _EndedEpisode | None
+    """The episode the running step ended, which that step's folder closes."""
     _taken: InputSet | None
     """The capture the running streamed step's observation took from the synchronizer."""
 
@@ -835,7 +839,7 @@ class ReactorRobotApp(ReactorApp):
         self._policy_on = asyncio.Event()
         self._policy_on.set()
         self._captures = None
-        self._ended_captures = None
+        self._ended = None
         self._taken = None
 
     def _update_live(self) -> None:
@@ -1160,8 +1164,8 @@ class ReactorRobotApp(ReactorApp):
             generated = {} if saved is None else await self._step_files(saved)
             report = replace(report, files={**kept, **generated})
         report, files = await self._take_returned_files(report)
-        await self._release_captures(saved)
         self._report_step(report, session, request=accepted, files=files)
+        await self._close_episode(saved, report)
 
     def _take_requested(self) -> RequestedCapture | None:
         """Commit the capture an accepted stepped step took: keep its stamp, consume its state.
@@ -1786,10 +1790,12 @@ class ReactorRobotApp(ReactorApp):
                 self._status_key = None
                 self._step_views.reset()
                 self._reports.reset()
-                for recorder in (self._captures, self._ended_captures):
+                ended = None if self._ended is None else self._ended.captures
+                for recorder in (self._captures, ended):
                     if recorder is not None:
                         await self._drop_captures(recorder)
-                self._captures = self._ended_captures = None
+                self._captures = None
+                self._ended = None
                 if isinstance(event, SessionStarted):
                     self._policy_steps = 0
         if isinstance(event, ClientDisconnected):
@@ -1858,18 +1864,25 @@ class ReactorRobotApp(ReactorApp):
         result is ``success``. The caller holds the
         step lock and has checked that an episode runs. The ``executed`` wait
         and rows of the episode are dropped with it.
+
+        With step results on, the episode's end is saved: by the folder of
+        the step running it, when a step ends it, or else by one more step
+        folder, reported once ``episode_ended`` went out.
         """
         self._episodes.end(by, result=result, detail=detail)
         self._reports.reset()
         self._cut_inputs()
         index = self._episodes.started
         captures, self._captures = self._captures, None
-        if captures is not None:
-            if self._capture is not None and self._capture.episode == index:
-                # A step of the episode ended it: the step's folder keeps them.
-                self._ended_captures = captures
-            else:
-                await self._drop_captures(captures)
+        ended = (
+            _EndedEpisode(index, self._episode_file(), captures)
+            if self._step_results.enabled
+            else None
+        )
+        in_step = self._capture is not None and self._capture.episode == index
+        if in_step:
+            # The step's own folder closes the episode, unless it keeps no file.
+            self._ended = ended
         logger.info("episode ended", episode=index, by=by, result=result)
         await self._call_hook(
             self.__robot_episode_hooks__.get("episode_ended"),
@@ -1887,6 +1900,8 @@ class ReactorRobotApp(ReactorApp):
             )
         )
         self._status_if_changed()
+        if ended is not None and not in_step:
+            await self._report_episode_end(ended)
 
     def _cut_inputs(self) -> None:
         """Drop what the synchronizer, the history window and the ``observe`` buffer hold.
@@ -2099,8 +2114,8 @@ class ReactorRobotApp(ReactorApp):
                 STEP_SESSION.reset(token)
             rate = self._playout_rate(self._to_bundle(report.output).frame_count, pace)
         report, files = await self._take_returned_files(report)
-        await self._release_captures(saved)
         self._report_step(report, session, rate, stages, files=files)
+        await self._close_episode(saved, report)
         return True
 
     async def _deliver_actions(
@@ -2204,33 +2219,34 @@ class ReactorRobotApp(ReactorApp):
         _encode_into(files, STEP_FILE, record, capture.step)
         episode = self._episodes.current
         if episode is not None and episode.index == capture.episode:
-            _encode_into(
-                files,
-                EPISODE_FILE,
-                episode_record(
-                    episode_id=capture.episode,
-                    task=episode.task,
-                    seed=episode.seed,
-                    metadata=thaw_json(episode.metadata),
-                    steps=self._episodes.steps,
-                    duration_ms=self._episodes.duration_ms,
-                    result=episode.result,
-                    reason=episode.reason,
-                    detail=episode.detail,
-                ),
-                capture.step,
-            )
-        captures = self._ended_captures
-        if captures is not None and captures.episode == capture.episode:
+            _encode_into(files, EPISODE_FILE, self._episode_file(), capture.step)
+        ended = self._ended
+        if ended is not None and ended.episode == capture.episode:
             # The step ended its episode: its folder is the episode's last.
-            self._ended_captures = None
+            self._ended = None
         else:
-            captures = None
+            ended = None
         if not self.save_observations or observed is None:
-            return _SavedStep(files, captures=captures)
+            return _SavedStep(files, ended=ended)
         _encode_into(files, STATE_FILE, dict(observed.state), capture.step)
         frames = {name: observed.frames[name] for name in self._cameras if name in observed.frames}
-        return _SavedStep(files, frames, captures)
+        return _SavedStep(files, frames, ended)
+
+    def _episode_file(self) -> dict[str, Any]:
+        """Return the ``episode.json`` of the newest episode, as it stands now."""
+        episode = self._episodes.current
+        assert episode is not None
+        return episode_record(
+            episode_id=episode.index,
+            task=episode.task,
+            seed=episode.seed,
+            metadata=thaw_json(episode.metadata),
+            steps=self._episodes.steps,
+            duration_ms=self._episodes.duration_ms,
+            result=episode.result,
+            reason=episode.reason,
+            detail=episode.detail,
+        )
 
     async def _step_files(self, saved: _SavedStep) -> dict[str, bytes | LocalFile]:
         """Return the files of *saved*, its frames and captures encoded on a worker thread."""
@@ -2241,21 +2257,49 @@ class ReactorRobotApp(ReactorApp):
             )
             if inputs is not None:
                 files[INPUTS_FILE] = inputs
-        if saved.captures is not None:
-            files.update(await asyncio.to_thread(saved.captures.finish))
+        if saved.ended is not None and saved.ended.captures is not None:
+            files.update(await asyncio.to_thread(saved.ended.captures.finish))
         return files
 
-    async def _release_captures(self, saved: _SavedStep | None) -> None:
-        """Delete the capture files a step kept, once its report holds its own copies.
+    async def _close_episode(self, saved: _SavedStep | None, report: StepCompleted) -> None:
+        """Save the end of an episode the step just reported ended, unless its folder did.
 
-        Also drops the captures of an episode the step ended when the step
-        keeps no file for them, as a step reported with an error.
+        The step's folder keeps the episode's end when the step kept its
+        files; otherwise, as for a step reported with an error, one more
+        folder does. The capture files a kept step took are deleted, as its
+        report holds its own copies.
         """
-        if saved is not None and saved.captures is not None:
-            await asyncio.to_thread(saved.captures.discard)
-        ended, self._ended_captures = self._ended_captures, None
+        ended, self._ended = self._ended, None
+        if saved is not None and saved.ended is not None:
+            if report.error is None:
+                if saved.ended.captures is not None:
+                    await asyncio.to_thread(saved.ended.captures.discard)
+            else:
+                ended = saved.ended
         if ended is not None:
-            await self._drop_captures(ended)
+            await self._report_episode_end(ended)
+
+    async def _report_episode_end(self, ended: _EndedEpisode) -> None:
+        """Report one more step whose folder holds the end of an episode no step folder closed.
+
+        The step has no capture and no chunk: its ``step.json`` marks it as
+        the episode's end, beside the final ``episode.json`` and, with
+        ``save_captures``, the episode's captures. In a stepped session it
+        takes the next step number, so the next request takes the one after.
+        """
+        encoded: dict[str, bytes] = {}
+        _encode_into(encoded, STEP_FILE, episode_end_record(episode_id=ended.episode), None)
+        _encode_into(encoded, EPISODE_FILE, ended.record, None)
+        files: dict[str, bytes | LocalFile] = dict(encoded)
+        if ended.captures is not None:
+            files.update(await asyncio.to_thread(ended.captures.finish))
+        report, taken = await self._take_returned_files(StepCompleted(files=files))
+        if ended.captures is not None:
+            await asyncio.to_thread(ended.captures.discard)
+        if self._stepped:
+            self._steps_accepted += 1
+        logger.debug("episode end saved", episode=ended.episode)
+        self._report_step(report, self._sessions_started, files=taken)
 
     async def _drop_captures(self, recorder: CaptureRecorder) -> None:
         """Drop the captures of an episode no step folder keeps."""
@@ -2490,7 +2534,16 @@ class _SavedStep:
 
     files: dict[str, bytes]
     frames: Mapping[str, np.ndarray] | None = None
-    captures: CaptureRecorder | None = None
+    ended: _EndedEpisode | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _EndedEpisode:
+    """An episode that ended: its number, its final ``episode.json`` and its captures."""
+
+    episode: int
+    record: dict[str, Any]
+    captures: CaptureRecorder | None
 
 
 def _captured(taken: InputSet) -> Capture:
@@ -2702,7 +2755,9 @@ def _raise_failed(readers: list[asyncio.Task[None]]) -> None:
                 raise error
 
 
-def _encode_into(files: dict[str, bytes], name: str, record: Mapping[str, Any], step: int) -> None:
+def _encode_into(
+    files: dict[str, bytes], name: str, record: Mapping[str, Any], step: int | None
+) -> None:
     """Add *record* to *files* as JSON under *name*, or log and leave it out when it cannot be."""
     try:
         files[name] = encode_json(record)

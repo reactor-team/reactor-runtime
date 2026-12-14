@@ -1,10 +1,18 @@
 """The files a robot policy keeps with each step result.
 
 When the runtime saves step results (the manifest's ``step_results:``
-block), every step that runs on a capture keeps, beside the runtime's own
-``result.json``, the files below: a step of the streamed policy loop and a
-step of a stepped session alike. Without the block, none is built, and no
-frame is encoded:
+block), each step is a numbered folder holding the runtime's own
+``result.json``, which lists the folder's files, and every step that runs on
+a capture keeps the files below: a step of the streamed policy loop and a
+step of a stepped session alike. The runtime keeps each folder on the
+model's disk for 300 seconds after it is written, then deletes it, so a
+reader copies what it wants to keep within that time. Without the block, no
+folder is saved, none of the files is built, and no frame is encoded.
+
+Every episode ends in a folder of its own steps: the step that ends it keeps
+its final ``episode.json``, and an episode that ends between two steps, or at
+a step that keeps no file, gets one more folder, its end (see below). Read in
+step order, a session's folders hold each of its episodes whole.
 
 ``step.json``
     What the step did: its numbers, the capture it observed, the chunk it
@@ -16,7 +24,7 @@ frame is encoded:
          "names": ["j0", "j1"], "extra": {}, "generate_ms": 41.3,
          "observation_age_ms": 44.0, "capture_to_action_ms": 47.9,
          "task": null, "skew_us": {"scene": 0}, "repeated": [], "missing": [],
-         "executed_step": 6, "executed_rows": 4}
+         "executed_step": 6, "executed_rows": 4, "episode_end": false}
 
     ``executed_rows`` is the observation's
     :attr:`~reactor_runtime.apps.robot.Observation.executed_rows`: how many
@@ -41,10 +49,24 @@ frame is encoded:
     runs. The step that ends it, by ``max_episode_steps`` or from
     ``process_output()``, carries how it turned out (``success``,
     ``failure`` or ``aborted``), what ended it unless it succeeded, the
-    detail ``end_episode`` gave, and its final steps and duration. An
-    episode ended between two steps (``end_episode``, ``reset``, the robot
-    leaving, the session ending) keeps ``null`` on its last step; the
-    ``episode_ended`` message carries its final figures.
+    detail ``end_episode`` gave, and its final steps and duration.
+
+An episode's end
+    An episode that ends between two steps (``end_episode``, ``reset``, the
+    robot leaving, the session ending), or at a step that keeps no file, as
+    one whose ``generate()`` raised, gets one more step folder once the
+    ``episode_ended`` message went out, which its ``result.json`` lists
+    among its messages. It ran no policy step: its ``step.json`` marks it as
+    the episode's end, every field but ``episode_id`` ``null``::
+
+        {"step": null, "capture_time_us": null, "episode_id": 2,
+         "episode_step": null, "sent": false, "chunk": null, ...,
+         "executed_rows": null, "episode_end": true}
+
+    beside the episode's final ``episode.json`` and, with ``save_captures``,
+    its captures. The folder takes the session's next step number as any
+    step does, so it counts as one of the session's steps; in a stepped
+    session the next request takes the number after it.
 
 With the class's ``save_observations`` on, the step also keeps what the
 policy observed:
@@ -59,10 +81,10 @@ policy observed:
 ``state.json``
     The observation's ``state``, as ``generate()`` read it.
 
-With the class's ``save_captures`` on, the step that ends an episode also
-keeps every capture the robot sent during the episode, as ``captures.jsonl``
-and ``captures.mp4``; :mod:`~reactor_runtime.apps.robot.captures` describes
-them.
+With the class's ``save_captures`` on, the episode's last folder, the step
+that ends it or its end, also keeps every capture the robot sent during the
+episode, as ``captures.jsonl`` and ``captures.mp4``;
+:mod:`~reactor_runtime.apps.robot.captures` describes them.
 
 A step reported with an error, as when ``generate()`` raised, keeps no file.
 """
@@ -143,7 +165,19 @@ def step_record(
         "missing": None if observation is None else sorted(observation.missing),
         "executed_step": None if executed is None else executed[0],
         "executed_rows": None if executed is None else executed[1],
+        "episode_end": False,
     }
+
+
+def episode_end_record(*, episode_id: int) -> dict[str, Any]:
+    """Return the ``step.json`` of the folder that holds an episode's end.
+
+    It has every key a step's ``step.json`` has: ``episode_id``, ``sent``
+    false, ``episode_end`` true, and ``null`` for the rest.
+    """
+    record = dict.fromkeys(_STEP_KEYS)
+    record.update(episode_id=episode_id, sent=False, episode_end=True)
+    return record
 
 
 def episode_record(
@@ -213,3 +247,20 @@ def encode_inputs(
         except (OSError, ValueError, TypeError, av.FFmpegError) as error:
             logger.warning("observed frames not saved", error=str(error))
             return None
+
+
+_STEP_KEYS = tuple(
+    step_record(
+        step=0,
+        capture_time_us=0,
+        episode_id=0,
+        episode_step=0,
+        actions=None,
+        sent=False,
+        generate_ms=0.0,
+        observation_age_ms=0.0,
+        capture_to_action_ms=None,
+        observation=None,
+    )
+)
+"""The keys of every ``step.json``, in order."""
