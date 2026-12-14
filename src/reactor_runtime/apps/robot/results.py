@@ -1,19 +1,31 @@
 """The files a robot policy keeps with each step result.
 
 When the runtime saves step results (the manifest's ``step_results:``
-block), every step the streamed policy loop runs on a capture keeps, beside
-the runtime's own ``result.json``, the files below. Without the block, none
-is built, and no frame is encoded:
+block), every step that runs on a capture keeps, beside the runtime's own
+``result.json``, the files below: a step of the streamed policy loop and a
+step of a stepped session alike. Without the block, none is built, and no
+frame is encoded:
 
 ``step.json``
     What the step did: its numbers, the capture it observed, the chunk it
-    computed and whether that chunk reached the clients::
+    computed, whether that chunk reached the clients, and what the robot
+    reported it played of the chunk before::
 
         {"step": 7, "capture_time_us": 1712345678901, "episode_id": 2,
          "episode_step": 3, "sent": true, "chunk": [[0.1, 0.2]], "dt_ms": 20.0,
          "names": ["j0", "j1"], "extra": {}, "generate_ms": 41.3,
          "observation_age_ms": 44.0, "capture_to_action_ms": 47.9,
-         "task": null, "skew_us": {"scene": 0}, "repeated": [], "missing": []}
+         "task": null, "skew_us": {"scene": 0}, "repeated": [], "missing": [],
+         "executed_step": 6, "executed_rows": 4}
+
+    ``executed_rows`` is the observation's
+    :attr:`~reactor_runtime.apps.robot.Observation.executed_rows`: how many
+    rows the robot reported, with ``executed``, it played of the chunk of
+    step ``executed_step``, the newest chunk sent before the step's
+    observation was taken. Both are ``null`` when the robot reported nothing
+    for that chunk before then, when no chunk was sent yet, and when the
+    report's wait timed out (``executed_timeout_ms``). A chunk the robot
+    reports after the next observation is taken is in no ``step.json``.
 
 ``episode.json``
     The episode the step ran in, as it stood once the step was over::
@@ -96,12 +108,15 @@ def step_record(
     observation_age_ms: float,
     capture_to_action_ms: float | None,
     observation: Observation | None,
+    executed: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Return the contents of a step's ``step.json``.
 
     The actions' fields are ``null`` when ``generate()`` returned something
     other than :class:`Actions`; the observation's, when the step's input
-    was not an :class:`Observation`.
+    was not an :class:`Observation`. *executed* is the robot's report the
+    step's observation took, as the step of the chunk and the rows played;
+    ``executed_step`` and ``executed_rows`` are ``null`` without one.
     """
     return {
         "step": step,
@@ -120,6 +135,8 @@ def step_record(
         "skew_us": None if observation is None else dict(observation.skew_us),
         "repeated": None if observation is None else sorted(observation.repeated),
         "missing": None if observation is None else sorted(observation.missing),
+        "executed_step": None if executed is None else executed[0],
+        "executed_rows": None if executed is None else executed[1],
     }
 
 

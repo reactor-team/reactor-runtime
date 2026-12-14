@@ -13,7 +13,10 @@ and logged, and counts for nothing. With the
 class's ``trigger`` set to ``"executed"``, the policy loop waits for that report
 before it takes its next observation; with ``"tick"`` it never waits. Either
 way, the rows reported reach the next observation as
-:attr:`~reactor_runtime.apps.robot.Observation.executed_rows`.
+:attr:`~reactor_runtime.apps.robot.Observation.executed_rows`, and the next
+saved step result keeps them with the step they were for. A stepped session's
+steps are never waited for, but a report on the newest stepped chunk reaches
+the next stepped observation the same way.
 
 A robot that never reports would hold an ``"executed"`` loop forever. The
 class's ``executed_timeout_ms`` bounds the wait: once that long has passed
@@ -112,7 +115,8 @@ class ExecutedReports:
     The policy loop notes each chunk it sends with :meth:`sent`. A report
     counts only for the newest chunk sent: one for an older step, or for a
     step not sent, is ignored. The rows of a report that counts are held for
-    the next observation, which takes them with :meth:`take_rows`.
+    the next observation, which takes them, with the step they were for, with
+    :meth:`take`.
 
     With a timeout, a wait not ended by a report within it ends when
     :meth:`expire` is called past its deadline; that chunk's report no longer
@@ -134,6 +138,7 @@ class ExecutedReports:
         self._awaiting: int | None = None
         self._deadline: float | None = None
         self._rows: int | None = None
+        self._rows_step: int | None = None
         # Set exactly while no report is awaited, so a reset wakes every waiter.
         self._reported = asyncio.Event()
         self._reported.set()
@@ -220,16 +225,29 @@ class ExecutedReports:
         if self._awaiting == step and self.remaining(now) == 0:
             return False
         self._rows = rows
+        self._rows_step = step
         if self._awaiting == step:
             self._awaiting = None
             self._deadline = None
             self._reported.set()
         return True
 
+    def take(self) -> tuple[int, int] | None:
+        """Return the step and the rows reported for the newest chunk sent, once.
+
+        Returns:
+            The step of the chunk and how many of its rows the robot played,
+            or ``None`` when no report that counts is held.
+        """
+        rows, self._rows = self._rows, None
+        if rows is None or self._rows_step is None:
+            return None
+        return self._rows_step, rows
+
     def take_rows(self) -> int | None:
         """Return the rows reported for the newest chunk sent, once; ``None`` when none were."""
-        rows, self._rows = self._rows, None
-        return rows
+        taken = self.take()
+        return None if taken is None else taken[1]
 
     async def wait(self) -> None:
         """Wait until no report is awaited; return at once when none is.

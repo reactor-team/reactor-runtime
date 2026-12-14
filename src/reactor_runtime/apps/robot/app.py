@@ -329,8 +329,9 @@ class ReactorRobotApp(ReactorApp):
     episode in :attr:`Observation.episode`, and each ``actions`` names it
     in ``episode_id``, with the step's number in it as ``episode_step``.
 
-    When the runtime saves step results, every step of the streamed policy
-    loop that ran on a capture keeps ``step.json``, what the step did, and
+    When the runtime saves step results, every step that ran on a capture,
+    streamed or stepped, keeps ``step.json``, what the step did and what the
+    robot reported it played of the chunk before, and
     ``episode.json``, how its episode stood once the step was over, with the
     files ``process_output()`` returned; with ``save_observations`` on, it
     also keeps ``inputs.mp4`` and ``state.json``, what the policy observed.
@@ -616,7 +617,10 @@ class ReactorRobotApp(ReactorApp):
     When ``generate()`` raises, the requester's result fails with the reason,
     every other connection gets ``actions_failed``, and the session takes the
     next request. A stepped step's actions are not awaited for an
-    ``executed`` report.
+    ``executed`` report, but they are the newest chunk sent: a report on
+    them that counts, such as an ``executed`` call in the next request,
+    reaches that request's observation as
+    :attr:`Observation.executed_rows`.
     """
 
     episodes: ClassVar[EpisodeMode] = "explicit"
@@ -653,6 +657,8 @@ class ReactorRobotApp(ReactorApp):
     """Set when the live gate drops, waking a loop that waits for its next slot."""
     _capture: _StepCapture | None
     _requested: RequestedCapture | None
+    _requested_executed: tuple[int, int] | None
+    """The ``executed`` report the running stepped step's observation took."""
     _requested_last_us: int | None
     _requester: ConnId | None
     _actions_failed: int
@@ -771,6 +777,7 @@ class ReactorRobotApp(ReactorApp):
         self._observing: set[asyncio.Task[None]] = set()
         self._capture = None
         self._requested = None
+        self._requested_executed = None
         self._requested_last_us = None
         self._requester = None
         self._actions_failed = 0
@@ -869,10 +876,12 @@ class ReactorRobotApp(ReactorApp):
             observed_frames = {name: np.stack(windows[name]) for name in observed_frames}
             if state is not None:
                 observed_state = _stack_states(windows[STATE_TRACK])
+        executed = self._reports.take()
         self._capture = _StepCapture(
             step=self._policy_steps,
             capture_time_us=taken.capture_time_us,
             received_at=min(part.at for name, part in parts.items() if name not in taken.repeated),
+            executed=executed,
         )
         episode = self._step_episode()
         return Observation(
@@ -884,7 +893,7 @@ class ReactorRobotApp(ReactorApp):
             skew_us={name: taken.skew_us[name] for name in frames},
             repeated=taken.repeated,
             missing=taken.missing,
-            executed_rows=self._reports.take_rows(),
+            executed_rows=None if executed is None else executed[1],
             episode=episode,
         )
 
@@ -972,6 +981,7 @@ class ReactorRobotApp(ReactorApp):
             observed_frames = {name: np.stack(windows[name]) for name in observed_frames}
             observed_state = _stack_states(windows[STATE_TRACK])
         self._requested = capture
+        self._requested_executed = executed = self._reports.take()
         episode = self._step_episode()
         return Observation(
             step=self._policy_steps,
@@ -980,6 +990,7 @@ class ReactorRobotApp(ReactorApp):
             state=observed_state,
             task=None if episode is None else episode.task,
             skew_us={name: capture.skew_us[name] for name in capture.frames},
+            executed_rows=None if executed is None else executed[1],
             episode=episode,
         )
 
@@ -1021,6 +1032,7 @@ class ReactorRobotApp(ReactorApp):
                         written.setdefault(track, []).append(frame)
             await self._step_views.emit(written, arrived_at)
             self._requested = None
+            self._requested_executed = None
             try:
                 input = await self.process_input()
             except ApplicationError as refused:
@@ -1049,6 +1061,7 @@ class ReactorRobotApp(ReactorApp):
                     min(arrived_at, requested.state.received_at),
                     episode,
                     episode_step,
+                    executed=self._requested_executed,
                 )
             elif isinstance(input, Observation):
                 self._capture = _StepCapture(
@@ -2032,9 +2045,9 @@ class ReactorRobotApp(ReactorApp):
 
         Sends nothing for a step whose ``generate()`` did not return
         :class:`Actions`, whose capture is unknown, or whose episode is no
-        longer running, as when ``process_output()`` ended it. Only a
-        streamed step's actions are awaited as the newest chunk sent, for
-        the ``executed`` report.
+        longer running, as when ``process_output()`` ended it. The actions
+        sent become the newest chunk sent, whose ``executed`` report the next
+        observation takes; only a streamed step's are waited for.
 
         Returns:
             Why the actions could not be sent, when the step failed for it,
@@ -2084,8 +2097,10 @@ class ReactorRobotApp(ReactorApp):
             ),
         )
         await self._send_step_message(message)
-        if self._requester is None:
-            self._reports.sent(capture.step, wait=self.trigger == "executed")
+        # A stepped chunk is never waited for: the next request is the step's trigger.
+        self._reports.sent(
+            capture.step, wait=self._requester is None and self.trigger == "executed"
+        )
         return None, message
 
     def _saved_step(
@@ -2118,6 +2133,7 @@ class ReactorRobotApp(ReactorApp):
             ),
             capture_to_action_ms=None if message is None else message.capture_to_action_ms,
             observation=observed,
+            executed=capture.executed,
         )
         files: dict[str, bytes] = {}
         _encode_into(files, STEP_FILE, record, capture.step)
@@ -2326,7 +2342,9 @@ class _StepCapture:
     """The capture the running step observed: its step, its stamp and when it first arrived.
 
     ``episode`` and ``episode_step`` are the episode the step runs in and the
-    step's number in it, set once the step is in its episode.
+    step's number in it, set once the step is in its episode. ``executed`` is
+    the robot's ``executed`` report the step's observation took, as the step
+    of the chunk and the rows played.
     """
 
     step: int
@@ -2334,6 +2352,7 @@ class _StepCapture:
     received_at: float
     episode: int = 0
     episode_step: int = 0
+    executed: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
