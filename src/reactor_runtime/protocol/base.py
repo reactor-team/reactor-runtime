@@ -33,10 +33,8 @@ Message = ClientMessage | ServerMessage
 
 
 class ProtocolVersion(Enum):
-    """A wire format. Both encode the same ``reactor_wire.v1`` messages."""
+    """A wire format for the ``reactor_wire.v1`` messages."""
 
-    V0 = "v0"
-    """Legacy JSON spoken by shipped clients."""
     V1 = "v1"
     """Binary protobuf."""
 
@@ -81,9 +79,8 @@ class Codec(ABC):
     def encode(self, message: Message) -> tuple[Channel, bytes | str]:
         """Encode a message into its physical channel and frame.
 
-        The channel is returned because it is version-dependent: v0 places most
-        control-plane messages on the data channel, while v1 maps each message
-        to its own channel.
+        The channel is returned because the wire version places the message:
+        v1 maps each message to its logical channel.
         """
 
     @abstractmethod
@@ -206,8 +203,8 @@ class Codec(ABC):
 
         Wraps the rendered OpenAPI document in a ``ControlServerMessage`` and
         encodes it for this wire version, correlated by *request_id*. The
-        physical channel is version-dependent — v0 carries the schema on the data
-        channel, v1 on the control channel — and is returned alongside the frame.
+        physical channel the wire version places it on is returned alongside
+        the frame.
         """
         message = control_pb2.ControlServerMessage(
             request_id=request_id,
@@ -223,9 +220,8 @@ class Codec(ABC):
 
         Wraps the clip descriptor — its recording id, kind, marker range, ready
         estimate, and playlist URL — in a ``ControlServerMessage`` and encodes it
-        for this wire version, correlated by *request_id*. The physical channel is
-        version-dependent (v0 carries the reply on the data channel, v1 on the
-        control channel) and is returned alongside the frame.
+        for this wire version, correlated by *request_id*. The physical channel
+        the wire version places it on is returned alongside the frame.
         """
         message = control_pb2.ControlServerMessage(
             request_id=request_id,
@@ -302,23 +298,8 @@ class Codec(ABC):
 
 def select(version: ProtocolVersion) -> Codec:
     """Return the codec for a negotiated wire version."""
-    from reactor_runtime.protocol.v0.codec import V0Codec
     from reactor_runtime.protocol.v1.codec import V1Codec
 
-    if version is ProtocolVersion.V0:
-        return V0Codec()
-    return V1Codec()
-
-
-def sniff(frame: bytes | str) -> ProtocolVersion:
-    """Detect a frame's wire version.
-
-    A text frame, or a binary frame whose first non-space byte opens a JSON
-    document, is legacy v0; anything else is binary v1. This is the robustness
-    fallback to the authoritative transport-version negotiation.
-    """
-    if isinstance(frame, str):
-        return ProtocolVersion.V0
-    if frame.lstrip()[:1] in (b"{", b"["):
-        return ProtocolVersion.V0
-    return ProtocolVersion.V1
+    match version:
+        case ProtocolVersion.V1:
+            return V1Codec()

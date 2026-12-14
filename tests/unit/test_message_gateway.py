@@ -22,7 +22,6 @@ from reactor_runtime.message_gateway import (
 )
 from reactor_runtime.protocol import Channel, ProtocolVersion
 from reactor_runtime.protocol.common import dict_to_struct
-from reactor_runtime.protocol.v0.codec import V0Codec
 from reactor_runtime.protocol.v1.codec import V1Codec
 from reactor_wire.v1 import (
     common_pb2,
@@ -216,16 +215,14 @@ async def test_request_recording_routes_with_its_correlation_id() -> None:
     assert sink.recordings == [(ConnId(8), "ctrl_rec")]
 
 
-async def test_v0_clip_request_mints_a_correlation_id_off_the_data_channel() -> None:
+async def test_a_clip_request_without_a_correlation_id_gets_one_minted() -> None:
     gateway, sink, _ = _gateway()
-    # The shipped client sends clip requests on the data channel with no id and
-    # correlates by receipt order; the gateway mints one for the runtime side.
-    channel, frame = V0Codec().encode(
+    channel, frame = V1Codec().encode(
         control_pb2.ControlClientMessage(
             request_clip=platform_pb2.RequestClip(duration_seconds=5.0)
         )
     )
-    await gateway.handle(ConnId(9), frame, channel, ProtocolVersion.V0, received_at=_ARRIVED)
+    await gateway.handle(ConnId(9), frame, channel, ProtocolVersion.V1, received_at=_ARRIVED)
     assert len(sink.clips) == 1
     conn_id, duration, request_id = sink.clips[0]
     assert (conn_id, duration) == (ConnId(9), 5.0)
@@ -245,24 +242,17 @@ async def test_request_schema_routes_with_its_correlation_id() -> None:
     assert sink.schema_requests == [(ConnId(8), "ctrl_7")]
 
 
-async def test_v0_request_schema_routes_off_the_data_channel() -> None:
-    gateway, sink, _ = _gateway()
-    # v0 carries requestSchema on the data channel and with no correlation id.
-    channel, frame = V0Codec().encode(
-        control_pb2.ControlClientMessage(request_schema=platform_pb2.RequestSchema())
-    )
-    await gateway.handle(ConnId(9), frame, channel, ProtocolVersion.V0, received_at=_ARRIVED)
-    assert sink.schema_requests == [(ConnId(9), "")]
-
-
-async def test_v0_request_capabilities_is_dropped_without_a_traceback(
+async def test_an_undecodable_frame_is_dropped_without_a_traceback(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     gateway, sink, _ = _gateway()
-    frame = '{"scope": "runtime", "data": {"type": "requestCapabilities", "data": {}}}'
     with caplog.at_level(logging.WARNING, logger="reactor_runtime.message_gateway"):
         await gateway.handle(
-            ConnId(9), frame, Channel.DATA, ProtocolVersion.V0, received_at=_ARRIVED
+            ConnId(9),
+            b"\xff\xff\xff not protobuf",
+            Channel.DATA,
+            ProtocolVersion.V1,
+            received_at=_ARRIVED,
         )
 
     assert sink.schema_requests == []
@@ -271,7 +261,6 @@ async def test_v0_request_capabilities_is_dropped_without_a_traceback(
     assert record.exc_info is None
     message = record.getMessage()
     assert message.startswith("MessageGateway dropped an undecodable frame on Channel.DATA: ")
-    assert "requestCapabilities" in message
 
 
 async def test_undecodable_v1_frame_is_dropped() -> None:
@@ -287,62 +276,30 @@ async def test_undecodable_v1_frame_is_dropped() -> None:
     assert received == []
 
 
-async def test_malformed_v0_json_is_dropped() -> None:
-    gateway, sink, received = _gateway()
-    await gateway.handle(
-        ConnId(1), "{ not json", Channel.DATA, ProtocolVersion.V0, received_at=_ARRIVED
-    )
-    assert sink.keepalives == []
-    assert received == []
-
-
-async def test_decodes_legacy_v0_command_the_same_way() -> None:
-    gateway, _, received = _gateway()
-    message = data_pb2.DataClientMessage(
-        command=model_pb2.Command(type="spawn", data=dict_to_struct({"prompt": "hi"}))
-    )
-    channel, frame = V0Codec().encode(message)
-    await gateway.handle(ConnId(2), frame, channel, ProtocolVersion.V0, received_at=_ARRIVED)
-
-    assert received[0].name == "spawn"
-    assert received[0].args == {"prompt": "hi"}
-    # Legacy app commands carry no correlation id, so the gateway mints one.
-    assert received[0].request_id != ""
-
-
-async def test_decodes_legacy_v0_ping_routed_by_message_type() -> None:
-    gateway, sink, _ = _gateway()
-    # v0 places the ping on the data channel; routing keys off the decoded
-    # message type, not the physical channel it arrived on.
-    channel, frame = V0Codec().encode(control_pb2.ControlClientMessage(ping=platform_pb2.Ping()))
-    await gateway.handle(ConnId(5), frame, channel, ProtocolVersion.V0, received_at=_ARRIVED)
-    assert sink.keepalives == [ConnId(5)]
-
-
 async def test_publish_track_request_routes_with_its_correlation_id() -> None:
     gateway, sink, _ = _gateway()
-    channel, frame = V0Codec().encode(
+    channel, frame = V1Codec().encode(
         control_pb2.ControlClientMessage(
             request_id="ctrl_9", publish_track=track_pb2.PublishTrack(name="webcam")
         )
     )
-    await gateway.handle(ConnId(3), frame, channel, ProtocolVersion.V0, received_at=_ARRIVED)
+    await gateway.handle(ConnId(3), frame, channel, ProtocolVersion.V1, received_at=_ARRIVED)
     assert sink.published == [(ConnId(3), "webcam", "ctrl_9")]
 
 
 async def test_resume_and_pause_notifications_route_to_the_sink() -> None:
     gateway, sink, _ = _gateway()
-    _, resume = V0Codec().encode(
+    _, resume = V1Codec().encode(
         control_pb2.ControlClientMessage(resume_track=track_pb2.ResumeTrack(name="main_video"))
     )
-    _, pause = V0Codec().encode(
+    _, pause = V1Codec().encode(
         control_pb2.ControlClientMessage(pause_track=track_pb2.PauseTrack(name="main_audio"))
     )
     await gateway.handle(
-        ConnId(4), resume, Channel.CONTROL, ProtocolVersion.V0, received_at=_ARRIVED
+        ConnId(4), resume, Channel.CONTROL, ProtocolVersion.V1, received_at=_ARRIVED
     )
     await gateway.handle(
-        ConnId(4), pause, Channel.CONTROL, ProtocolVersion.V0, received_at=_ARRIVED
+        ConnId(4), pause, Channel.CONTROL, ProtocolVersion.V1, received_at=_ARRIVED
     )
     assert sink.resumed == [(ConnId(4), "main_video")]
     assert sink.paused == [(ConnId(4), "main_audio")]
@@ -350,23 +307,23 @@ async def test_resume_and_pause_notifications_route_to_the_sink() -> None:
 
 async def test_file_uploaded_notification_routes_to_the_sink() -> None:
     gateway, sink, _ = _gateway()
-    channel, frame = V0Codec().encode(
+    channel, frame = V1Codec().encode(
         control_pb2.ControlClientMessage(
             file_uploaded=platform_pb2.FileUploaded(
                 upload_id="u-7", name="cat.png", mime_type="image/png", size=4
             )
         )
     )
-    await gateway.handle(ConnId(2), frame, channel, ProtocolVersion.V0, received_at=_ARRIVED)
+    await gateway.handle(ConnId(2), frame, channel, ProtocolVersion.V1, received_at=_ARRIVED)
     assert sink.uploads == [(ConnId(2), "u-7")]
 
 
 async def test_unpublish_notification_routes_to_the_sink() -> None:
     gateway, sink, _ = _gateway()
-    channel, frame = V0Codec().encode(
+    channel, frame = V1Codec().encode(
         control_pb2.ControlClientMessage(unpublish_track=track_pb2.UnpublishTrack(name="webcam"))
     )
-    await gateway.handle(ConnId(6), frame, channel, ProtocolVersion.V0, received_at=_ARRIVED)
+    await gateway.handle(ConnId(6), frame, channel, ProtocolVersion.V1, received_at=_ARRIVED)
     assert sink.unpublished == [(ConnId(6), "webcam")]
 
 

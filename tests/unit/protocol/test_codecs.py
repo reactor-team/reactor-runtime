@@ -1,4 +1,3 @@
-import json
 import struct
 from typing import Any
 
@@ -22,9 +21,8 @@ SERVER = protocol.Direction.SERVER
 DATA = protocol.Channel.DATA
 CONTROL = protocol.Channel.CONTROL
 
-# Each case pairs a v1 message with its exact legacy v0 wire shape: the physical
-# channel it rides on and the parsed JSON body. Sourced from the shipped-client
-# protocol inventory.
+# One case per message the runtime and its clients exchange, with the
+# direction it travels.
 CASES = [
     pytest.param(
         data_pb2.DataClientMessage(
@@ -34,11 +32,6 @@ CASES = [
             ),
         ),
         CLIENT,
-        DATA,
-        {
-            "scope": "application",
-            "data": {"type": "set_prompt", "data": {"prompt": "hi", "strength": 0.5}},
-        },
         id="command",
     ),
     pytest.param(
@@ -55,22 +48,6 @@ CASES = [
             ),
         ),
         CLIENT,
-        DATA,
-        {
-            "scope": "application",
-            "data": {
-                "type": "set_image",
-                "data": {},
-                "uploads": {
-                    "image": {
-                        "upload_id": "u1",
-                        "name": "a.png",
-                        "mime_type": "image/png",
-                        "size": 10,
-                    }
-                },
-            },
-        },
         id="command-with-uploads",
     ),
     pytest.param(
@@ -78,8 +55,6 @@ CASES = [
             kind=K.MESSAGE_KIND_NOTIFICATION, ping=platform_pb2.Ping()
         ),
         CLIENT,
-        DATA,
-        {"scope": "runtime", "data": {"type": "ping", "data": {}}},
         id="ping",
     ),
     pytest.param(
@@ -87,8 +62,6 @@ CASES = [
             kind=K.MESSAGE_KIND_REQUEST, request_schema=platform_pb2.RequestSchema()
         ),
         CLIENT,
-        DATA,
-        {"scope": "runtime", "data": {"type": "requestSchema", "data": {}}},
         id="request-schema",
     ),
     pytest.param(
@@ -99,14 +72,6 @@ CASES = [
             ),
         ),
         CLIENT,
-        DATA,
-        {
-            "scope": "runtime",
-            "data": {
-                "type": "fileUploaded",
-                "data": {"upload_id": "u1", "name": "a.png", "mime_type": "image/png", "size": 10},
-            },
-        },
         id="file-uploaded",
     ),
     pytest.param(
@@ -115,8 +80,6 @@ CASES = [
             request_clip=platform_pb2.RequestClip(duration_seconds=5.0),
         ),
         CLIENT,
-        DATA,
-        {"scope": "runtime", "data": {"type": "requestClip", "data": {"duration_seconds": 5.0}}},
         id="request-clip",
     ),
     pytest.param(
@@ -124,8 +87,6 @@ CASES = [
             kind=K.MESSAGE_KIND_REQUEST, request_recording=platform_pb2.RequestRecording()
         ),
         CLIENT,
-        DATA,
-        {"scope": "runtime", "data": {"type": "requestRecording", "data": {}}},
         id="request-recording",
     ),
     pytest.param(
@@ -135,13 +96,6 @@ CASES = [
             publish_track=track_pb2.PublishTrack(name="VideoIn"),
         ),
         CLIENT,
-        CONTROL,
-        {
-            "type": "request",
-            "method": "publish_track",
-            "request_id": "ctrl_1",
-            "data": {"name": "VideoIn"},
-        },
         id="publish-track",
     ),
     pytest.param(
@@ -149,8 +103,6 @@ CASES = [
             kind=K.MESSAGE_KIND_NOTIFICATION, pause_track=track_pb2.PauseTrack(name="VideoIn")
         ),
         CLIENT,
-        CONTROL,
-        {"type": "notification", "event": "pause_track", "data": {"name": "VideoIn"}},
         id="pause-track",
     ),
     pytest.param(
@@ -158,8 +110,6 @@ CASES = [
             kind=K.MESSAGE_KIND_NOTIFICATION, resume_track=track_pb2.ResumeTrack(name="VideoIn")
         ),
         CLIENT,
-        CONTROL,
-        {"type": "notification", "event": "resume_track", "data": {"name": "VideoIn"}},
         id="resume-track",
     ),
     pytest.param(
@@ -168,8 +118,6 @@ CASES = [
             unpublish_track=track_pb2.UnpublishTrack(name="VideoIn"),
         ),
         CLIENT,
-        CONTROL,
-        {"type": "notification", "event": "unpublish_track", "data": {"name": "VideoIn"}},
         id="unpublish-track",
     ),
     pytest.param(
@@ -178,8 +126,6 @@ CASES = [
             message=model_pb2.ModelMessage(type="progress", data=dict_to_struct({"pct": 50.0})),
         ),
         SERVER,
-        DATA,
-        {"scope": "application", "data": {"type": "progress", "data": {"pct": 50.0}}},
         id="model-message",
     ),
     pytest.param(
@@ -188,8 +134,6 @@ CASES = [
             model_schema=platform_pb2.ModelSchema(openapi=dict_to_struct({"openapi": "3.1.0"})),
         ),
         SERVER,
-        DATA,
-        {"scope": "runtime", "data": {"type": "modelSchema", "data": {"openapi": "3.1.0"}}},
         id="model-schema",
     ),
     pytest.param(
@@ -206,22 +150,6 @@ CASES = [
             ),
         ),
         SERVER,
-        DATA,
-        {
-            "scope": "runtime",
-            "data": {
-                "type": "clipReady",
-                "data": {
-                    "session_id": "s1",
-                    "kind": "snap",
-                    "start_marker": 1.0,
-                    "end_marker": 2.0,
-                    "now_marker": 1.5,
-                    "predicted_ready_at_ms": 1234,
-                    "playlist_url": "https://x/p.m3u8",
-                },
-            },
-        },
         id="clip-ready",
     ),
     pytest.param(
@@ -238,22 +166,6 @@ CASES = [
             ),
         ),
         SERVER,
-        DATA,
-        {
-            "scope": "runtime",
-            "data": {
-                "type": "clipReady",
-                "data": {
-                    "session_id": "s1",
-                    "kind": "recording",
-                    "start_marker": 1.0,
-                    "end_marker": 2.0,
-                    "now_marker": 1.5,
-                    "predicted_ready_at_ms": 1234,
-                    "playlist_url": "https://x/p.m3u8",
-                },
-            },
-        },
         id="clip-ready-no-marker",
     ),
     pytest.param(
@@ -262,11 +174,6 @@ CASES = [
             clip_failed=platform_pb2.ClipFailed(reason="recorder disabled"),
         ),
         SERVER,
-        DATA,
-        {
-            "scope": "runtime",
-            "data": {"type": "clipFailed", "data": {"reason": "recorder disabled"}},
-        },
         id="clip-failed",
     ),
     pytest.param(
@@ -281,20 +188,6 @@ CASES = [
             ),
         ),
         SERVER,
-        DATA,
-        {
-            "scope": "runtime",
-            "data": {
-                "type": "moderation",
-                "data": {
-                    "action": "terminate",
-                    "input_kind": "text",
-                    "command": "set_prompt",
-                    "categories": ["sexual"],
-                    "message": "Session terminated due to policy violation.",
-                },
-            },
-        },
         id="moderation",
     ),
     pytest.param(
@@ -305,14 +198,6 @@ CASES = [
             ),
         ),
         SERVER,
-        DATA,
-        {
-            "scope": "runtime",
-            "data": {
-                "type": "sessionEnded",
-                "data": {"reason": "Session ended: the model was updated."},
-            },
-        },
         id="session-ended",
     ),
     pytest.param(
@@ -322,8 +207,6 @@ CASES = [
             publish_track=track_pb2.PublishTrackResponse(),
         ),
         SERVER,
-        CONTROL,
-        {"type": "response", "method": "publish_track", "request_id": "ctrl_1", "data": {}},
         id="publish-track-response",
     ),
     pytest.param(
@@ -333,73 +216,75 @@ CASES = [
             error=common_pb2.Error(code="PUBLISHER_SLOT_TAKEN", message="taken"),
         ),
         SERVER,
-        CONTROL,
-        {
-            "type": "response",
-            "method": "publish_track",
-            "request_id": "ctrl_1",
-            "error": {"code": "PUBLISHER_SLOT_TAKEN", "message": "taken"},
-        },
         id="publish-track-error",
+    ),
+    pytest.param(
+        control_pb2.ControlClientMessage(
+            kind=K.MESSAGE_KIND_NOTIFICATION,
+            client_stats=platform_pb2.ClientStats(
+                track_stats=[
+                    platform_pb2.ClientTrackStat(
+                        track_name="main_video", kind=platform_pb2.TRACK_KIND_VIDEO
+                    )
+                ]
+            ),
+        ),
+        CLIENT,
+        id="client-stats",
+    ),
+    pytest.param(
+        data_pb2.DataClientMessage(kind=K.MESSAGE_KIND_RESPONSE, error=common_pb2.Error(code="x")),
+        CLIENT,
+        id="data-client-error",
+    ),
+    pytest.param(
+        data_pb2.DataServerMessage(kind=K.MESSAGE_KIND_RESPONSE, error=common_pb2.Error(code="x")),
+        SERVER,
+        id="data-server-error",
+    ),
+    pytest.param(
+        control_pb2.ControlClientMessage(
+            kind=K.MESSAGE_KIND_RESPONSE, error=common_pb2.Error(code="x")
+        ),
+        CLIENT,
+        id="control-client-error",
     ),
 ]
 
 
-@pytest.mark.parametrize(("message", "direction", "channel", "legacy"), CASES)
-def test_v0_encodes_legacy_wire(
-    message: protocol.Message,
-    direction: protocol.Direction,
-    channel: protocol.Channel,
-    legacy: dict[str, Any],
-) -> None:
-    codec = protocol.select(protocol.ProtocolVersion.V0)
-    out_channel, frame = codec.encode(message)
-    assert out_channel is channel
-    assert isinstance(frame, str)
-    assert json.loads(frame) == legacy
-
-
-@pytest.mark.parametrize(("message", "direction", "channel", "legacy"), CASES)
-def test_v0_message_roundtrip(
-    message: protocol.Message,
-    direction: protocol.Direction,
-    channel: protocol.Channel,
-    legacy: dict[str, Any],
-) -> None:
-    codec = protocol.select(protocol.ProtocolVersion.V0)
-    out_channel, frame = codec.encode(message)
-    assert codec.decode(frame, out_channel, direction) == message
-
-
-@pytest.mark.parametrize(("message", "direction", "channel", "legacy"), CASES)
-def test_v0_legacy_frame_is_stable(
-    message: protocol.Message,
-    direction: protocol.Direction,
-    channel: protocol.Channel,
-    legacy: dict[str, Any],
-) -> None:
-    codec = protocol.select(protocol.ProtocolVersion.V0)
-    decoded = codec.decode(json.dumps(legacy), channel, direction)
-    _, frame = codec.encode(decoded)
-    assert json.loads(frame) == legacy
-
-
-@pytest.mark.parametrize(("message", "direction", "channel", "legacy"), CASES)
-def test_v1_message_roundtrip(
-    message: protocol.Message,
-    direction: protocol.Direction,
-    channel: protocol.Channel,
-    legacy: dict[str, Any],
-) -> None:
+@pytest.mark.parametrize(("message", "direction"), CASES)
+def test_v1_message_roundtrip(message: protocol.Message, direction: protocol.Direction) -> None:
     codec = protocol.select(protocol.ProtocolVersion.V1)
     out_channel, frame = codec.encode(message)
-    # v1 maps each message to its own channel, unlike v0's legacy placement.
+    # v1 maps each message to its own channel.
     assert out_channel is protocol.logical_channel(message)
     assert isinstance(frame, bytes)
     assert codec.decode(frame, out_channel, direction) == message
 
 
 _STEP_MESSAGES = [
+    (
+        data_pb2.DataClientMessage(
+            kind=K.MESSAGE_KIND_NOTIFICATION,
+            push_frames=step_pb2.PushFrames(
+                tracks=[
+                    step_pb2.TrackFrames(
+                        track="webcam",
+                        kind=platform_pb2.TRACK_KIND_VIDEO,
+                        frames=[
+                            step_pb2.Frame(
+                                encoding=step_pb2.FRAME_ENCODING_RAW,
+                                dtype="uint8",
+                                shape=[1, 1, 3],
+                                data=b"abc",
+                            )
+                        ],
+                    )
+                ]
+            ),
+        ),
+        CLIENT,
+    ),
     (
         data_pb2.DataClientMessage(
             request_id="s1",
@@ -509,62 +394,8 @@ def test_a_step_result_keeps_empty_data_apart_from_no_data() -> None:
     assert decoded.data == b""
 
 
-@pytest.mark.parametrize(("message", "direction"), _STEP_MESSAGES)
-def test_v0_has_no_form_for_step_messages(
-    message: protocol.Message, direction: protocol.Direction
-) -> None:
-    with pytest.raises(protocol.UnsupportedMessageError):
-        protocol.select(protocol.ProtocolVersion.V0).encode(message)
-
-
-@pytest.mark.parametrize(
-    ("message", "direction"),
-    [
-        (
-            data_pb2.DataClientMessage(
-                kind=K.MESSAGE_KIND_RESPONSE, error=common_pb2.Error(code="x")
-            ),
-            CLIENT,
-        ),
-        (
-            data_pb2.DataServerMessage(
-                kind=K.MESSAGE_KIND_RESPONSE, error=common_pb2.Error(code="x")
-            ),
-            SERVER,
-        ),
-        (
-            control_pb2.ControlClientMessage(
-                kind=K.MESSAGE_KIND_RESPONSE, error=common_pb2.Error(code="x")
-            ),
-            CLIENT,
-        ),
-    ],
-)
-def test_v1_roundtrips_error_variants(
-    message: protocol.Message, direction: protocol.Direction
-) -> None:
-    # These correlated-error payloads exist only in v1 (v0 had no app-layer
-    # error framing), so they are exercised here rather than in the v0 cases.
-    codec = protocol.select(protocol.ProtocolVersion.V1)
-    out_channel, frame = codec.encode(message)
-    assert codec.decode(frame, out_channel, direction) == message
-
-
 def test_every_payload_variant_is_covered() -> None:
-    # Guard against adding a message to the schema without a v0 mapping + test.
-    # Correlated-error payloads have no legacy representation; v0 rejects them.
-    # client_stats is a v1-only capability no legacy client ever sent; v0 stays
-    # frozen and gets no mapping for it.
-    unsupported = {
-        ("DataClientMessage", "error"),
-        ("DataServerMessage", "error"),
-        ("ControlClientMessage", "error"),
-        ("ControlClientMessage", "client_stats"),
-        # Stepped generation is v1-only: no legacy client ever requested a step.
-        ("DataClientMessage", "request_step"),
-        ("DataClientMessage", "push_frames"),
-        ("DataServerMessage", "step_result"),
-    }
+    # Guard against adding a message to the schema without a roundtrip case.
     message_types: list[Any] = [
         data_pb2.DataClientMessage,
         data_pb2.DataServerMessage,
@@ -575,62 +406,16 @@ def test_every_payload_variant_is_covered() -> None:
     for case in CASES:
         message: Any = case.values[0]
         covered.add((type(message).__name__, message.WhichOneof("payload")))
+    for message, _ in _STEP_MESSAGES:
+        covered.add((type(message).__name__, message.WhichOneof("payload")))
     for message_type in message_types:
         name = message_type.__name__
         for field in message_type.DESCRIPTOR.oneofs_by_name["payload"].fields:
             key = (name, field.name)
-            assert key in covered or key in unsupported, f"{name}.{field.name} has no v0 case"
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        data_pb2.DataServerMessage(
-            kind=K.MESSAGE_KIND_RESPONSE, error=common_pb2.Error(code="X", message="y")
-        ),
-        data_pb2.DataClientMessage(
-            kind=K.MESSAGE_KIND_RESPONSE, error=common_pb2.Error(code="X", message="y")
-        ),
-    ],
-)
-def test_v0_rejects_messages_without_legacy_form(message: protocol.Message) -> None:
-    codec = protocol.select(protocol.ProtocolVersion.V0)
-    with pytest.raises(protocol.UnsupportedMessageError):
-        codec.encode(message)
-
-
-@pytest.mark.parametrize(
-    ("frame", "channel", "direction"),
-    [
-        ('{"scope": "bogus", "data": {}}', DATA, CLIENT),
-        ('{"scope": "runtime", "data": {"type": "nope"}}', DATA, CLIENT),
-        ('{"type": "request", "method": "nope", "request_id": "1", "data": {}}', CONTROL, CLIENT),
-    ],
-)
-def test_v0_rejects_unknown_legacy_frames(
-    frame: str, channel: protocol.Channel, direction: protocol.Direction
-) -> None:
-    codec = protocol.select(protocol.ProtocolVersion.V0)
-    with pytest.raises(protocol.UnsupportedMessageError):
-        codec.decode(frame, channel, direction)
-
-
-@pytest.mark.parametrize(
-    ("frame", "expected"),
-    [
-        ("{}", protocol.ProtocolVersion.V0),
-        ('{"scope": "runtime"}', protocol.ProtocolVersion.V0),
-        (b'{"scope": "runtime"}', protocol.ProtocolVersion.V0),
-        (b"  {\n}", protocol.ProtocolVersion.V0),
-        (b"\x08\x01\x12\x04ping", protocol.ProtocolVersion.V1),
-    ],
-)
-def test_sniff(frame: bytes | str, expected: protocol.ProtocolVersion) -> None:
-    assert protocol.sniff(frame) is expected
+            assert key in covered, f"{name}.{field.name} has no roundtrip case"
 
 
 def test_select_returns_versioned_codec() -> None:
-    assert protocol.select(protocol.ProtocolVersion.V0).version is protocol.ProtocolVersion.V0
     assert protocol.select(protocol.ProtocolVersion.V1).version is protocol.ProtocolVersion.V1
 
 
@@ -643,16 +428,6 @@ _CLIP = {
     "predicted_ready_at_ms": 123,
     "playlist_url": "/clips?session_id=rec-1&start=1.000&end=2.000",
 }
-
-
-def test_v0_clip_ready_rides_the_data_channel_without_an_id() -> None:
-    codec = protocol.select(protocol.ProtocolVersion.V0)
-    channel, frame = codec.encode_clip_ready("ctrl_1", _CLIP)
-    assert channel is DATA
-    decoded = codec.decode(frame, DATA, SERVER)
-    assert isinstance(decoded, control_pb2.ControlServerMessage)
-    assert decoded.WhichOneof("payload") == "clip_ready"
-    assert decoded.clip_ready.session_id == "rec-1"
 
 
 def test_v1_clip_ready_rides_control_correlated_by_id() -> None:
@@ -698,26 +473,6 @@ def test_v1_command_error_carries_its_code_and_detail() -> None:
     assert decoded.error.message == "value out of range"
 
 
-def test_v0_rejects_command_ack_and_error() -> None:
-    codec = protocol.select(protocol.ProtocolVersion.V0)
-    with pytest.raises(protocol.UnsupportedMessageError):
-        codec.encode_command_ack("req-1")
-    with pytest.raises(protocol.UnsupportedMessageError):
-        codec.encode_command_error("req-2", "invalid_command", "value out of range")
-
-
-def test_v0_moderation_rides_the_data_channel_in_the_runtime_scope() -> None:
-    codec = protocol.select(protocol.ProtocolVersion.V0)
-    channel, frame = codec.encode_moderation(action="terminate", message="policy violation")
-    assert channel is DATA
-    assert isinstance(frame, str)
-    body = json.loads(frame)
-    assert body["scope"] == "runtime"
-    assert body["data"]["type"] == "moderation"
-    assert body["data"]["data"]["action"] == "terminate"
-    assert body["data"]["data"]["message"] == "policy violation"
-
-
 def test_v1_moderation_rides_control_as_an_uncorrelated_notification() -> None:
     codec = protocol.select(protocol.ProtocolVersion.V1)
     channel, frame = codec.encode_moderation(action="terminate", message="policy violation")
@@ -729,17 +484,6 @@ def test_v1_moderation_rides_control_as_an_uncorrelated_notification() -> None:
     assert decoded.WhichOneof("payload") == "moderation"
     assert decoded.moderation.action == "terminate"
     assert decoded.moderation.message == "policy violation"
-
-
-def test_v0_session_ended_rides_the_data_channel_in_the_runtime_scope() -> None:
-    codec = protocol.select(protocol.ProtocolVersion.V0)
-    channel, frame = codec.encode_session_ended(reason="the model was redeployed")
-    assert channel is DATA
-    assert isinstance(frame, str)
-    body = json.loads(frame)
-    assert body["scope"] == "runtime"
-    assert body["data"]["type"] == "sessionEnded"
-    assert body["data"]["data"]["reason"] == "the model was redeployed"
 
 
 def test_v1_session_ended_rides_control_as_an_uncorrelated_notification() -> None:

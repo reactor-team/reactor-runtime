@@ -27,18 +27,6 @@ def test_v1_broadcast_round_trips_name_and_data() -> None:
     assert decoded.request_id == ""
 
 
-def test_v0_broadcast_round_trips_name_and_data() -> None:
-    codec = protocol.select(protocol.ProtocolVersion.V0)
-
-    channel, frame = codec.encode_model_message("current_mode", {"mode": "turbo"})
-
-    assert channel is DATA
-    assert isinstance(frame, str)  # a legacy text frame
-    decoded = _decode_server(codec, frame)
-    assert decoded.message.type == "current_mode"
-    assert struct_to_dict(decoded.message.data) == {"mode": "turbo"}
-
-
 def test_a_reply_carries_its_request_id_as_a_response() -> None:
     codec = protocol.select(protocol.ProtocolVersion.V1)
 

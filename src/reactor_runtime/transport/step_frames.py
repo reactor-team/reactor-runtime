@@ -170,8 +170,7 @@ def unpublished_track(
 ) -> str | None:
     """Return the name of the track *payload* unpublishes, or ``None`` if it unpublishes none.
 
-    Only a v1 control frame is read: a v0 client cannot send a step request,
-    so its tracks never hold a decoder.
+    Only a v1 control frame is read.
     """
     if version is not ProtocolVersion.V1 or channel is not Channel.CONTROL:
         return None

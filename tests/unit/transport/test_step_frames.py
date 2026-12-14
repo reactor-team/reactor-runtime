@@ -512,7 +512,6 @@ def test_only_a_v1_data_step_with_an_encoded_frame_is_picked_out() -> None:
     assert encoded_step(raw, ProtocolVersion.V1, Channel.DATA) is None
     assert encoded_step(command, ProtocolVersion.V1, Channel.DATA) is None
     assert encoded_step(encoded, ProtocolVersion.V1, Channel.CONTROL) is None
-    assert encoded_step(encoded, ProtocolVersion.V0, Channel.DATA) is None
     assert encoded_step(b"\xff not protobuf", ProtocolVersion.V1, Channel.DATA) is None
 
 
@@ -649,7 +648,6 @@ def test_only_a_v1_control_unpublish_names_an_unpublished_track() -> None:
     assert unpublished_track(_unpublish("webcam"), ProtocolVersion.V1, Channel.CONTROL) == "webcam"
     assert unpublished_track(_publish("webcam"), ProtocolVersion.V1, Channel.CONTROL) is None
     assert unpublished_track(_unpublish("webcam"), ProtocolVersion.V1, Channel.DATA) is None
-    assert unpublished_track(_unpublish("webcam"), ProtocolVersion.V0, Channel.CONTROL) is None
     ping = _wire(control_pb2.ControlClientMessage(ping=platform_pb2.Ping()))
     assert unpublished_track(ping, ProtocolVersion.V1, Channel.CONTROL) is None
     assert unpublished_track(b"\xff not protobuf", ProtocolVersion.V1, Channel.CONTROL) is None

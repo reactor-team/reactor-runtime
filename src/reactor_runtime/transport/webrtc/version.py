@@ -17,15 +17,15 @@ TRANSPORT_NAME = "webrtc"
 TRANSPORT_VERSION = "1.0"
 """The WebRTC transport version this runtime serves."""
 
-DEFAULT_PROTOCOL_VERSION = ProtocolVersion.V0
+DEFAULT_PROTOCOL_VERSION = ProtocolVersion.V1
 """The codec assumed when a client declares no recognised transport version.
 
-Every shipped client speaks v0, so an absent or unknown transport version
-falls back to it and the connection still negotiates.
+An absent or unknown transport version falls back to it, so the connection
+still negotiates and speaks binary protobuf from its first frame.
 """
 
 _TRANSPORT_TO_PROTOCOL: dict[str, ProtocolVersion] = {
-    TRANSPORT_VERSION: ProtocolVersion.V0,
+    TRANSPORT_VERSION: ProtocolVersion.V1,
 }
 
 

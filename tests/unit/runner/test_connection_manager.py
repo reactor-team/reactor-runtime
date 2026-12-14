@@ -43,7 +43,7 @@ class FakeConnection:
         cid: int,
         *,
         capabilities: ConnectionCapabilities | None = None,
-        protocol_version: ProtocolVersion = ProtocolVersion.V0,
+        protocol_version: ProtocolVersion = ProtocolVersion.V1,
         on_outbound: Callable[[], None] | None = None,
     ) -> None:
         self.id = ConnId(cid)
@@ -532,17 +532,6 @@ def test_broadcast_reaches_every_connection() -> None:
     assert b.messages == [b"payload", '{"type":"text-frame"}']
 
 
-def test_broadcast_encodes_per_connection_version() -> None:
-    cm, _ = waiting_manager()
-    v0 = FakeConnection(1, protocol_version=ProtocolVersion.V0)
-    v1 = FakeConnection(2, protocol_version=ProtocolVersion.V1)
-    cm.register(v0)
-    cm.register(v1)
-    cm.broadcast(lambda version: version.value)
-    assert v0.messages == [ProtocolVersion.V0.value]
-    assert v1.messages == [ProtocolVersion.V1.value]
-
-
 def test_addressed_send_reaches_only_the_target() -> None:
     cm, _ = waiting_manager()
     a, b = FakeConnection(1), FakeConnection(2)
@@ -587,21 +576,12 @@ def test_send_response_routes_by_the_codec_channel() -> None:
 
 def test_broadcast_response_routes_each_connection_by_its_codec_channel() -> None:
     cm, _ = waiting_manager()
-    v0 = FakeConnection(1, protocol_version=ProtocolVersion.V0)
-    v1 = FakeConnection(2, protocol_version=ProtocolVersion.V1)
-    cm.register(v0)
-    cm.register(v1)
-    cm.broadcast_response(
-        lambda version: (
-            (Channel.DATA, "legacy")
-            if version is ProtocolVersion.V0
-            else (Channel.CONTROL, "binary")
-        )
-    )
-    assert v0.messages == ["legacy"]
-    assert v0.control == []
-    assert v1.control == ["binary"]
-    assert v1.messages == []
+    a, b = FakeConnection(1), FakeConnection(2)
+    cm.register(a)
+    cm.register(b)
+    cm.broadcast_response(lambda _version: (Channel.CONTROL, b"notice"))
+    assert a.control == b.control == [b"notice"]
+    assert a.messages == b.messages == []
 
 
 def test_resume_and_pause_forward_to_the_connection() -> None:
@@ -1240,16 +1220,6 @@ def test_a_step_reply_rides_the_data_channel_whatever_channel_the_codec_names() 
 
     assert conn.messages == [b"reply"]
     assert conn.control == []
-
-
-def test_a_v0_connection_is_sent_no_step_reply() -> None:
-    manager, _ = waiting_manager()
-    conn = FakeConnection(1)
-    manager.register(conn)
-
-    manager.send_step_reply(conn.id, _refuse_to_encode_response)
-
-    assert conn.messages == []
 
 
 def _too_large(size: int) -> bytes:

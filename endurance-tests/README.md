@@ -16,8 +16,8 @@ runtime serving real clients, cycle after cycle.
   whether anything still holds one.
 - The client is a bare `reactor_webrtc` peer (`endurance/harness.py`). It does the
   runtime's HTTP signaling and control messages itself, over localhost, with
-  no client SDK in between: `BareClient` in v0 JSON, `V1Client` in v1
-  protobuf. `abrupt_disconnect` runs it in a process of its own, to kill it.
+  no client SDK in between: `V1Client` speaks the v1 protobuf protocol, as
+  current SDKs do. `abrupt_disconnect` runs it in a process of its own, to kill it.
 - After every cycle the test waits for the runtime to drop the connection and
   finish tearing it down, then reads the probe and samples the runtime's
   process. Each reading is one sample.
@@ -76,8 +76,7 @@ counts live memory rather than the free memory glibc keeps cached.
 
 | Scenario | What it does |
 |---|---|
-| `connection_churn` | One session. Each cycle a client joins, streams a webcam both ways until 60 frames come back, and leaves. The client speaks the v0 JSON control protocol. |
-| `connection_churn_v1` | The same churn with a client that speaks v1 protobuf, as current SDKs do: it also requests the schema and, once a second, pings, sends client stats and a `set_effect` or `set_intensity` command, and pushes a short audio stream to the `mic` input, which it ends on the next tick, so it always leaves with one open. Every request must be answered without an error and no stream refused (`unanswered_requests`), and no stream may stay open once the client has left (`live_input_streams`). |
+| `connection_churn_v1` | One session. Each cycle a client that speaks v1 protobuf, as current SDKs do, joins, streams a webcam both ways until 60 frames come back, and leaves. It also requests the schema and, once a second, pings, sends client stats and a `set_effect` or `set_intensity` command, and pushes a short audio stream to the `mic` input, which it ends on the next tick, so it always leaves with one open. Every request must be answered without an error and no stream refused (`unanswered_requests`), and no stream may stay open once the client has left (`live_input_streams`). |
 | `room_participant_churn` | One session connected to a LiveKit room, the room connection open throughout. Each cycle a participant joins the room, requests the schema and runs a command over the Reactor protocol, calls an RPC method that runs a command, sends a data packet on a topic that runs one, publishes a `webcam` track the session reads by name, sends a microphone byte stream on the topic mapped to `mic`, and leaves. Every request that has an answer must get it, and the topic command must get none; the runtime's own counts must also show that the model's handler ran the topic command, which the runtime did not reject, and that frames arrived on both inputs, since LiveKit accepts a packet, a track, or a stream whether or not the runtime uses it (`unanswered_requests`). Needs a LiveKit server (`LIVEKIT_URL`), and skips without one or against a runtime that serves no LiveKit transport. |
 | `room_leave_unanswered` | Each cycle starts a session, connects it to a LiveKit room through a relay (`endurance/relay.py`), and stops it while the relay has stopped answering, holding the connection open and forwarding nothing, as a server that no longer responds does. The session must be ready again within 6 s while the room is silent (`failed_stops`). The relay answers again after 12 s, and the room's leave, which ran on past the runtime's bound, must finish: the loop must be back to the tasks it ran before any session (`tasks`). With `ENDURANCE_ICE_FORWARDER_PORT` set, every cycle's room connection goes through an ICE forwarder on that one UDP port, addressed on loopback, so a leave that still holds the port refuses the next cycle's room connection with a 409 (`failed_stops`). Needs a LiveKit server (`LIVEKIT_URL`), and skips without one or against a runtime that serves no LiveKit transport. |
 | `session_churn` | Each cycle starts a session under a fresh id, a v1 client streams until its 60 frames come back, pushing a short audio stream to the `mic` input once a second and leaving one open, and the session is stopped: in turn a plain stop, the client leaving first and the orphaned session stopped after, a stop with a close reason, and a moderated stop. The last two owe the client its `session_ended` or `moderation` notice before the connection closes. The runtime is read once the session is ready again. |
@@ -147,7 +146,7 @@ every PR that touches the runtime:
 - **A new client-facing path** (commands, uploads, client stats, clips and
   recordings, several clients on one session, a control protocol version):
   add a scenario that drives it, or extend an existing one. Today's scenarios
-  cover the v0 and v1 control protocols, commands and client stats, streams
+  cover the v1 control protocol, commands and client stats, streams
   pushed on the data channel, a talking avatar's replies and interrupts, a client
   that dies without closing, sessions started and stopped, with and without a
   close reason or a moderation verdict, several clients on one session, one

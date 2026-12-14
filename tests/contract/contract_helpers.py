@@ -292,7 +292,7 @@ class FakePeer:
 
     def __init__(self) -> None:
         self.ice: list[IceCandidate] = []
-        self.protocol_version = ProtocolVersion.V0
+        self.protocol_version = ProtocolVersion.V1
         self.frame_stages = FrameStageWindow()
         self._on_message: Callable[[bytes | str, ProtocolVersion, Channel], None] | None = None
         self._on_media: Callable[[str, InputFrame], None] | None = None
@@ -374,7 +374,7 @@ class FakeConnection:
 
     @property
     def protocol_version(self) -> ProtocolVersion:
-        return ProtocolVersion.V0
+        return ProtocolVersion.V1
 
     max_message_size = 64 * 1024 * 1024
     message_chunking = True

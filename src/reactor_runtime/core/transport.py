@@ -64,12 +64,7 @@ class Connection(Protocol):
         """
 
     def send_message(self, payload: bytes | str) -> None:
-        """Send an already-encoded frame to this client.
-
-        A frame is text or binary depending on the wire version — a v0 JSON
-        frame is ``str`` (a text frame), a v1 protobuf frame is ``bytes`` (a
-        binary frame) — so the connection carries both.
-        """
+        """Send an already-encoded frame to this client, as a binary frame."""
 
     @property
     def max_message_size(self) -> int:
@@ -340,13 +335,12 @@ class ConnectionSink(Protocol):
     ) -> None:
         """Hand an inbound encoded frame up for decoding and dispatch.
 
-        The frame is text or binary as the wire version dictates (``str`` for a
-        v0 JSON frame, ``bytes`` for a v1 protobuf frame), mirroring what the
-        codec decodes. *version* is the codec the connection negotiated, so the
-        frame is decoded as the client that sent it speaks — per connection,
-        not a single runtime-wide codec. *channel* is the physical channel it
-        arrived on (data or control), so the gateway decodes it as the right
-        message family rather than guessing.
+        The frame is binary, as the codec decodes it. *version* is the codec
+        the connection negotiated, so the frame is decoded as the client that
+        sent it speaks — per connection, not a single runtime-wide codec.
+        *channel* is the physical channel it arrived on (data or control), so
+        the gateway decodes it as the right message family rather than
+        guessing.
         """
 
     def decoded_step_received(
@@ -427,8 +421,8 @@ class ConnectionSink(Protocol):
         """Answer a client's request for the model schema.
 
         The rendered schema is sent back to the requesting connection,
-        correlated by *request_id*, on whichever channel the connection's wire
-        version places it (data for v0, control for v1).
+        correlated by *request_id*, on the channel the connection's wire
+        version places it (control for v1).
         """
 
     def clip_requested(self, conn_id: ConnId, duration_seconds: float, request_id: str) -> None:

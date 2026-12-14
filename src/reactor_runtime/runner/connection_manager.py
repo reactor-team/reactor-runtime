@@ -564,20 +564,17 @@ class ConnectionManager:
         *,
         observe: Callable[[MessageObserver], None] | None = None,
     ) -> None:
-        """Send a command acknowledgement to one connection, if its codec carries one.
+        """Send a command acknowledgement to one connection.
 
         The ack correlates a client's awaited command to its completion on the
-        data channel. A legacy (v0) client issues fire-and-forget commands and
-        expects no reply, so it is sent none. *observe* reaches an observing
-        connection first, as in :meth:`send`, whatever its codec.
+        data channel. *observe* reaches an observing connection first, as in
+        :meth:`send`.
         """
         conn = self._by_id.get(cid)
         if conn is None:
             return
         if observe is not None and isinstance(conn, MessageObserver):
             _observe(conn, observe)
-        if conn.protocol_version is ProtocolVersion.V0:
-            return
         conn.send_message(encode(conn.protocol_version))
 
     def observe(self, cid: ConnId, observe: Callable[[MessageObserver], None]) -> None:
@@ -593,11 +590,10 @@ class ConnectionManager:
 
         Every reply to a step travels the channel its request did, whatever
         channel the codec names, so a client reads a step's replies in the order
-        they were sent. Only the v1 codec carries step traffic; a v0 client
-        cannot send a step request, so it is sent no reply.
+        they were sent.
         """
         conn = self._by_id.get(cid)
-        if conn is None or conn.protocol_version is ProtocolVersion.V0:
+        if conn is None:
             return
         _, frame = encode(conn.protocol_version)
         conn.send_message(frame)
@@ -611,11 +607,10 @@ class ConnectionManager:
         connection's own limit or the media engine refuses it, is never sent:
         *too_large*, given the result's size, renders the media-free result
         that goes out instead. A connection whose queue is full is waited on,
-        so the result is not lost. A v0 client cannot request a step, so it is
-        sent nothing.
+        so the result is not lost.
         """
         conn = self._by_id.get(cid)
-        if conn is None or conn.protocol_version is ProtocolVersion.V0:
+        if conn is None:
             return
         if len(frame) <= conn.max_message_size and await conn.send_step_result(frame):
             return
@@ -658,10 +653,9 @@ class ConnectionManager:
     ) -> None:
         """Encode and send a server reply to one connection on the channel the codec picks.
 
-        A reply's physical channel is version-dependent — a v0 platform reply
-        (e.g. the model schema) rides the data channel, while v1 places it on the
-        control channel — so *encode* returns the channel alongside the frame and
-        the manager routes to the matching send.
+        The codec places each reply on its physical channel (v1 carries the
+        model schema on the control channel), so *encode* returns the channel
+        alongside the frame and the manager routes to the matching send.
         """
         conn = self._by_id.get(cid)
         if conn is None:

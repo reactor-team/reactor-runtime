@@ -234,15 +234,14 @@ _UPLOAD_RESOLVE_TIMEOUT_SECONDS = 10.0
 # validate the id, but this is the only value the runtime accepts.
 SESSION_ID = "00000000-0000-0000-0000-000000000000"
 
-# A standalone runtime has no cluster; it reports a constant so the v0 client's
-# schema, which requires the field, is satisfied.
+# A standalone runtime has no cluster; it reports a constant so the client's
+# session schema, which requires the field, is satisfied.
 _CLUSTER = "local"
 # The WebRTC transport version the descriptor names when no WebRTC router has
 # registered one, as in a runner driven without the HTTP surface. A mounted
 # router registers its own (``transport.webrtc.version.TRANSPORT_VERSION``),
 # which the descriptor reads first, so the two cannot disagree on a server.
 _WEBRTC_TRANSPORT_VERSION = "1.0"
-_V0_PROTOCOL = "v0"
 # Client track directions are the mirror of the model's: a track the model sends
 # out is one the client only receives, and one the model takes in is one the
 # client only sends.
@@ -1672,9 +1671,11 @@ class Runner(ServiceComponent, ConnectionSink):
         contract; ``model`` and ``capabilities`` fill in once the model is
         loaded. The ``commands`` list is intentionally empty here — a client
         reads the model's command contract from the ``/schema`` endpoint, not
-        from the session descriptor. Each input track in ``capabilities``
-        carries ``"streams": true``: it takes streams a client pushes on the
-        data channel (see ``TrackFrames.stream_id`` in the wire protocol).
+        from the session descriptor. ``capabilities.protocol_version`` names
+        the wire version the runtime speaks, ``"v1"``. Each input track in
+        ``capabilities`` carries ``"streams": true``: it takes streams a client
+        pushes on the data channel (see ``TrackFrames.stream_id`` in the wire
+        protocol).
         Output tracks carry no ``streams`` field.
 
         ``selected_transport`` names WebRTC, the transport a client connects
@@ -1718,7 +1719,7 @@ class Runner(ServiceComponent, ConnectionSink):
         contract = self._bridge.contract
         descriptor["model"] = {"name": self._cfg.model_name or contract.model}
         descriptor["capabilities"] = {
-            "protocol_version": _V0_PROTOCOL,
+            "protocol_version": ProtocolVersion.V1.value,
             "tracks": [
                 {
                     "name": name,

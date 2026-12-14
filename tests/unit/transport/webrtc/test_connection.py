@@ -58,7 +58,7 @@ async def _connect(
         SdpOffer("offer"),
         tracks,
         WebRtcConfig(ping_timeout=ping_timeout),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
         peer_factory=factory,
         video_inputs=video_inputs,
     )
@@ -98,14 +98,14 @@ async def test_create_returns_answer_and_capabilities(
         SdpOffer("offer"),
         out_av_tracks,
         WebRtcConfig(),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
         peer_factory=factory_for(fake_peer),
     )
     assert answer.sdp == "answer-sdp"
     assert conn.id == ConnId(9)
     assert conn.capabilities.carries_video is True
     assert conn.capabilities.carries_audio is True
-    assert conn.protocol_version is ProtocolVersion.V0
+    assert conn.protocol_version is ProtocolVersion.V1
 
 
 async def test_data_only_tracks_carry_no_media(
@@ -274,12 +274,12 @@ async def test_inbound_message_and_media_forwarded(
 
     frame = InputFrame(np.zeros((1, 1, 3), dtype=np.uint8))
     fake_peer.fire_message(b"hello")
-    fake_peer.fire_message('{"type":"notification"}', Channel.CONTROL)
+    fake_peer.fire_message(b"notice", Channel.CONTROL)
     fake_peer.fire_media("webcam", frame)
 
     assert messages == [
-        (b"hello", ProtocolVersion.V0, Channel.DATA),
-        ('{"type":"notification"}', ProtocolVersion.V0, Channel.CONTROL),
+        (b"hello", ProtocolVersion.V1, Channel.DATA),
+        (b"notice", ProtocolVersion.V1, Channel.CONTROL),
     ]
     assert media == [("webcam", frame)]
 

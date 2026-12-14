@@ -21,7 +21,7 @@ class FakeConnection:
     def __init__(self, conn_id: int) -> None:
         self.id = ConnId(conn_id)
         self.capabilities = ConnectionCapabilities(carries_video=True)
-        self.protocol_version = ProtocolVersion.V0
+        self.protocol_version = ProtocolVersion.V1
         self.sent: list[bytes | str] = []
         self.control: list[bytes | str] = []
         self.paused: list[str] = []
@@ -156,7 +156,7 @@ def test_facts_flow_up_through_the_sink() -> None:
     sink.connection_answered(conn.id, {"type": "answer", "sdp": "v=0..."})
     sink.connection_opened(conn)
     sink.message_received(conn.id, b"hello", ProtocolVersion.V1, Channel.DATA)
-    sink.message_received(conn.id, '{"type":"notification"}', ProtocolVersion.V0, Channel.CONTROL)
+    sink.message_received(conn.id, b"notice", ProtocolVersion.V1, Channel.CONTROL)
     sink.media_received(conn.id, "camera", InputFrame(np.zeros((1, 1, 3), dtype=np.uint8)))
 
     assert isinstance(sink, FakeSink)
@@ -164,16 +164,16 @@ def test_facts_flow_up_through_the_sink() -> None:
     assert sink.answers == [(ConnId(7), {"type": "answer", "sdp": "v=0..."})]
     assert sink.messages == [
         (ConnId(7), b"hello", Channel.DATA),
-        (ConnId(7), '{"type":"notification"}', Channel.CONTROL),
+        (ConnId(7), b"notice", Channel.CONTROL),
     ]
 
 
 def test_commands_flow_down_through_the_connection() -> None:
     conn = FakeConnection(3)
     conn.send_message(b"frame")
-    conn.send_message('{"type":"current_mode"}')
+    conn.send_message(b"mode")
     conn.pause_track("main_video")
-    conn.send_control('{"type":"response"}')
-    assert conn.sent == [b"frame", '{"type":"current_mode"}']
+    conn.send_control(b"response")
+    assert conn.sent == [b"frame", b"mode"]
     assert conn.paused == ["main_video"]
-    assert conn.control == ['{"type":"response"}']
+    assert conn.control == [b"response"]

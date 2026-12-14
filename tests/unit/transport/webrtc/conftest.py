@@ -30,7 +30,7 @@ class FakePeer:
         self.paused: list[str] = []
         self.flushes = 0
         self.closed = False
-        self.protocol_version = ProtocolVersion.V0
+        self.protocol_version = ProtocolVersion.V1
         self.last_config: WebRtcConfig | None = None
         self.last_tracks: TrackMap | None = None
         self.stats_fail_times = 0

@@ -62,7 +62,7 @@ from reactor_runtime.transport.webrtc.signaling import (  # noqa: E402
     SdpOffer,
     TrackMap,
 )
-from reactor_wire.v1 import step_pb2  # noqa: E402
+from reactor_wire.v1 import common_pb2, control_pb2, step_pb2, track_pb2  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
 
@@ -275,7 +275,7 @@ async def test_add_ice_accepts_the_end_of_candidates_marker() -> None:
         SdpOffer(sdp=offer_sdp),
         client.track_map(),
         WebRtcConfig(ice_gathering_timeout_ms=500),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     try:
         await peer.add_ice(IceCandidate(""))
@@ -310,7 +310,7 @@ async def test_supplied_ice_credentials_are_answered_with_and_used_end_to_end() 
         SdpOffer(sdp=offer_sdp),
         client.track_map(),
         WebRtcConfig(ice_gathering_timeout_ms=4000, ice_credentials=credentials),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     peer.on_message(lambda *_: None)
     peer.on_media(lambda *_: None)
@@ -374,7 +374,7 @@ async def test_the_loopback_validates_ice_credentials() -> None:
         SdpOffer(sdp=tampered),
         client.track_map(),
         WebRtcConfig(ice_gathering_timeout_ms=4000),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     peer.on_message(lambda *_: None)
     peer.on_media(lambda *_: None)
@@ -411,7 +411,7 @@ async def test_a_connection_without_supplied_credentials_still_connects() -> Non
         SdpOffer(sdp=offer_sdp),
         client.track_map(),
         WebRtcConfig(ice_gathering_timeout_ms=4000),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     peer.on_message(lambda *_: None)
     peer.on_media(lambda *_: None)
@@ -459,7 +459,7 @@ async def test_stun_none_answers_without_waiting_out_the_gathering_timeout(
         SdpOffer(sdp=offer_sdp),
         client.track_map(),
         config,
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     answered_in = time.monotonic() - started
     peer.on_message(lambda *_: None)
@@ -499,7 +499,7 @@ async def _engine_negotiates(config: WebRtcConfig) -> None:
             SdpOffer(sdp=offer_sdp),
             client.track_map(),
             config,
-            ProtocolVersion.V0,
+            ProtocolVersion.V1,
         )
         assert answer.sdp.startswith("v=0")
         await peer.close()
@@ -598,7 +598,7 @@ async def test_a_frame_sent_from_the_connected_callback_reaches_the_client() -> 
         SdpOffer(sdp=offer_sdp),
         client.track_map(),
         WebRtcConfig(ice_gathering_timeout_ms=4000),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     channel_states: list[Any] = []
 
@@ -665,7 +665,7 @@ async def test_a_chunking_client_exchanges_messages_past_the_plain_limits() -> N
         SdpOffer(sdp=offer_sdp),
         client.track_map(),
         WebRtcConfig(ice_gathering_timeout_ms=4000),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     assert "a=x-reactor-dc-chunking:1" in answer.sdp
     at_peer: list[bytes | str] = []
@@ -741,7 +741,7 @@ async def round_trip_a_step_result_past_64_mib() -> None:
     assert client.data is not None
     client.data.on_message(_on_client_message)
     peer, answer = await libwebrtc_peer_factory(
-        ConnId(21), SdpOffer(sdp=offer_sdp), client.track_map(), config, ProtocolVersion.V0
+        ConnId(21), SdpOffer(sdp=offer_sdp), client.track_map(), config, ProtocolVersion.V1
     )
     assert f"max-message-size={_RAISED_LIMIT}" in answer.sdp
     connected = asyncio.Event()
@@ -824,7 +824,7 @@ async def test_a_large_frame_sent_just_before_close_still_arrives() -> None:
         SdpOffer(sdp=offer_sdp),
         client.track_map(),
         WebRtcConfig(ice_gathering_timeout_ms=4000),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     connected = asyncio.Event()
     peer.on_message(lambda *_: None)
@@ -866,7 +866,10 @@ async def test_a_frame_sent_before_the_wire_opens_arrives_after_the_connected_ca
     factory = _get_factory(WebRtcConfig())
     client = await _Client.create(factory, open_data=False)
     offer_sdp = await client.create_offer()
-    resume = b'{"type": "notification", "event": "resume_track", "data": {"name": "out_video"}}'
+    resume = control_pb2.ControlClientMessage(
+        kind=common_pb2.MessageKind.MESSAGE_KIND_NOTIFICATION,
+        resume_track=track_pb2.ResumeTrack(name="out_video"),
+    ).SerializeToString()
 
     control_open = threading.Event()
     client.control.on_state_change(
@@ -878,7 +881,7 @@ async def test_a_frame_sent_before_the_wire_opens_arrives_after_the_connected_ca
         SdpOffer(sdp=offer_sdp),
         client.track_map(),
         WebRtcConfig(ice_gathering_timeout_ms=4000),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     events: list[tuple[str, Any]] = []
     delivered = asyncio.Event()
@@ -905,7 +908,7 @@ async def test_a_frame_sent_before_the_wire_opens_arrives_after_the_connected_ca
         # what this test is about, rather than racing the adoption itself.
         await asyncio.sleep(0.1)
         assert events == [], "the wire counted as open with only the control channel"
-        client.control.send(resume, binary=False)
+        client.control.send(resume, binary=True)
         await asyncio.sleep(0.1)
         assert events == [], "a frame arrived before the connection was reported"
 
@@ -913,7 +916,7 @@ async def test_a_frame_sent_before_the_wire_opens_arrives_after_the_connected_ca
         assert await _reached(delivered), "the early control frame was never delivered"
         assert events == [
             ("connected", None),
-            ("message", (resume.decode(), ProtocolVersion.V0, Channel.CONTROL)),
+            ("message", (resume, ProtocolVersion.V1, Channel.CONTROL)),
         ]
     finally:
         stop_trickle.set()
@@ -943,7 +946,7 @@ async def test_loopback_carries_media_and_messages() -> None:
         SdpOffer(sdp=offer_sdp),
         tracks,
         WebRtcConfig(ice_gathering_timeout_ms=4000),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
 
     message_arrived = asyncio.Event()
@@ -1066,15 +1069,11 @@ async def test_loopback_carries_media_and_messages() -> None:
         assert (sampled["in_video"].codec or "").startswith("video/")
 
         # A client data-channel frame must surface through on_message, tagged with
-        # the sniffed codec version and the channel it arrived on.
+        # the connection's codec version and the channel it arrived on.
         assert client.data is not None
-        client.data.send(b'{"type": "hello"}', binary=False)
+        client.data.send(b"\x08\x01", binary=True)
         assert await _reached(message_arrived), "inbound data-channel frame not surfaced"
-        payload, version, channel = messages[0]
-        assert channel is Channel.DATA
-        assert version is ProtocolVersion.V0
-        assert isinstance(payload, str)
-        assert "hello" in payload
+        assert messages[0] == (b"\x08\x01", ProtocolVersion.V1, Channel.DATA)
     finally:
         stop_trickle.set()
         trickle_task.cancel()
@@ -1098,7 +1097,7 @@ async def test_outbound_audio_plays_at_its_pitch_whatever_rate_its_track_declare
         SdpOffer(sdp=offer_sdp),
         tracks,
         WebRtcConfig(ice_gathering_timeout_ms=4000),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     peer.on_message(lambda *_: None)
     peer.on_media(lambda *_: None)
@@ -1171,7 +1170,7 @@ async def test_libwebrtc_peer_factory_applies_configured_video_codec_preference(
         SdpOffer(sdp=default_offer),
         default_client.track_map(),
         WebRtcConfig(ice_gathering_timeout_ms=500),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     try:
         default_first = _first_video_codec(default_answer.sdp)
@@ -1190,7 +1189,7 @@ async def test_libwebrtc_peer_factory_applies_configured_video_codec_preference(
             ice_gathering_timeout_ms=500,
             supported_video_codecs=({"codec": preferred_name},),
         ),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     try:
         assert _first_video_codec(answer.sdp) == preferred_name

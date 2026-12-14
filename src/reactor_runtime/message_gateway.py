@@ -295,9 +295,9 @@ class MessageGateway:
         the publish request carrying its correlation id for the reply. A
         file-uploaded notification crosses with the id of the uploaded slot for
         the runner to resolve. A clip or recording request crosses with a
-        correlation id — the client's when present, minted here when absent (the
-        shipped client correlates by receipt order) — so the reply can be
-        addressed back. Anything else decodes cleanly but has no handler here yet.
+        correlation id — the client's when present, minted here when absent —
+        so the reply can be addressed back. Anything else decodes cleanly but
+        has no handler here yet.
         """
         which = message.WhichOneof("payload")
         if which == "ping":

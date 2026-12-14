@@ -153,7 +153,7 @@ from reactor_runtime.core import (
     TrackInfo,
     TrackKind,
 )
-from reactor_runtime.protocol import Channel, ProtocolVersion, sniff
+from reactor_runtime.protocol import Channel, ProtocolVersion
 from reactor_runtime.transport.step_codecs import (
     BY_SDP_NAME,
     STEP_FRAME_CODECS,
@@ -480,10 +480,9 @@ class WebRTCPeer:
     """
 
     def __init__(self) -> None:
-        # The wire codec for this connection's data channels. Seeded by the
-        # factory, then latched to whatever the first inbound frame sniffs as.
-        self.protocol_version: ProtocolVersion = ProtocolVersion.V0
-        self._protocol_sniffed = False
+        # The wire codec for this connection's data channels, set by the
+        # factory from the client's transport version.
+        self.protocol_version: ProtocolVersion = ProtocolVersion.V1
 
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -1119,11 +1118,11 @@ class WebRTCPeer:
         def sink(data: bytes, binary: bool) -> None:
             if self._stop_event.is_set():
                 return
+            if not binary:
+                self._fire(self._refuse_text_frame, channel)
+                return
             arrived_at = time.perf_counter()
-            payload: bytes | str = bytes(data) if binary else data.decode("utf-8", "replace")
-            if not self._protocol_sniffed:
-                self.protocol_version = sniff(payload)
-                self._protocol_sniffed = True
+            payload = bytes(data)
             with self._ready_lock:
                 if not self._connected.is_set():
                     self._hold(payload, channel, arrived_at)
@@ -1131,6 +1130,23 @@ class WebRTCPeer:
                 self._deliver(payload, self.protocol_version, channel, arrived_at)
 
         return sink
+
+    def _refuse_text_frame(self, channel: Channel) -> None:
+        """Close the connection of a client that sent a text frame.
+
+        Every frame on the wire is binary protobuf, so a text frame comes from
+        a client that speaks another protocol, such as JSON. Nothing it sends
+        can be read and nothing sent to it can be understood, so the
+        connection is closed rather than left to drop its frames one by one.
+        """
+        if self._stop_event.is_set():
+            return
+        logger.warning(
+            "closing the connection: the client sent a text frame on the %s channel, "
+            "and the runtime reads binary protobuf frames only",
+            channel.value,
+        )
+        self._report_loss()
 
     def _hold(
         self, payload: bytes | str, channel: Channel, arrived_at: float | None = None
@@ -2033,9 +2049,8 @@ async def libwebrtc_peer_factory(
     """Negotiate *offer* into a :class:`WebRTCPeer` and its SDP answer.
 
     Threads the connection's config and the client's declared track map into the
-    peer, then drives the offer/answer exchange. *version* seeds the wire codec as
-    the pre-first-frame default; the first inbound data-channel frame is sniffed
-    and latches the codec the peer holds for its life.
+    peer, then drives the offer/answer exchange. *version* is the wire codec the
+    peer holds for its life.
     """
     logger.debug("negotiating libwebrtc peer for connection %s", conn_id)
     peer = WebRTCPeer()
