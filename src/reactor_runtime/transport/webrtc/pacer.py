@@ -120,8 +120,6 @@ class MediaPacer:
         # (video only) as a gap-fill until new media arrives, so metadata
         # reaches the client even during brief underruns.
         self._boundary_black_pending = True
-        # The video tracks the pending black frame covers, or ``None`` for all.
-        self._black_tracks: frozenset[str] | None = None
         self._frame_dims: tuple[int, int, int] | None = None
         self._last_frame: MediaBundle | None = None
 
@@ -174,13 +172,19 @@ class MediaPacer:
                 if self._closed:
                     aborted = True
                     break
+                # The tracks a flush named since the submit began leave the
+                # frame before it waits for room: a frame left with none waits
+                # for nothing.
+                kept = self._without_flushed(frame, flushes)
                 if chunk.wait:
                     while (
-                        not self._stop.is_set()
+                        kept.tracks
+                        and not self._stop.is_set()
                         and self._epoch == epoch
                         and self._queue.qsize() >= capacity
                     ):
                         self._room.wait(timeout=0.1)
+                        kept = self._without_flushed(frame, flushes)
                     if self._stop.is_set() or self._epoch != epoch:
                         aborted = True
                         break
@@ -190,9 +194,8 @@ class MediaPacer:
                     if self._epoch != epoch:
                         aborted = True
                         break
-                    if self._queue.qsize() >= capacity:
+                    if kept.tracks and self._queue.qsize() >= capacity:
                         break
-                kept = self._without_flushed(frame, flushes)
                 if kept.tracks:
                     self._queue.put_nowait((kept, time.perf_counter()))
             enqueued += 1
@@ -235,28 +238,18 @@ class MediaPacer:
         repeats it: the frame the pacer last handed over may still have been
         on its way to the wire, and a flush further down drops it.
 
-        With *tracks*, only those tracks leave the queued frames, and a
-        producer blocked in a backpressure submit carries on with the rest of
-        its chunk without them; every other track plays on at its pace. A
-        named video track is cut to black on the next tick, or with *hold*
-        keeps its last frame, and stops being repeated as a gap-fill.
+        With *tracks*, only those tracks leave the queued frames, and the
+        frames of a producer blocked in a backpressure submit lose them too;
+        every other track plays on at its pace. Nothing is sent in their
+        place: no black frame, so a named video track keeps its last frame on
+        screen, and *hold* has no effect.
 
         A flush that must land between two ticks, so no frame taken before it
         is handed over after it, runs inside :meth:`between_ticks`.
         """
         with self._room:
             self._flushes += 1
-            if tracks is None:
-                self._epoch += 1
-                while True:
-                    try:
-                        self._queue.get_nowait()
-                    except queue.Empty:
-                        break
-                self._boundary_black_pending = not hold
-                self._black_tracks = None
-                self._last_frame = None
-            else:
+            if tracks is not None:
                 for name in tracks:
                     self._track_flush_at[name] = self._flushes
                 kept: list[tuple[MediaBundle, float]] = []
@@ -270,18 +263,15 @@ class MediaPacer:
                         kept.append((bundle, queued_at))
                 for item in kept:
                     self._queue.put_nowait(item)
-                video = frozenset(
-                    name
-                    for name, info in self._video_tracks.items()
-                    if name in tracks or info.name in tracks
-                )
-                if video:
-                    if self._last_frame is not None:
-                        self._last_frame = self._last_frame.without(video)
-                    if not hold:
-                        self._boundary_black_pending = True
-                        pending = self._black_tracks
-                        self._black_tracks = video if pending is None else pending | video
+            else:
+                self._epoch += 1
+                while True:
+                    try:
+                        self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                self._boundary_black_pending = not hold
+                self._last_frame = None
             self._room.notify_all()
 
     def between_ticks(self) -> threading.Lock:
@@ -405,17 +395,12 @@ class MediaPacer:
             if video and video[0].data.ndim == 3:
                 shape = video[0].data.shape
                 self._frame_dims = (shape[0], shape[1], shape[2])
-            if self._boundary_black_pending and self._black_tracks is not None:
-                item = self._with_black(item, self._black_tracks)
             self._boundary_black_pending = False
-            self._black_tracks = None
             self._last_frame = item
             self._dispatch(item)
         elif self._boundary_black_pending:
             self._boundary_black_pending = False
-            black = self._black_bundle(self._black_tracks)
-            self._black_tracks = None
-            self._dispatch(black)
+            self._dispatch(self._black_bundle())
         elif self._last_frame is not None:
             # Only repeat as a gap-fill when the last frame carried metadata —
             # the goal is to keep metadata reaching the client during underruns,
@@ -470,26 +455,12 @@ class MediaPacer:
             return frame
         return frame.without({name for name, at in self._track_flush_at.items() if at > flushes})
 
-    def _with_black(self, item: MediaBundle, tracks: frozenset[str]) -> MediaBundle:
-        """*item* with a black frame on each of *tracks* it carries no frame for."""
-        black = self._black_bundle(tracks)
-        missing = {
-            name: data
-            for name, data in black.tracks.items()
-            if name not in item.tracks and data.info.name not in item.tracks
-        }
-        if not missing:
-            return item
-        return MediaBundle(tracks={**item.tracks, **missing})
-
-    def _black_bundle(self, tracks: frozenset[str] | None = None) -> MediaBundle:
-        """Build a black frame for each outbound video track, or for each of *tracks*."""
+    def _black_bundle(self) -> MediaBundle:
+        """Build a black frame for each outbound video track."""
         dims = self._frame_dims or DEFAULT_FRAME_DIMENSIONS
         black = np.zeros(dims, dtype=np.uint8)
         return MediaBundle(
             tracks={
-                name: TrackData(info=info, data=black)
-                for name, info in self._video_tracks.items()
-                if tracks is None or name in tracks or info.name in tracks
+                name: TrackData(info=info, data=black) for name, info in self._video_tracks.items()
             }
         )

@@ -375,7 +375,7 @@ def test_a_producer_blocked_by_a_flush_of_the_audio_goes_on_without_it() -> None
     assert all("audio" not in b.tracks for b in sink.seen)
 
 
-def test_a_flush_of_one_video_track_cuts_it_to_black_on_the_next_frame() -> None:
+def test_a_flush_of_one_video_track_sends_nothing_in_its_place() -> None:
     sink = Sink()
     pacer = MediaPacer({"main": video_info("main"), "side": video_info("side")}, sink)
     frames = {
@@ -389,10 +389,32 @@ def test_a_flush_of_one_video_track_cuts_it_to_black_on_the_next_frame() -> None
     pacer._emit_one_tick()
     pacer._emit_one_tick()
 
-    after_cut, after = sink.seen[1], sink.seen[2]
-    assert after_cut.tracks["main"].data.any()
-    assert not after_cut.tracks["side"].data.any()
-    assert set(after.tracks) == {"main"}
+    # No black frame: the client keeps the flushed track's last frame.
+    assert [set(b.tracks) for b in sink.seen] == [{"main", "side"}, {"main"}, {"main"}]
+
+
+def test_a_producer_whose_tracks_were_all_flushed_stops_waiting_for_room() -> None:
+    pacer, _ = make_pacer(queue_depth=1)
+    pacer.submit(chunk(video_bundle(np.full((4, 4, 3), 1, dtype=np.uint8))))
+    pacer._stop.clear()  # a running pacer, so a backpressure submit waits
+    audio = MediaBundle(
+        tracks={"audio": TrackData(info=audio_info(), data=np.ones((1, 960), np.int16))}
+    )
+    enqueued: list[int] = []
+    producer = threading.Thread(
+        target=lambda: enqueued.append(pacer.submit(chunk(audio, wait=True)))
+    )
+    producer.start()
+    time.sleep(0.05)
+
+    pacer.flush(tracks=frozenset({"audio"}))
+    producer.join(timeout=1.0)
+    pacer._stop.set()
+
+    # Released at once, with nothing queued and the queued video untouched.
+    assert not producer.is_alive()
+    assert enqueued == [1]
+    assert pacer._queue.qsize() == 1
 
 
 def test_each_frame_of_a_batch_is_paced_out_with_its_own_metadata() -> None:

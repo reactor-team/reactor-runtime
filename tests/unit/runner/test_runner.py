@@ -4215,6 +4215,35 @@ async def test_a_chunk_emitted_before_a_flush_of_some_tracks_plays_without_them(
     assert set(sent.bundle.tracks) == {"main"}
 
 
+async def test_audio_whose_batched_video_was_flushed_keeps_the_pace_of_its_frames(
+    started_runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    played: list[MediaChunk] = []
+
+    class Playing(FakeConnection):
+        def send_media(self, chunk: MediaChunk) -> None:
+            played.append(chunk)
+
+    started_runner.start_session({})
+    started_runner.connection_opened(Playing(1))
+    monkeypatch.setattr(started_runner._recorder, "on_chunk", lambda c: None)
+    video = TrackData(
+        info=TrackInfo(name="main", kind=TrackKind.VIDEO), data=np.zeros((4, 2, 2, 3), np.uint8)
+    )
+    audio = TrackData(
+        info=TrackInfo(name="sound", kind=TrackKind.AUDIO), data=np.ones((1, 1920), np.int16)
+    )
+    bundle = MediaBundle(tracks={"main": video, "sound": audio})
+    before = MediaChunk(bundle=bundle, fps=30.0, n_frames=4, flushes=0)
+
+    started_runner._flush_media(True, frozenset({"main"}))
+    started_runner._emit_media(before)
+
+    (sent,) = played
+    assert sent.n_frames == 4
+    assert [f.tracks["sound"].data.shape[1] for f in sent.frames()] == [480] * 4
+
+
 async def test_a_chunk_left_with_no_track_by_a_flush_reaches_no_connection(
     started_runner: Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:

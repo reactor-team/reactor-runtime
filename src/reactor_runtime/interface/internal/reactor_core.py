@@ -265,18 +265,18 @@ class OutputStream:
         With *tracks*, only the named output tracks lose their queued media:
         the frames queued on every other track keep playing at their pace,
         and a producer blocked in :meth:`emit` carries on with the rest of its
-        chunk, without the named tracks. ``flush(hold=True,
-        tracks=["main_audio"])`` stops a model's sound at once while the
-        picture already queued plays on. A connection whose transport cannot
-        drop single tracks drops all of its queued media instead, so a flushed
-        track never plays past the cut.
+        chunk, without the named tracks. Nothing is sent in their place: a
+        named video track keeps its last frame on screen, and *hold* has no
+        effect. ``flush(tracks=["main_audio"])`` stops a model's sound at once
+        while the picture already queued plays on. A connection whose
+        transport cannot drop single tracks drops all of its queued media
+        instead, so a flushed track never plays past the cut.
 
         Args:
             hold: Keep the last frame on screen instead of cutting to black,
                 until the next emitted frame replaces it. For a model that
                 cuts what it was saying and carries on rendering, such as an
-                avatar returning to idle. With *tracks*, it applies to the
-                named video tracks only.
+                avatar returning to idle. No effect with *tracks*.
             tracks: The names of the output tracks to flush, or ``None`` (the
                 default) for every track.
 

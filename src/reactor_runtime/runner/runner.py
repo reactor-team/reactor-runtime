@@ -27,6 +27,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Coroutine, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any
 
 from reactor_runtime.codes import INVALID_COMMAND, STREAM_REFUSED, UNRESOLVED_UPLOAD
@@ -362,9 +363,11 @@ class Runner(ServiceComponent, ConnectionSink):
         self._media_generation = 0
         # The generation of the last flush of every track, and of the last
         # flush of each track a flush named: a chunk emitted before a flush of
-        # some tracks goes on without them.
+        # some tracks goes on without them. The emit worker reads the mapping
+        # while the model thread flushes, so a flush replaces it whole rather
+        # than editing it.
         self._full_flush_at = 0
-        self._track_flush_at: dict[str, int] = {}
+        self._track_flush_at: Mapping[str, int] = MappingProxyType({})
         # One codec per wire version, built on first use. Inbound decode is
         # driven by the version a connection negotiated; outbound encode picks
         # the codec for each target connection, so a mixed-version session is
@@ -2023,23 +2026,29 @@ class Runner(ServiceComponent, ConnectionSink):
         tracks are dropped. The recorder is not flushed: its stream is the
         session's archive, and a playout cut is not an archive boundary.
         """
-        self._media_generation += 1
+        generation = self._media_generation + 1
         if tracks is None:
-            self._full_flush_at = self._media_generation
+            self._full_flush_at = generation
         else:
-            for name in tracks:
-                self._track_flush_at[name] = self._media_generation
+            self._track_flush_at = MappingProxyType(
+                {**self._track_flush_at, **dict.fromkeys(tracks, generation)}
+            )
+        self._media_generation = generation
         self._connections.flush_media(hold=hold, tracks=tracks)
 
     def _without_flushed(self, chunk: MediaChunk, generation: int) -> MediaChunk | None:
-        """*chunk* without the tracks flushed since *generation*, or ``None`` when none is left."""
+        """*chunk* without the tracks flushed since *generation*, or ``None`` when none is left.
+
+        The chunk keeps its frame count, so audio whose batched video was
+        flushed is still paced across the frames it carried.
+        """
         flushed = {name for name, at in self._track_flush_at.items() if at > generation}
         if not flushed:
             return chunk
         bundle = chunk.bundle.without(flushed)
         if not bundle.tracks:
             return None
-        return dataclasses.replace(chunk, bundle=bundle, n_frames=bundle.frame_count)
+        return dataclasses.replace(chunk, bundle=bundle)
 
     def _set_media_rate(self, fps: float) -> None:
         """Re-pace every connection now and remember the rate for new ones."""

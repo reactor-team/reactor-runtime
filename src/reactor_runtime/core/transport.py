@@ -118,9 +118,10 @@ class Connection(Protocol):
 
         With *tracks*, only the named tracks are dropped, matched by a bundle's
         key or a track's own name: what is queued on every other track plays
-        on at its pace, and *hold* applies to the named video tracks only. A
-        connection that cannot drop single tracks leaves the keyword out, and
-        is then given a flush of every track instead.
+        on at its pace, nothing is sent in place of the named tracks, and
+        *hold* has no effect. A connection that cannot drop single tracks
+        leaves the keyword out, and is then given a flush of every track
+        instead.
         """
 
     def set_media_rate(self, fps: float) -> None:

@@ -82,8 +82,6 @@ class RoomPacer:
         self._closed = False
         # Set by a plain flush, cleared when the next tick sends the black frame.
         self._black_pending = False
-        # The video tracks the pending black frame covers, or ``None`` for all.
-        self._black_tracks: frozenset[str] | None = None
         # The last frame's track and size, for each video track the sink took a frame on.
         self._frame_dims: dict[str, tuple[TrackInfo, tuple[int, int, int]]] = {}
         self._dropped_frames = 0
@@ -115,19 +113,24 @@ class RoomPacer:
                 if self._closed or self._epoch != epoch:
                     aborted = True
                     break
+                # The tracks a flush named since the submit began leave the
+                # frame before it waits for room: a frame left with none waits
+                # for nothing.
+                kept = self._without_flushed(frame, flushes)
                 if chunk.wait:
                     while (
-                        not self._stop.is_set()
+                        kept.tracks
+                        and not self._stop.is_set()
                         and self._epoch == epoch
                         and self._queue.qsize() >= capacity
                     ):
                         self._room.wait(timeout=0.1)
+                        kept = self._without_flushed(frame, flushes)
                     if self._stop.is_set() or self._epoch != epoch:
                         aborted = True
                         break
-                elif self._queue.qsize() >= capacity:
+                elif kept.tracks and self._queue.qsize() >= capacity:
                     break
-                kept = self._without_flushed(frame, flushes)
                 if kept.tracks:
                     self._queue.put_nowait(kept)
             enqueued += 1
@@ -160,24 +163,15 @@ class RoomPacer:
         *hold* the next tick sends one black frame on each video track the
         room connection has taken a frame on, at that track's last size.
 
-        With *tracks*, only those tracks leave the queued frames, and a
-        producer blocked in a backpressure submit carries on with the rest of
-        its chunk without them; every other track plays on at its pace.
-        Without *hold*, each named video track that has taken a frame is cut
-        to black on the next tick.
+        With *tracks*, only those tracks leave the queued frames, and the
+        frames of a producer blocked in a backpressure submit lose them too;
+        every other track plays on at its pace. Nothing is sent in their
+        place: no black frame, so a named video track keeps its last frame on
+        screen, and *hold* has no effect.
         """
         with self._room:
             self._flushes += 1
-            if tracks is None:
-                self._epoch += 1
-                while True:
-                    try:
-                        self._queue.get_nowait()
-                    except queue.Empty:
-                        break
-                self._black_pending = not hold
-                self._black_tracks = None
-            else:
+            if tracks is not None:
                 for name in tracks:
                     self._track_flush_at[name] = self._flushes
                 kept: list[MediaBundle] = []
@@ -191,15 +185,14 @@ class RoomPacer:
                         kept.append(bundle)
                 for bundle in kept:
                     self._queue.put_nowait(bundle)
-                video = frozenset(
-                    name
-                    for name, (info, _) in self._frame_dims.items()
-                    if name in tracks or info.name in tracks
-                )
-                if video and not hold:
-                    self._black_pending = True
-                    pending = self._black_tracks
-                    self._black_tracks = video if pending is None else pending | video
+            else:
+                self._epoch += 1
+                while True:
+                    try:
+                        self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                self._black_pending = not hold
             self._room.notify_all()
 
     def start(self) -> None:
@@ -265,12 +258,8 @@ class RoomPacer:
             except queue.Empty:
                 item = None
             black = item is None and self._black_pending
-            if item is not None and self._black_pending and self._black_tracks is not None:
-                item = self._with_black(item, self._black_tracks)
-            black_tracks = self._black_tracks
             if item is not None or black:
                 self._black_pending = False
-                self._black_tracks = None
             self._room.notify_all()
         if item is not None:
             # Only a frame the sink took counts: a black frame on a track that
@@ -281,7 +270,7 @@ class RoomPacer:
                         shape = data.data.shape
                         self._frame_dims[name] = (data.info, (shape[0], shape[1], shape[2]))
         elif black and self._frame_dims:
-            self._dispatch(self._black_bundle(black_tracks))
+            self._dispatch(self._black_bundle())
 
     def _dispatch(self, bundle: MediaBundle) -> bool:
         """Hand one frame to the sink, isolating its failure from the loop.
@@ -302,27 +291,11 @@ class RoomPacer:
             return frame
         return frame.without({name for name, at in self._track_flush_at.items() if at > flushes})
 
-    def _with_black(self, item: MediaBundle, tracks: frozenset[str]) -> MediaBundle:
-        """*item* with a black frame on each of *tracks* it carries no frame for."""
-        black = self._black_bundle(tracks)
-        missing = {
-            name: data
-            for name, data in black.tracks.items()
-            if name not in item.tracks and data.info.name not in item.tracks
-        }
-        if not missing:
-            return item
-        return MediaBundle(tracks={**item.tracks, **missing})
-
-    def _black_bundle(self, tracks: frozenset[str] | None = None) -> MediaBundle:
-        """One black frame on each video track a frame was sent on, or each of *tracks*.
-
-        Each is at the track's last frame's size.
-        """
+    def _black_bundle(self) -> MediaBundle:
+        """One black frame on each video track a frame was sent on, at its last frame's size."""
         return MediaBundle(
             tracks={
                 name: TrackData(info=info, data=np.zeros(dims, dtype=np.uint8))
                 for name, (info, dims) in self._frame_dims.items()
-                if tracks is None or name in tracks or info.name in tracks
             }
         )

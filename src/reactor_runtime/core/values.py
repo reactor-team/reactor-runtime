@@ -415,12 +415,14 @@ class MediaBundle:
         return counts.pop()
 
 
-def split_batch(bundle: MediaBundle) -> list[MediaBundle]:
+def split_batch(bundle: MediaBundle, n_frames: int | None = None) -> list[MediaBundle]:
     """Split a multi-frame bundle into one bundle per frame.
 
     A batched video track is ``(N, H, W, 3)``; an unbatched one is ``(H, W, 3)``
     and is repeated into every frame. Audio is divided proportionally across the
-    frames. All batched video tracks must agree on ``N``.
+    frames. All batched video tracks must agree on ``N``. A bundle with no
+    batched video track is split into *n_frames* frames when given, as one
+    whose batched video was taken out keeps the pace of the frames it carried.
 
     A track's metadata follows its payload: a list carries one entry per frame
     and is distributed across them, while a single value is repeated onto every
@@ -428,6 +430,8 @@ def split_batch(bundle: MediaBundle) -> list[MediaBundle]:
 
     Args:
         bundle: The bundle to split.
+        n_frames: How many frames a bundle with no batched video track
+            carries; ``None`` or ``1`` leaves such a bundle whole.
 
     Returns:
         One single-frame bundle per batched frame, or ``[bundle]`` unchanged when
@@ -438,14 +442,12 @@ def split_batch(bundle: MediaBundle) -> list[MediaBundle]:
             track's metadata list does not cover every frame.
     """
     video_tracks = bundle.get_tracks_by_kind(TrackKind.VIDEO)
-    if not video_tracks:
-        return [bundle]
-
     batched = [(track, track.data.shape[0]) for track in video_tracks if track.data.ndim == 4]
     if not batched:
-        return [bundle]
-
-    n_frames = batched[0][1]
+        if n_frames is None or n_frames <= 1:
+            return [bundle]
+    else:
+        n_frames = batched[0][1]
     for track in bundle.get_tracks():
         if isinstance(track.metadata, list) and len(track.metadata) != n_frames:
             raise ValueError(
@@ -556,7 +558,7 @@ class MediaChunk:
 
     def frames(self) -> list[MediaBundle]:
         """Split the chunk into one single-frame bundle per carried frame."""
-        return split_batch(self.bundle)
+        return split_batch(self.bundle, self.n_frames)
 
 
 @dataclass(frozen=True, eq=False)

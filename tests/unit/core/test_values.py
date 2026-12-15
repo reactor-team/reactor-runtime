@@ -178,3 +178,16 @@ def test_a_bundle_without_some_tracks_keeps_the_others() -> None:
     assert set(bundle.without({"a"}).tracks) == {"main"}  # by the track's own name
     assert bundle.without({"other"}) is bundle
     assert bundle.without(set()) is bundle
+
+
+def test_an_audio_only_bundle_splits_into_the_frames_it_is_given() -> None:
+    bundle = MediaBundle(tracks={"main_audio": audio_track(np.arange(8).reshape(1, -1))})
+
+    assert split_batch(bundle) == [bundle]
+    frames = split_batch(bundle, 4)
+    assert [f.tracks["main_audio"].data.tolist() for f in frames] == [
+        [[0, 1]],
+        [[2, 3]],
+        [[4, 5]],
+        [[6, 7]],
+    ]
