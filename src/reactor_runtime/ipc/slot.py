@@ -202,6 +202,11 @@ class SlotReader:
         self.close()
         self._block = attach_block(name, self._directory)
 
+    @property
+    def size(self) -> int:
+        """The size of the attached block in bytes, or 0 before :meth:`attach`."""
+        return self._block.size if self._block is not None else 0
+
     def copy(self, offset: int, length: int) -> bytearray:
         """Copy one span out. A copy, so the writer may reuse the block at once.
 
