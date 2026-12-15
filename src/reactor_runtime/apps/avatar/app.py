@@ -137,8 +137,9 @@ class ReactorAvatarApp(ReactorApp):
         A class that writes no ``generate()`` is the application half of a
         split: ``load()`` connects to the model server ``reactor.yaml`` names
         under ``runtime.model_server``, each call goes to it with
-        :meth:`ModelClient.step`, each interrupt with
-        :meth:`ModelClient.signal`, and each session start resets the
+        :meth:`ModelClient.step`, each interrupt that cuts a rendering call
+        with :meth:`ModelClient.signal` (from the default
+        :meth:`on_interrupt`), and each session start resets the
         session's slot. The model half is a plain
         ``ModelServer[AvatarInput, AvatarOutput]``. Such a class that writes
         its own ``load()`` calls ``super().load(config_path)``.
@@ -203,17 +204,41 @@ class ReactorAvatarApp(ReactorApp):
         return client.step(input)
 
     def on_interrupt(self, interrupt: AvatarInterrupt) -> None:
-        """Hear that an interrupt cut the call now rendering, to stop it early.
+        """Decide what an interrupt does with the frames already rendered of the reply it cuts.
 
-        Called on the model's loop while ``generate()`` runs on the render
-        thread, once per interrupt that lands during a call that carries
-        speech. The call's result is dropped whatever it returns, so a model
-        that cannot stop early ignores this; one that can returns from
-        ``generate()`` sooner, with any frames, none included. The default
-        sends the interrupt to the model server's ``signal()``.
+        Called on the model's loop, once per ``clear_buffer`` that cuts a
+        reply, playing or queued, while ``generate()`` may be running on the
+        render thread. By then the class has dropped every cut reply's speech
+        not yet handed to the model and every reply with no frame in playout
+        yet; what remains is the frames of the reply playing, queued for
+        playout or still with the model, and this decides what they become
+        through :meth:`OutputStream.flush`:
+
+        - ``self.output.flush(hold=True)``, the default: they are dropped and
+          the frame on screen holds until the next call's frames land.
+        - ``self.output.flush(hold=True, tracks=["main_audio"])``: the sound
+          stops at once and the picture plays them out silent, so a model whose
+          frames continue from the last one it rendered shows no jump.
+        - no flush: they play out with their speech, so the face finishes the
+          words it was already saying, and the next reply plays after them.
+          That reply's ``playback_finished`` then waits until they have landed,
+          and reports the speech they showed.
+
+        Only the flushes made inside this call count, and a flush of the
+        picture flushes the sound with it. A model that can stop a render
+        early does so here, for the call :attr:`AvatarInterrupt.call` names,
+        and calls ``super().on_interrupt(interrupt)`` to keep the default
+        flush; the result of a call whose frames are dropped is dropped
+        whatever it returns. A raise is logged, and the output is flushed as
+        the default does.
+
+        The default flushes the output and, as the application half of a
+        split, sends the interrupt to the model server's ``signal()`` when a
+        call is rendering.
         """
+        self.output.flush(hold=True)
         client = self._avatar.client
-        if client is not None:
+        if client is not None and interrupt.call is not None:
             client.signal(interrupt)
 
     # -- commands -------------------------------------------------------------
@@ -259,10 +284,12 @@ class ReactorAvatarApp(ReactorApp):
     @event(
         name="clear_buffer",
         description=(
-            "Stop the reply playing now and drop the speech not yet played. The sound stops and "
-            "the last frame holds; `playback_finished` follows with `interrupted` true for every "
-            "reply received and not yet reported: how far the one playing played, 0 for one "
-            "queued. Speech of a cut reply still arriving is dropped."
+            "Stop the reply playing now and drop the speech not yet played. What happens to the "
+            "frames already rendered is the model's: the sound stops and the last frame holds, "
+            "the frames play out silent, or they play out finishing the words they show. "
+            "`playback_finished` follows with `interrupted` true for every reply received and not "
+            "yet reported: how far the one playing played, or will have played once its frames "
+            "have, 0 for one queued. Speech of a cut reply still arriving is dropped."
         ),
     )
     async def clear_buffer(self) -> None:

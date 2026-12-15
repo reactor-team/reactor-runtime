@@ -18,7 +18,7 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast, get_type_hints
@@ -156,6 +156,9 @@ class OutputStream:
 
     def __init__(self, core: ReactorCore) -> None:
         self._core = core
+        # While a family class reads what the model flushes, the tracks of each
+        # flush the model asks for: None for every track.
+        self._flush_record: list[frozenset[str] | None] | None = None
 
     @property
     def fps(self) -> float:
@@ -285,10 +288,22 @@ class OutputStream:
                 the model declares.
         """
         names = None if tracks is None else _flushed_tracks(tracks)
+        if self._flush_record is not None:
+            self._flush_record.append(names)
         ops = self._core._media_ops
         if ops is not None:
             self._core._flushes += 1
             ops.flush(hold, names)
+
+    @contextlib.contextmanager
+    def _recording_flushes(self) -> Iterator[list[frozenset[str] | None]]:
+        """Record the tracks of each flush made inside the block, ``None`` for every track."""
+        record: list[frozenset[str] | None] = []
+        self._flush_record = record
+        try:
+            yield record
+        finally:
+            self._flush_record = None
 
 
 @dataclass(frozen=True)

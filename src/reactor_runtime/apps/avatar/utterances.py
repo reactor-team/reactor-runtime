@@ -109,6 +109,12 @@ class Reply:
         self._chunks.clear()
         self.pending = 0
 
+    def stop_at(self, now: float) -> None:
+        """End the reply's speech at *now*: its blocks after it no longer carry speech."""
+        self.blocks = [
+            Block(b.start, min(b.seconds, now - b.start)) for b in self.blocks if b.start < now
+        ]
+
     def position(self, now: float) -> float:
         """Seconds of the reply that have played by *now*."""
         return sum(min(max(now - b.start, 0.0), b.seconds) for b in self.blocks)
