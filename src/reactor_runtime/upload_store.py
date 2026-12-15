@@ -176,6 +176,7 @@ class UploadStore:
         if len(data) != slot.size:
             raise UploadSizeMismatchError(f"expected {slot.size} bytes, got {len(data)}")
         slot.data = data
+        self._progress_at.pop(upload_id, None)
         self._signal(upload_id)
 
     def note_progress(self, upload_id: UploadId) -> None:
@@ -207,9 +208,9 @@ class UploadStore:
         keeps delivering, however slowly, holds the fetch until it completes
         or :meth:`clear` ends the session. The time before the first byte
         arrives is bounded by *wait_seconds* alone. The wait is keyed by
-        *upload_id* alone, so it also
-        covers a slot that has not even been reserved yet: the reference can
-        arrive before either the reservation or the bytes.
+        *upload_id* alone, so it also covers a slot that has not even been
+        reserved yet: the reference can arrive before either the reservation or
+        the bytes.
 
         Args:
             upload_id: The slot's id.
@@ -229,7 +230,7 @@ class UploadStore:
         slot = self._slots.get(upload_id)
         if slot is not None and slot.data is not None:
             return UploadedFile(name=slot.name, mime_type=slot.mime_type, data=slot.data)
-        if wait_seconds <= 0:
+        if not wait_seconds > 0:
             raise UnknownUploadError(upload_id)
         epoch = self._epoch
         loop = asyncio.get_running_loop()

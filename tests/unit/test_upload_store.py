@@ -130,6 +130,13 @@ async def test_fetch_waits_for_a_slot_reserved_after_the_reference() -> None:
     assert file.data == b"\x89PNG"
 
 
+async def test_a_wait_that_is_not_a_positive_number_fails_at_once() -> None:
+    store = UploadStore()
+    for wait in (0.0, -1.0, float("nan")):
+        with pytest.raises(UnknownUploadError):
+            await asyncio.wait_for(store.fetch("missing", wait_seconds=wait), 1.0)
+
+
 async def test_fetch_times_out_when_bytes_never_arrive() -> None:
     store = UploadStore()
     with pytest.raises(UnknownUploadError):

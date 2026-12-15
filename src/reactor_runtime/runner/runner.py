@@ -220,12 +220,12 @@ def _lost_model_server(error: BaseException) -> bool:
     return False
 
 
-# How long to wait for an upload's bytes to arrive when a command or notification
-# references it before they are written. A client references an upload over the
-# data channel while its bytes are still being delivered on a separate request,
-# so a brief wait resolves the reference instead of dropping the command; it is
-# generous enough to cover that delivery yet bounded so a genuinely-missing upload
-# fails in reasonable time.
+# How long a command or notification that references an upload waits with none of
+# the upload's bytes arriving. A client references an upload over the data channel
+# while its bytes are still being delivered on a separate request, so the reference
+# waits for them instead of dropping the command; a transfer that keeps delivering
+# is waited for until it completes, and one that never starts or stops for this
+# long fails.
 _UPLOAD_RESOLVE_TIMEOUT_SECONDS = 10.0
 
 
@@ -2421,7 +2421,7 @@ class Runner(ServiceComponent, ConnectionSink):
         :attr:`~reactor_runtime.core.model.EndReason.START_REFUSED`, the
         refusal as its close reason, and the rest are not sent.
         One that names an upload waits for the bytes until none of them arrive
-        for the orphan timeout, because the caller seeds them only after the
+        for the orphan timeout (at least 10 s), because the caller seeds them only after the
         session has started, and a large file can take longer than that to
         arrive in full. The list stops when its session ends.
 
