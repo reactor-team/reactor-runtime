@@ -120,8 +120,9 @@ mise run test-integration-matrix  # integration tests on every supported Python
   `vX.Y.Z`, publishes the GitHub release, and uploads to PyPI. Every other merge
   publishes an `X.Y.Z.dev<run>` pre-release on GitHub alone. CI writes the tag,
   so never tag by hand, and never edit the version field in an unrelated change.
-  The bump moves every example's runtime pin with it
-  (`skills/maintaining-examples`).
+  The bump moves every example's runtime pin with it, and its PR names the
+  Reactor CLI change the release needs: the `reactor init` pin, or the
+  `reactor.yaml` forms the CLI reads and writes (`skills/maintaining-examples`).
 
 ## Tests
 
