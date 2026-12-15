@@ -15,7 +15,11 @@ at the join would show a viewer already in the room a black picture until the
 model's first frame. The first frame goes into the source before the publish,
 which keeps those black frames out of the room. The room sends the frames
 captured once the track is published, so a viewer's first picture is the
-model's from a few frames after its first.
+model's from a few frames after its first. This assumes a model that streams
+its video continuously, as the pacer sends nothing through a gap: a model that
+sends a single frame and then pauses shows no picture until it sends more, and
+capturing that frame again after the publish would not change it, since a
+viewer only gets a picture once a few frames have reached the room.
 
 It drops the messages sent to it: participants are clients of their own and
 receive messages on their own connections.
@@ -157,12 +161,16 @@ class RoomConnection:
         }
         initial_fps = max((t.rate for t in tracks.values() if t.kind is TrackKind.VIDEO), default=0)
         self._pacer = RoomPacer(
-            {name: tracks[name] for name in video},
             self._send_frame,
             fps=initial_fps or 30.0,
         )
         self._dropped_audio = 0
         self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        """Whether :meth:`close` has started: from then on no video track is published."""
+        return self._closed
 
     def start(self) -> None:
         """Start pacing the model's media into the room."""
@@ -283,12 +291,15 @@ class RoomConnection:
         """Publish a video track whose source has its first frame, on the loop."""
         if self._closed:
             return
-        task = self._loop.create_task(
-            self._publish_video(name, source), name=f"room-publish-{name}"
-        )
+        task = self._loop.create_task(self._run_publish(name, source), name=f"room-publish-{name}")
         self._publishing.add(task)
         task.add_done_callback(self._publishing.discard)
         task.add_done_callback(_log_publish_failure)
+
+    async def _run_publish(self, name: str, source: rtc.VideoSource) -> None:
+        # The task can start after close() has begun, while it waits for the pacer.
+        if not self._closed:
+            await self._publish_video(name, source)
 
     def _queue_audio(self, out: _AudioOut, frame: rtc.AudioFrame) -> None:
         """Queue one frame for its track's pump, dropping the oldest when full."""

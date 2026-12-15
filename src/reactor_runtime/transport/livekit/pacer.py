@@ -11,7 +11,7 @@ video track is published on the model's first frame for it
 no black frame is sent at the start: the first picture in the room is the
 model's. A subscriber keeps the last frame it decoded through a gap, so
 nothing is repeated to fill one. A plain flush cuts to one black frame on each
-video track the model has sent a frame on, at that track's size, which is what
+video track the room connection has taken a frame on, at that track's size, which is what
 a flush means to the model; a held flush sends nothing, so the last frame
 stays on screen.
 
@@ -48,7 +48,6 @@ class RoomPacer:
     sent.
 
     Args:
-        video_tracks: The output video tracks the pacer carries.
         on_frame: The sink each single-frame bundle is handed to.
         queue_depth: How many frames may sit queued between the model and the
             room, never applied below one chunk, so a model that batches
@@ -58,15 +57,11 @@ class RoomPacer:
 
     def __init__(
         self,
-        video_tracks: dict[str, TrackInfo],
         on_frame: FrameSink,
         *,
         queue_depth: int = 10,
         fps: float = _DEFAULT_FPS,
     ) -> None:
-        self._video_tracks = {
-            name: info for name, info in video_tracks.items() if info.kind is TrackKind.VIDEO
-        }
         self._on_frame = on_frame
         self._queue: queue.Queue[MediaBundle] = queue.Queue()
         self._depth = queue_depth
@@ -82,7 +77,7 @@ class RoomPacer:
         self._closed = False
         # Set by a plain flush, cleared when the next tick sends the black frame.
         self._black_pending = False
-        # The last frame's track and size, for each video track a frame was sent on.
+        # The last frame's track and size, for each video track the sink took a frame on.
         self._frame_dims: dict[str, tuple[TrackInfo, tuple[int, int, int]]] = {}
         self._dropped_frames = 0
 
@@ -152,7 +147,8 @@ class RoomPacer:
 
         Any producer blocked in a backpressure submit abandons the rest of its
         chunk, so none of the flushed content plays afterwards. Without
-        *hold* the next tick sends one black frame on each video track.
+        *hold* the next tick sends one black frame on each video track the
+        room connection has taken a frame on, at that track's last size.
         """
         with self._room:
             self._epoch += 1
@@ -231,20 +227,28 @@ class RoomPacer:
                 self._black_pending = False
             self._room.notify_all()
         if item is not None:
-            for name, data in item.tracks.items():
-                if data.info.kind is TrackKind.VIDEO and data.data.ndim == 3:
-                    shape = data.data.shape
-                    self._frame_dims[name] = (data.info, (shape[0], shape[1], shape[2]))
-            self._dispatch(item)
+            # Only a frame the sink took counts: a black frame on a track that
+            # never took one would be its first, and would publish it black.
+            if self._dispatch(item):
+                for name, data in item.tracks.items():
+                    if data.info.kind is TrackKind.VIDEO and data.data.ndim == 3:
+                        shape = data.data.shape
+                        self._frame_dims[name] = (data.info, (shape[0], shape[1], shape[2]))
         elif black and self._frame_dims:
             self._dispatch(self._black_bundle())
 
-    def _dispatch(self, bundle: MediaBundle) -> None:
-        """Hand one frame to the sink, isolating its failure from the loop."""
+    def _dispatch(self, bundle: MediaBundle) -> bool:
+        """Hand one frame to the sink, isolating its failure from the loop.
+
+        Returns:
+            Whether the sink took the frame.
+        """
         try:
             self._on_frame(bundle)
         except Exception:
             logger.exception("Room pacer frame sink raised; continuing")
+            return False
+        return True
 
     def _black_bundle(self) -> MediaBundle:
         """One black frame on each video track a frame was sent on, at its last frame's size."""

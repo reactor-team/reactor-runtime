@@ -91,7 +91,9 @@ A room connection that closes while a publish runs leaves its room once the
 publish has ended, and at the latest when this bound has passed since the
 publish started: the SDK answers a publish through the room's event stream,
 which leaving the room ends, so a publish the leave overtakes may never be
-answered. A publish still running past the bound counts in
+answered. The close waits for that leave up to :data:`LEAVE_TIMEOUT_SECONDS`,
+as for any leave, and the leave goes on past it in the background. A publish
+still running past the bound counts in
 :meth:`RoomSession.leave_age`, so one that never ends is reported as stuck.
 """
 
@@ -492,13 +494,17 @@ class RoomSession:
             self._control.connection_closed(self.conn_id)
             await connection.close()
         if self._publishes:
-            self._leave_after_publishes(reason)
+            # A healthy publish ends within moments: waiting for it, up to the
+            # leave's own bound, lets the room be left before the close returns,
+            # so a reconnect right after finds the room connection settled.
+            leave = self._leave_after_publishes(reason)
+            await asyncio.wait({leave}, timeout=LEAVE_TIMEOUT_SECONDS)
             return
         if await self._disconnect():
             logger.info("left the LiveKit room", conn_id=self.conn_id, reason=reason)
 
-    def _leave_after_publishes(self, reason: str) -> None:
-        """Leave the room in the background once the video publishes in flight end.
+    def _leave_after_publishes(self, reason: str) -> asyncio.Task[None]:
+        """Start leaving the room once the video publishes in flight end, and return the leave.
 
         A leave that overtakes a publish ends the room's event stream the
         publish is answered on, so the room is left once every publish has
@@ -512,6 +518,7 @@ class RoomSession:
         )
         self._closing.add(task)
         task.add_done_callback(self._closing.discard)
+        return task
 
     async def _leave_once_published(self, reason: str) -> None:
         try:
@@ -681,7 +688,7 @@ class RoomSession:
         meanwhile is closed by that, and the publish's outcome is not
         reported again.
         """
-        if self.state is not RoomState.OPEN or not self._room.isconnected():
+        if not self._publishing_allowed() or not self._room.isconnected():
             return
         started = time.monotonic()
         publish = asyncio.get_running_loop().create_task(
@@ -691,7 +698,7 @@ class RoomSession:
         self._closing.add(publish)
         publish.add_done_callback(self._publish_ended)
         done, _ = await asyncio.wait({publish}, timeout=VIDEO_PUBLISH_TIMEOUT_SECONDS)
-        if self.state is not RoomState.OPEN:
+        if not self._publishing_allowed():
             return
         error = publish.exception() if done and not publish.cancelled() else None
         if done and not publish.cancelled() and error is None:
@@ -719,6 +726,17 @@ class RoomSession:
         )
         self._closing.add(close)
         close.add_done_callback(self._closing.discard)
+
+    def _publishing_allowed(self) -> bool:
+        """Whether the room connection is open and its connection has not started closing.
+
+        The session's teardown closes the connection, then the participants'
+        queued notices go out, before the state leaves open: a publish then,
+        or its failure closing the room connection, would cut those notices
+        short and replace the teardown's reason.
+        """
+        connection = self._connection
+        return self.state is RoomState.OPEN and connection is not None and not connection.closed
 
     async def _publish_track(self, name: str, source: rtc.VideoSource) -> None:
         local = rtc.LocalVideoTrack.create_video_track(name, source)

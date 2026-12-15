@@ -568,6 +568,20 @@ async def test_a_closed_connection_publishes_no_video_track() -> None:
     assert videos.published == []
 
 
+async def test_a_publish_queued_before_the_close_and_run_after_it_publishes_nothing() -> None:
+    conn, videos, _ = make_connection()
+    conn.start()
+    conn._send_frame(bundle(1))
+    await asyncio.sleep(0)  # the publish task is made, not yet run
+
+    # The close begins before the task runs, and waits on the pacer meanwhile.
+    await conn.close()
+    await _settle()
+
+    assert conn.closed
+    assert videos.published == []
+
+
 async def test_a_frame_paced_after_the_close_makes_no_video_source() -> None:
     conn, videos, _ = make_connection()
     conn.start()

@@ -1007,7 +1007,7 @@ async def test_a_video_publish_past_its_bound_closes_the_room_connection_and_run
     assert lost == []
 
 
-@pytest.mark.usefixtures("fake_video_tracks")
+@pytest.mark.usefixtures("fake_video_tracks", "short_leave")
 async def test_a_room_connection_closed_during_a_video_publish_leaves_once_it_ends(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1099,3 +1099,86 @@ async def test_the_room_connection_publishes_its_video_track_on_the_models_first
         assert room.local_participant.published == [("video-track", "main_video")]
     finally:
         await connection.close()
+
+
+@pytest.mark.usefixtures("fake_video_tracks")
+async def test_a_close_waits_for_a_publish_ending_promptly_and_returns_settled() -> None:
+    publish = Gate(open_=False)
+    room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
+    session = await _open_room(room, control)
+    publishing = asyncio.ensure_future(session._publish_video("main_video", cast(Any, object())))
+    await _settle()
+
+    retiring = asyncio.ensure_future(session.retire())
+    await asyncio.sleep(0.05)
+    assert not retiring.done()  # the close waits for the leave, which waits for the publish
+    publish.release()
+    await asyncio.wait_for(retiring, 2.0)
+
+    # A reconnect right after the close finds the room left and the connection settled.
+    assert room.disconnects == 1
+    await publishing
+    assert session.settled
+
+
+class HeldParticipant:
+    """A participant connection whose queued notices take until released to go out."""
+
+    def __init__(self) -> None:
+        self.gate = Gate(open_=False)
+        self.id = ConnId(5001)
+
+    async def close(self) -> None:
+        await self.gate.pass_through()
+
+    def drop(self) -> None:
+        pass
+
+
+@pytest.mark.usefixtures("fake_video_tracks")
+async def test_no_video_is_published_while_the_teardown_sends_its_last_notices() -> None:
+    room, control = FakeRoom(), FakeControl(_VIDEO_OUT)
+    session = await _open_room(room, control)
+    held = HeldParticipant()
+    session._participants["viewer"] = cast(Any, held)
+    (connection,) = control.opened
+    closing = asyncio.ensure_future(connection.close())
+    await _until_true(lambda: held.gate.entered)
+    assert session.state is RoomState.OPEN  # until the notices are out
+
+    await session._publish_video("main_video", cast(Any, object()))
+
+    assert room.local_participant.published == []
+    held.gate.release()
+    await asyncio.wait_for(closing, 2.0)
+    assert session.reason == "the session ended"
+
+
+@pytest.mark.usefixtures("fake_video_tracks")
+async def test_a_publish_failing_while_the_teardown_sends_its_notices_keeps_its_reason() -> None:
+    publish = Gate(open_=False)
+    room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
+    session = await _open_room(room, control)
+    publishing = asyncio.ensure_future(session._publish_video("main_video", cast(Any, object())))
+    await _settle()
+    held = HeldParticipant()
+    session._participants["viewer"] = cast(Any, held)
+    (connection,) = control.opened
+    closing = asyncio.ensure_future(connection.close())
+    await _until_true(lambda: held.gate.entered)
+
+    publish.release(RuntimeError("the room is going"))
+    await publishing
+    await _settle()
+
+    # The failed publish neither closed the room connection nor left the room
+    # before the notices went out.
+    assert session.state is RoomState.OPEN
+    assert room.disconnects == 0
+    held.gate.release()
+    await asyncio.wait_for(closing, 2.0)
+    await asyncio.wait_for(session.settle(), 2.0)
+    assert session.reason == "the session ended"
+    # The session closed the room connection itself, so the room reports no close of
+    # its own, and the failed publish reported none either.
+    assert control.closed == []
