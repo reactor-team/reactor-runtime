@@ -54,6 +54,28 @@ def _clear_log_context() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _no_native_livekit_runtime() -> Iterator[None]:
+    """Fail a test that starts LiveKit's native runtime.
+
+    The runtime lives until the process exits, and disposing it then, with a
+    source or track a test left in it, aborts the process after every test has
+    passed. A unit test uses fakes for every LiveKit source and track.
+    """
+    started_before = _livekit_runtime_started()
+    yield
+    if not started_before and _livekit_runtime_started():
+        pytest.fail(
+            "this test started LiveKit's native runtime: give it fake sources and tracks",
+            pytrace=False,
+        )
+
+
+def _livekit_runtime_started() -> bool:
+    ffi = sys.modules.get("livekit.rtc._ffi_client")
+    return ffi is not None and ffi.FfiClient._instance is not None
+
+
+@pytest.fixture(autouse=True)
 def isolate_interface_registries() -> Iterator[None]:
     """Clear the interface registries for the test and restore them after."""
     registries: tuple[dict, ...] = (
