@@ -439,6 +439,50 @@ async def test_the_first_frame_is_captured_before_the_publish_starts_from_the_pa
         await conn.close()
 
 
+class FailingFirstCapture(FakeVideoSource):
+    """A source whose first capture fails, as a native call can."""
+
+    failed = False
+
+    def capture_frame(self, frame: rtc.VideoFrame) -> None:
+        if not FailingFirstCapture.failed:
+            FailingFirstCapture.failed = True
+            raise RuntimeError("the native source refused the frame")
+        super().capture_frame(frame)
+
+
+async def test_a_first_capture_that_fails_leaves_the_track_to_publish_on_the_next_frame() -> None:
+    videos = Videos()
+    FailingFirstCapture.failed = False
+
+    def failing_source(width: int, height: int) -> rtc.VideoSource:
+        made = FailingFirstCapture(width, height)
+        videos.made.append(made)
+        return cast(Any, made)
+
+    conn = RoomConnection(
+        ConnId(4711),
+        asyncio.get_running_loop(),
+        {},
+        {"main_video": VIDEO},
+        on_close=Leaves(),
+        publish_video=videos.publish,
+        video_source=failing_source,
+    )
+    conn.start()
+    try:
+        with pytest.raises(RuntimeError):
+            conn._send_frame(bundle(1))
+        conn._send_frame(bundle(2))
+        await _settle()
+
+        ((_, source, given),) = videos.published
+        assert given == 1
+        assert bytes(source.frames[0].data)[0] == 2
+    finally:
+        await conn.close()
+
+
 async def test_each_video_track_is_published_on_its_own_first_frame() -> None:
     second = TrackInfo(name="second_video", kind=TrackKind.VIDEO, direction=TrackDirection.OUT)
     videos = Videos()

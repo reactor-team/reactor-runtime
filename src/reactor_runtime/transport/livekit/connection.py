@@ -264,10 +264,12 @@ class RoomConnection:
                     if self._closed:
                         continue
                     # Given a frame before the track is published, the source sends
-                    # no black placeholder frames into the room.
-                    video.source = self._video_source(*VIDEO_SOURCE_SIZE)
-                    video.source.capture_frame(_video_frame(data.data))
-                    self._loop.call_soon_threadsafe(self._start_publish, key, video.source)
+                    # no black placeholder frames into the room. A source whose first
+                    # capture fails is dropped, and the next frame starts over.
+                    source = self._video_source(*VIDEO_SOURCE_SIZE)
+                    source.capture_frame(_video_frame(data.data))
+                    video.source = source
+                    self._loop.call_soon_threadsafe(self._start_publish, key, source)
                 else:
                     video.source.capture_frame(_video_frame(data.data))
             else:
