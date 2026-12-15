@@ -437,6 +437,37 @@ async def test_create_upload_honours_a_supplied_id(
     assert (await runner.uploads.fetch("platform-1")).data == b"\x89PNG"
 
 
+async def test_a_slow_upload_keeps_a_waiting_fetch_alive(
+    client: tuple[httpx.AsyncClient, Runner],
+) -> None:
+    # The body takes longer in total than the fetch waits, but each part of it
+    # arrives well inside the wait, so the fetch resolves once the body is in.
+    http_client, runner = client
+    await http_client.post("/start_session", json={})
+    await http_client.post(
+        f"/sessions/{SESSION_ID}/uploads",
+        json={
+            "name": "big.bin",
+            "size": 8,
+            "mime_type": "application/octet-stream",
+            "upload_id": "slow",
+        },
+    )
+
+    async def body() -> AsyncIterator[bytes]:
+        for _ in range(8):
+            await asyncio.sleep(0.05)
+            yield b"x"
+
+    fetch = asyncio.create_task(runner.uploads.fetch("slow", wait_seconds=0.2))
+    response = await http_client.put(
+        "/uploads/slow", content=body(), headers={"content-length": "8"}
+    )
+
+    assert response.status_code == 200
+    assert (await fetch).data == b"x" * 8
+
+
 async def test_create_upload_rejects_a_reserved_id(
     client: tuple[httpx.AsyncClient, Runner],
 ) -> None:
@@ -604,6 +635,15 @@ async def test_read_capped_aborts_once_the_limit_is_exceeded() -> None:
     with pytest.raises(HTTPException) as raised:
         await _read_capped(request, 4)
     assert raised.value.status_code == 400
+
+
+async def test_read_capped_reports_each_part_it_reads() -> None:
+    # A reader waiting for the bytes is told of each part, so it can tell a
+    # slow transfer from a stopped one.
+    parts: list[None] = []
+    request = cast(Request, _StreamingRequest([b"ab", b"", b"cd"]))
+    assert await _read_capped(request, 4, lambda: parts.append(None)) == b"abcd"
+    assert len(parts) == 2
 
 
 async def test_clips_serves_a_ready_manifest(

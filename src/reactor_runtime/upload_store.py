@@ -16,6 +16,7 @@ bytes a handler needs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from dataclasses import dataclass
 
@@ -85,12 +86,20 @@ class UploadStore:
     def __init__(self) -> None:
         """Start an empty store with no reserved slots."""
         self._slots: dict[UploadId, _Slot] = {}
-        # One event per upload id, set the moment its bytes are written. fetch
-        # awaits it so a reference that arrives before the bytes waits for them
-        # rather than failing: a client references an upload over the data
-        # channel while its bytes are still being delivered on a separate
+        # One event per upload id, set (and replaced) whenever something a
+        # waiting fetch cares about happens: the bytes complete, a part of them
+        # arrives, or the store is cleared. A fetch re-checks the slot each time
+        # its event fires, so a reference that arrives before the bytes waits
+        # for them rather than failing: a client references an upload over the
+        # data channel while its bytes are still being delivered on a separate
         # request, and the two races are won either way.
-        self._filled: dict[UploadId, asyncio.Event] = {}
+        self._activity: dict[UploadId, asyncio.Event] = {}
+        # Advanced by clear(), so a fetch that started before it gives up at once.
+        self._epoch = 0
+        # When each upload id last made progress, on the event loop's monotonic
+        # clock. A fetch measures its idle time from this, so a part that arrives
+        # in the same loop step as the wait's deadline still counts.
+        self._progress_at: dict[UploadId, float] = {}
 
     def create_slot(
         self, name: str, mime_type: str, size: int, upload_id: UploadId | None = None
@@ -167,61 +176,104 @@ class UploadStore:
         if len(data) != slot.size:
             raise UploadSizeMismatchError(f"expected {slot.size} bytes, got {len(data)}")
         slot.data = data
-        self._waiter(upload_id).set()
+        self._progress_at.pop(upload_id, None)
+        self._signal(upload_id)
+
+    def note_progress(self, upload_id: UploadId) -> None:
+        """Record that a part of a reserved slot's bytes has arrived.
+
+        A write that streams its body calls this for each part it reads. A
+        :meth:`fetch` waiting on the slot then starts its wait again, so a large
+        file that keeps arriving is not given up on while it is still in
+        transit. A call for an id with no reserved slot does nothing.
+
+        Args:
+            upload_id: The slot's id, from :meth:`create_slot`.
+        """
+        if upload_id in self._slots:
+            self._progress_at[upload_id] = asyncio.get_running_loop().time()
+            self._signal(upload_id)
 
     async def fetch(self, upload_id: UploadId, wait_seconds: float = 0.0) -> UploadedFile:
         """Read a completed slot back as the model-facing upload.
 
         Async so the in-memory store and a future remote fetch share one shape.
 
-        When the bytes have not arrived yet and *wait_seconds* is positive, wait up
-        to that many seconds for a :meth:`put` to complete them before giving up.
-        The wait is keyed by *upload_id* alone, so it also covers a slot that has
-        not even been reserved yet — the reference can arrive before either the
-        reservation or the bytes.
+        When the bytes have not arrived yet and *wait_seconds* is positive, wait
+        for a :meth:`put` to complete them. *wait_seconds* bounds the time with
+        nothing happening, not the whole wait: each part of the bytes that
+        arrives (:meth:`note_progress`) starts it again, so a file that keeps
+        arriving is waited for until it is complete, and one that stops for
+        *wait_seconds* fails. The wait has no overall limit: a transfer that
+        keeps delivering, however slowly, holds the fetch until it completes
+        or :meth:`clear` ends the session. The time before the first byte
+        arrives is bounded by *wait_seconds* alone. The wait is keyed by
+        *upload_id* alone, so it also covers a slot that has not even been
+        reserved yet: the reference can arrive before either the reservation or
+        the bytes.
 
         Args:
             upload_id: The slot's id.
-            wait_seconds: Seconds to wait for the bytes when they are not yet
-                present; ``0`` (the default) fails immediately, preserving the
-                resolve-now behaviour for callers that do not want to block.
+            wait_seconds: Seconds without progress to wait for the bytes when
+                they are not yet present; ``0`` (the default) fails immediately,
+                preserving the resolve-now behaviour for callers that do not
+                want to block.
 
         Returns:
             The upload's name, mime type, and bytes — without the upload id.
 
         Raises:
-            UnknownUploadError: If no slot's bytes exist for *upload_id* within
-                the wait.
+            UnknownUploadError: If no slot's bytes exist for *upload_id* and none
+                of them arrive for *wait_seconds*, or the store is cleared while
+                the fetch waits.
         """
         slot = self._slots.get(upload_id)
         if slot is not None and slot.data is not None:
             return UploadedFile(name=slot.name, mime_type=slot.mime_type, data=slot.data)
-        if wait_seconds <= 0:
+        if not wait_seconds > 0:
             raise UnknownUploadError(upload_id)
-        try:
-            await asyncio.wait_for(self._waiter(upload_id).wait(), wait_seconds)
-        except TimeoutError:
-            raise UnknownUploadError(upload_id) from None
-        slot = self._slots.get(upload_id)
-        if slot is None or slot.data is None:
-            raise UnknownUploadError(upload_id)
-        return UploadedFile(name=slot.name, mime_type=slot.mime_type, data=slot.data)
+        epoch = self._epoch
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        while True:
+            last = max(started, self._progress_at.get(upload_id, started))
+            remaining = last + wait_seconds - loop.time()
+            if remaining <= 0:
+                raise UnknownUploadError(upload_id)
+            # The bytes, or a part of them, can arrive in the same loop step the
+            # wait times out, so a timeout only leads to a re-check of the slot
+            # and the idle time.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._activity_event(upload_id).wait(), remaining)
+            if self._epoch != epoch:
+                raise UnknownUploadError(upload_id)
+            slot = self._slots.get(upload_id)
+            if slot is not None and slot.data is not None:
+                return UploadedFile(name=slot.name, mime_type=slot.mime_type, data=slot.data)
 
     def clear(self) -> None:
         """Drop every slot, releasing the session's uploaded bytes.
 
-        Wake any fetch still waiting on an unfilled id so it re-checks, finds the
-        slot gone, and raises promptly instead of blocking to its timeout.
+        Wake any fetch still waiting on an unfilled id so it raises promptly
+        instead of blocking to its timeout.
         """
         self._slots.clear()
-        for waiter in self._filled.values():
-            waiter.set()
-        self._filled.clear()
+        self._epoch += 1
+        self._progress_at.clear()
+        activity, self._activity = self._activity, {}
+        for event in activity.values():
+            event.set()
 
-    def _waiter(self, upload_id: UploadId) -> asyncio.Event:
-        """Return the fill event for *upload_id*, creating it on first use."""
-        waiter = self._filled.get(upload_id)
-        if waiter is None:
-            waiter = asyncio.Event()
-            self._filled[upload_id] = waiter
-        return waiter
+    def _activity_event(self, upload_id: UploadId) -> asyncio.Event:
+        """Return the event the next activity on *upload_id* sets."""
+        event = self._activity.get(upload_id)
+        if event is None:
+            event = asyncio.Event()
+            self._activity[upload_id] = event
+        return event
+
+    def _signal(self, upload_id: UploadId) -> None:
+        """Wake every fetch waiting on *upload_id*; later waits get a new event."""
+        event = self._activity.pop(upload_id, None)
+        if event is not None:
+            event.set()

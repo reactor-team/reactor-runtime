@@ -245,7 +245,9 @@ class UploadRoutes:
                 raise HTTPException(
                     status_code=400, detail=f"expected {expected} bytes, got {declared}"
                 )
-            body = await _read_capped(request, expected)
+            body = await _read_capped(
+                request, expected, lambda: runner.uploads.note_progress(upload_id)
+            )
             try:
                 runner.uploads.put(upload_id, body)
             except UnknownUploadError:
@@ -257,14 +259,18 @@ class UploadRoutes:
             return Response(status_code=200)
 
 
-async def _read_capped(request: Request, limit: int) -> bytes:
+async def _read_capped(
+    request: Request, limit: int, on_part: Callable[[], None] | None = None
+) -> bytes:
     """Read the request body, aborting once it runs past *limit* bytes.
 
     Streaming the body and stopping at the slot's expected size bounds the memory
     a single upload can take: a chunked ``PUT`` that declares no length (or lies
     about it) cannot buffer an unbounded payload before the store rejects it. The
     store stays the authoritative validator of the exact byte count; this only
-    caps what is read off the wire.
+    caps what is read off the wire. *on_part*, when given, is called after each
+    part of the body is read, so a reader waiting for the bytes can tell a slow
+    transfer from a stopped one.
 
     Raises:
         HTTPException: 400 if the body exceeds *limit* bytes.
@@ -274,6 +280,8 @@ async def _read_capped(request: Request, limit: int) -> bytes:
         body.extend(chunk)
         if len(body) > limit:
             raise HTTPException(status_code=400, detail=f"expected {limit} bytes, got more")
+        if on_part is not None and chunk:
+            on_part()
     return bytes(body)
 
 

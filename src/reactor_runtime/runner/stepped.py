@@ -251,7 +251,8 @@ class StepHost:
         connections: The runner's connections, which step replies go out on.
         journal: Record a session event on the runner's journal.
         resolve_uploads: Resolve a command's upload references to files,
-            waiting up to the given seconds for each one's bytes.
+            waiting for each one's bytes until none arrive for the given
+            seconds.
         command_metrics: The runner's command instruments.
         command_label: A command name made safe to label a metric with.
         codec_for: The codec for a connection's protocol version.
@@ -494,7 +495,7 @@ class StepRequests:
     Args:
         host: What the stepped path reads from the runner that owns it.
         upload_wait: How long, in seconds, a request waits for each of its
-            uploads' bytes.
+            uploads' bytes with none of them arriving.
     """
 
     def __init__(self, host: StepHost, *, upload_wait: float) -> None:
