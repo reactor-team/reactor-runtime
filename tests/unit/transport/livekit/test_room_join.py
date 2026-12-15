@@ -4,12 +4,21 @@ import logging
 import weakref
 from typing import Any, cast
 
+import numpy as np
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from tests.unit.transport.livekit.test_livekit_router import FakeRunner as RouterRunner
 
-from reactor_runtime.core import ConnId, HealthStatus, TrackDirection, TrackKind
+from reactor_runtime.core import (
+    ConnId,
+    HealthStatus,
+    MediaBundle,
+    TrackData,
+    TrackDirection,
+    TrackInfo,
+    TrackKind,
+)
 from reactor_runtime.transport.livekit import LiveKitRouter
 from reactor_runtime.transport.livekit import room as room_module
 from reactor_runtime.transport.livekit.room import RoomSession, RoomState, _masked
@@ -21,6 +30,16 @@ _VIDEO_OUT = {
         "kind": TrackKind.VIDEO.value,
         "direction": TrackDirection.OUT.value,
         "rate": 30.0,
+    }
+}
+
+
+# An output audio track: published during the join, so a held publish holds the join.
+_AUDIO_OUT = {
+    "main_audio": {
+        "kind": TrackKind.AUDIO.value,
+        "direction": TrackDirection.OUT.value,
+        "rate": 24_000.0,
     }
 }
 
@@ -57,6 +76,7 @@ class FakeParticipant:
     def __init__(self, publish: Gate) -> None:
         self._publish = publish
         self.methods: dict[str, Any] = {}
+        self.published: list[Any] = []
 
     def register_rpc_method(self, method: str, handler: Any) -> None:
         self.methods[method] = handler
@@ -66,6 +86,7 @@ class FakeParticipant:
 
     async def publish_track(self, track: Any, options: Any) -> None:
         await self._publish.pass_through()
+        self.published.append(track)
 
 
 class FakeRoom:
@@ -78,6 +99,7 @@ class FakeRoom:
         self.local_participant = FakeParticipant(publish or Gate())
         self.remote_participants: dict[str, Any] = {}
         self.disconnects = 0
+        self.connected = True
         self.connect_options: list[Any] = []
         self.handlers: dict[str, Any] = {}
         self.stream_handlers: dict[str, Any] = {}
@@ -94,6 +116,10 @@ class FakeRoom:
 
     async def disconnect(self) -> None:
         self.disconnects += 1
+        self.connected = False
+
+    def isconnected(self) -> bool:
+        return self.connected
 
 
 class FakeControl:
@@ -338,7 +364,7 @@ def test_masking_with_no_token_still_masks_an_access_token_parameter() -> None:
 @pytest.mark.usefixtures("short_deadline")
 async def test_a_publish_that_never_completes_times_the_join_out() -> None:
     publish = Gate(open_=False)
-    room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
+    room, control = FakeRoom(publish=publish), FakeControl(_AUDIO_OUT)
     session = _session(room, control)
 
     session.start()
@@ -417,7 +443,7 @@ async def test_retiring_a_join_ends_it_with_the_session() -> None:
 @pytest.mark.usefixtures("short_deadline")
 async def test_a_timed_out_join_is_settled_only_once_its_attempt_has_left() -> None:
     publish = Gate(open_=False)
-    room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
+    room, control = FakeRoom(publish=publish), FakeControl(_AUDIO_OUT)
     session = _session(room, control)
 
     session.start()
@@ -437,7 +463,7 @@ async def test_a_timed_out_join_is_unsettled_from_its_attempt_ending_until_the_r
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     publish, leave = Gate(open_=False), Gate(open_=False)
-    room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
+    room, control = FakeRoom(publish=publish), FakeControl(_AUDIO_OUT)
 
     async def disconnect() -> None:
         await leave.pass_through()
@@ -474,7 +500,7 @@ async def test_a_join_holds_no_room_connection_once_it_has_left_the_room(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     publish = Gate(open_=False)
-    room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
+    room, control = FakeRoom(publish=publish), FakeControl(_AUDIO_OUT)
     session = _session(room, control)
     built: list[weakref.ref[Any]] = []
     publish_tracks = session._publish
@@ -883,3 +909,193 @@ async def test_settle_returns_at_once_for_a_room_connection_still_open() -> None
     await asyncio.wait_for(session.settle(), timeout=0.5)
 
     await session.leave()
+
+
+@pytest.fixture
+def fake_video_tracks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make each published video track a plain marker, so no native source is needed."""
+    monkeypatch.setattr(
+        room_module.rtc.LocalVideoTrack,
+        "create_video_track",
+        staticmethod(lambda name, source: ("video-track", name)),
+    )
+
+
+async def _until_true(check: Any, within: float = 2.0) -> None:
+    deadline = asyncio.get_running_loop().time() + within
+    while not check():
+        assert asyncio.get_running_loop().time() < deadline, "timed out waiting"
+        await asyncio.sleep(0.01)
+
+
+async def _open_room(room: FakeRoom, control: FakeControl) -> RoomSession:
+    session = _session(room, control)
+    session.start()
+    await _settle()
+    assert session.state is RoomState.OPEN
+    return session
+
+
+@pytest.mark.usefixtures("fake_video_tracks")
+async def test_a_video_track_is_published_on_request_and_the_connection_stays_open() -> None:
+    room, control = FakeRoom(), FakeControl(_VIDEO_OUT)
+    session = await _open_room(room, control)
+    # The join publishes no video track: it waits for the model's first frame.
+    assert room.local_participant.published == []
+
+    await session._publish_video("main_video", cast(Any, object()))
+
+    assert room.local_participant.published == [("video-track", "main_video")]
+    assert session.state is RoomState.OPEN
+    assert control.closed == []
+    await session.leave()
+
+
+@pytest.mark.usefixtures("fake_video_tracks")
+async def test_a_video_track_that_cannot_be_published_closes_the_room_connection() -> None:
+    publish = Gate(open_=False)
+    room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
+    session = await _open_room(room, control)
+    publish.release(RuntimeError("refused for a-token"))
+
+    await session._publish_video("main_video", cast(Any, object()))
+    assert not session.settled  # the close runs, tracked, until the room is left
+    await asyncio.wait_for(session.settle(), 2.0)
+
+    assert session.state is RoomState.CLOSED
+    assert session.reason == (
+        "the video track main_video could not be published: refused for [redacted]"
+    )
+    assert control.closed == [ConnId(4711)]
+    assert room.disconnects == 1
+    assert session.settled
+
+
+@pytest.mark.usefixtures("fake_video_tracks")
+async def test_a_video_publish_past_its_bound_closes_the_room_connection_and_runs_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(room_module, "VIDEO_PUBLISH_TIMEOUT_SECONDS", 0.05)
+    publish = Gate(open_=False)
+    room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
+    session = await _open_room(room, control)
+
+    await session._publish_video("main_video", cast(Any, object()))
+    await _until_true(lambda: room.disconnects == 1)
+
+    assert (session.state, session.reason) == (
+        RoomState.CLOSED,
+        "publishing the video track main_video timed out",
+    )
+    assert control.closed == [ConnId(4711)]
+    # Past its bound the room is left; the publish is never cancelled, and while it
+    # runs on, the room connection is unsettled and counts as leaving.
+    assert room.disconnects == 1
+    assert not publish.cancelled
+    assert not session.settled
+    assert session.leave_age() is not None
+
+    lost: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: lost.append(context))
+    publish.release(RuntimeError("the room is gone"))
+    await _settle()
+
+    assert session.settled
+    assert session.leave_age() is None
+    # The publish's late error is read, never reported as lost.
+    gc.collect()
+    assert lost == []
+
+
+@pytest.mark.usefixtures("fake_video_tracks")
+async def test_a_room_connection_closed_during_a_video_publish_leaves_once_it_ends(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    publish = Gate(open_=False)
+    room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
+    session = await _open_room(room, control)
+    publishing = asyncio.ensure_future(session._publish_video("main_video", cast(Any, object())))
+    await _settle()
+    assert publish.entered
+
+    await session.retire()
+
+    # The room's event stream answers the publish, so the room is not left under it.
+    assert control.closed == [ConnId(4711)]
+    assert room.disconnects == 0
+    assert not session.settled
+    assert session.leave_age() is not None
+
+    with caplog.at_level(logging.WARNING):
+        publish.release()
+        await publishing
+        await asyncio.wait_for(session.settle(), 2.0)
+
+    assert room.disconnects == 1
+    assert session.settled
+    assert (session.reason, control.closed) == ("the session ended", [ConnId(4711)])
+    # The session ended the room connection: the publish's end is not a failure.
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.usefixtures("fake_video_tracks")
+async def test_a_leave_put_off_for_a_publish_waits_no_longer_than_its_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(room_module, "VIDEO_PUBLISH_TIMEOUT_SECONDS", 0.05)
+    publish = Gate(open_=False)
+    room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
+    session = await _open_room(room, control)
+    publishing = asyncio.ensure_future(session._publish_video("main_video", cast(Any, object())))
+    await _settle()
+
+    await session.retire()
+    await _until_true(lambda: room.disconnects == 1)
+
+    assert not session.settled  # the publish still runs
+    publish.release()
+    await publishing
+    await _settle()
+    assert session.settled
+
+
+@pytest.mark.usefixtures("fake_video_tracks")
+async def test_a_closed_room_connection_publishes_no_video_track() -> None:
+    room, control = FakeRoom(), FakeControl(_VIDEO_OUT)
+    session = await _open_room(room, control)
+    await session.leave()
+
+    await session._publish_video("main_video", cast(Any, object()))
+
+    assert room.local_participant.published == []
+
+
+@pytest.mark.usefixtures("fake_video_tracks")
+async def test_a_room_already_lost_publishes_no_video_track() -> None:
+    room, control = FakeRoom(), FakeControl(_VIDEO_OUT)
+    session = await _open_room(room, control)
+    # The SDK has dropped the room; the close its event starts has not run yet.
+    room.connected = False
+
+    await session._publish_video("main_video", cast(Any, object()))
+
+    assert room.local_participant.published == []
+    await session.leave()
+
+
+@pytest.mark.usefixtures("fake_video_tracks")
+async def test_the_room_connection_publishes_its_video_track_on_the_models_first_frame() -> None:
+    room, control = FakeRoom(), FakeControl(_VIDEO_OUT)
+    await _open_room(room, control)
+    (connection,) = control.opened
+    try:
+        assert room.local_participant.published == []
+
+        frame = np.full((4, 4, 3), 9, np.uint8)
+        info = TrackInfo(name="main_video", kind=TrackKind.VIDEO, direction=TrackDirection.OUT)
+        connection._send_frame(MediaBundle(tracks={"main_video": TrackData(info=info, data=frame)}))
+        await _until_true(lambda: room.local_participant.published != [])
+
+        assert room.local_participant.published == [("video-track", "main_video")]
+    finally:
+        await connection.close()

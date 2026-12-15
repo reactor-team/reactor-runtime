@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import os
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
@@ -384,6 +385,40 @@ async def test_a_room_connection_joins_the_room_and_publishes_the_output(
         spectrum = np.abs(np.fft.rfft(steady.astype(np.float64)))
         peak_hz = np.fft.rfftfreq(len(steady), 1 / RATE)[int(spectrum.argmax())]
         assert abs(peak_hz - TONE_HZ) < 5
+    finally:
+        await watcher.leave()
+
+
+FIRST_FRAME_DELAY_S = 2.0
+
+
+class LateToneModel(ToneModel):
+    """The test model, slow over its first frame, as a model that loads per session is."""
+
+    def generate(self, input: Any) -> RoomOutput:
+        if self.sample == 0:
+            time.sleep(FIRST_FRAME_DELAY_S)
+        return super().generate(input)
+
+
+@pytest.mark.parametrize("runner", [(LateToneModel, SIGNALS)], indirect=True)
+async def test_a_viewer_waiting_in_the_room_sees_no_black_before_the_models_picture(
+    runner: Runner, http: httpx.AsyncClient, room_name: str
+) -> None:
+    watcher = Watcher()
+    await watcher.join(room_name)
+    try:
+        runner.start_session({})
+        conn_id = await _open(http, _token(room_name, "model"))
+        assert (await _settled(http, conn_id))["state"] == "open"
+
+        await _until(lambda: len(watcher.video) >= 5, within=FIRST_FRAME_DELAY_S + 15)
+
+        # No black placeholder while the model works on its first frame: the
+        # viewer's first picture is the model's, at the model's size.
+        assert abs(float(watcher.video[0].mean()) - GREY) < 12
+        assert watcher.video[0].shape[:2] == SIZE
+        assert all(frame.any() for frame in watcher.video)
     finally:
         await watcher.leave()
 

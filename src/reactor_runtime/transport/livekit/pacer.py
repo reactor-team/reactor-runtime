@@ -6,12 +6,14 @@ splits it into single frames, and a dedicated thread hands them to the room
 connection at the chunk's declared rate, video and audio of one frame together.
 
 It differs from the WebRTC pacer where a room differs from a peer. A room's
-tracks are published at the join, before the model has rendered anything, and
-a subscriber shows nothing until the first frame, so no black frame is sent
-at the start: the first frame in the room is the model's. A subscriber keeps
-the last frame it decoded through a gap, so nothing is repeated to fill one.
-A plain flush still cuts to one black frame, which is what a flush means to
-the model; a held flush sends nothing, so the last frame stays on screen.
+video track is published on the model's first frame for it
+(:class:`~reactor_runtime.transport.livekit.connection.RoomConnection`), so
+no black frame is sent at the start: the first picture in the room is the
+model's. A subscriber keeps the last frame it decoded through a gap, so
+nothing is repeated to fill one. A plain flush cuts to one black frame on each
+video track the model has sent a frame on, at that track's size, which is what
+a flush means to the model; a held flush sends nothing, so the last frame
+stays on screen.
 
 Three stages::
 
@@ -46,8 +48,7 @@ class RoomPacer:
     sent.
 
     Args:
-        video_tracks: The output video tracks, used for the black frame a
-            plain flush sends.
+        video_tracks: The output video tracks the pacer carries.
         on_frame: The sink each single-frame bundle is handed to.
         queue_depth: How many frames may sit queued between the model and the
             room, never applied below one chunk, so a model that batches
@@ -81,7 +82,8 @@ class RoomPacer:
         self._closed = False
         # Set by a plain flush, cleared when the next tick sends the black frame.
         self._black_pending = False
-        self._frame_dims: tuple[int, int, int] | None = None
+        # The last frame's track and size, for each video track a frame was sent on.
+        self._frame_dims: dict[str, tuple[TrackInfo, tuple[int, int, int]]] = {}
         self._dropped_frames = 0
 
     @property
@@ -229,13 +231,13 @@ class RoomPacer:
                 self._black_pending = False
             self._room.notify_all()
         if item is not None:
-            video = item.get_tracks_by_kind(TrackKind.VIDEO)
-            if video and video[0].data.ndim == 3:
-                shape = video[0].data.shape
-                self._frame_dims = (shape[0], shape[1], shape[2])
+            for name, data in item.tracks.items():
+                if data.info.kind is TrackKind.VIDEO and data.data.ndim == 3:
+                    shape = data.data.shape
+                    self._frame_dims[name] = (data.info, (shape[0], shape[1], shape[2]))
             self._dispatch(item)
-        elif black and self._frame_dims is not None:
-            self._dispatch(self._black_bundle(self._frame_dims))
+        elif black and self._frame_dims:
+            self._dispatch(self._black_bundle())
 
     def _dispatch(self, bundle: MediaBundle) -> None:
         """Hand one frame to the sink, isolating its failure from the loop."""
@@ -244,10 +246,11 @@ class RoomPacer:
         except Exception:
             logger.exception("Room pacer frame sink raised; continuing")
 
-    def _black_bundle(self, dims: tuple[int, int, int]) -> MediaBundle:
-        black = np.zeros(dims, dtype=np.uint8)
+    def _black_bundle(self) -> MediaBundle:
+        """One black frame on each video track a frame was sent on, at its last frame's size."""
         return MediaBundle(
             tracks={
-                name: TrackData(info=info, data=black) for name, info in self._video_tracks.items()
+                name: TrackData(info=info, data=np.zeros(dims, dtype=np.uint8))
+                for name, (info, dims) in self._frame_dims.items()
             }
         )

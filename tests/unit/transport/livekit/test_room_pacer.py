@@ -98,6 +98,23 @@ def test_a_plain_flush_cuts_to_one_black_frame_at_the_last_size() -> None:
     assert black["main_video"].data.shape == (4, 4, 3)
 
 
+def test_a_plain_flush_sends_black_only_on_tracks_with_a_frame_each_at_its_size() -> None:
+    other = TrackInfo(name="side_video", kind=TrackKind.VIDEO, direction=TrackDirection.OUT)
+    sink = Sink()
+    pacer = RoomPacer({"main_video": VIDEO, "side_video": other}, sink)
+    pacer.submit(av_chunk([9]))
+    pacer._emit_one_tick()
+
+    pacer.flush()
+    pacer._emit_one_tick()
+
+    # A track the model has not sent a frame on is not published yet: a black
+    # frame would be its first, and would publish it.
+    black = sink.seen[1].tracks
+    assert set(black) == {"main_video"}
+    assert black["main_video"].data.shape == (4, 4, 3)
+
+
 def test_a_hold_flush_drops_the_queue_and_sends_nothing() -> None:
     pacer, sink = make_pacer()
     pacer.submit(av_chunk([5, 5, 5]))
