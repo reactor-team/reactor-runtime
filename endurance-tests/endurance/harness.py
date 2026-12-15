@@ -3,8 +3,8 @@
 The runtime runs from source in its own process, started by ``launcher.py``,
 and every resource reading is of that process, never of pytest's. The client
 is a ``reactor_webrtc`` peer driven from here: it does the runtime's HTTP
-signaling and the v1 protobuf control messages itself (:class:`V1Client`), so
-no client SDK is involved.
+signaling and the v1 protobuf control messages itself (:class:`BareClient` and
+its subclasses), so no client SDK is involved.
 """
 
 from __future__ import annotations
@@ -264,8 +264,9 @@ class BareClient:
 
     Sends a synthetic webcam, receives ``main_video`` and ``main_audio``, and
     closes by dropping its peer connection, which is how a ``reactor_webrtc``
-    peer is closed. It opens the wire and sends nothing on its channels: a
-    subclass speaks the control protocol over them.
+    peer is closed. On the control channel it only publishes the webcam and
+    resumes both outputs, and waits on no reply: a subclass that exercises more
+    of the protocol overrides :meth:`_start_wire`.
     """
 
     # The requests a cycle sent that were refused or never answered; ``None``
@@ -473,10 +474,26 @@ class BareClient:
         """Read the runtime's answer before it is applied; a bare client checks nothing."""
 
     def _start_wire(self, control: Any, data: Any) -> None:
-        """Start the control protocol on the open channels; the bare client sends nothing."""
+        """Publish the webcam and resume both output tracks, waiting on no reply."""
+        if self.sends_webcam:
+            control.send(
+                control_pb2.ControlClientMessage(
+                    request_id="publish-webcam",
+                    kind=_REQUEST,
+                    publish_track=track_pb2.PublishTrack(name="webcam"),
+                ).SerializeToString(),
+                binary=True,
+            )
+        for name in ("main_video", "main_audio"):
+            control.send(
+                control_pb2.ControlClientMessage(
+                    kind=_NOTIFICATION, resume_track=track_pb2.ResumeTrack(name=name)
+                ).SerializeToString(),
+                binary=True,
+            )
 
     def _on_tick(self) -> None:
-        """Run once per webcam frame sent; the bare client sends nothing."""
+        """Run once per webcam frame sent; the bare client sends nothing more."""
 
     async def _settle(self) -> None:
         """Wait, before closing, for what the client is owed; the bare client is owed nothing."""
