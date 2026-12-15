@@ -2,8 +2,9 @@
 
 The model half and the application half meet on three frozen dataclasses:
 :class:`AvatarInput` (one ``generate()`` call), :class:`AvatarOutput` (what it
-rendered), and :class:`AvatarInterrupt` (the call an interrupt cut). All three
-pickle, so they cross to a model server as they are.
+rendered), and :class:`AvatarInterrupt` (an interrupt that cut a reply, with
+the call rendering its speech, if any). All three pickle, so they cross to a
+model server as they are.
 
 The clients see the tracks, :class:`AvatarControls` and the messages defined
 here: speech in on ``agent_audio``, the face and the same speech out on
@@ -156,10 +157,12 @@ class AvatarOutput:
             it. The class keeps each call's speech until its frames come back,
             so its playback reports, interrupts and ``avatar_state`` follow
             the speech the frames show. An empty array returns no frames yet,
-            as on a pipeline's first call. A call whose speech an interrupt
-            cut is dropped when its frames come back; one the model stopped
-            early may return no frames and no ``audio``, while earlier calls
-            are still due. In a stepped session,
+            as on a pipeline's first call. When the frames of a call whose
+            speech an interrupt cut come back, they are dropped, played
+            silent or played with their speech, as the flushes of
+            ``ReactorAvatarApp.on_interrupt`` decided; a call the model
+            stopped early may return no frames and no ``audio``, while
+            earlier calls are still due. In a stepped session,
             the class adds silent calls after the clip until every frame of
             the clip is back, at most :data:`MAX_DELAY_CALLS`. Anything else
             sends ``avatar_failed``.

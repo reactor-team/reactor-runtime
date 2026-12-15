@@ -216,16 +216,20 @@ class ReactorAvatarApp(ReactorApp):
 
         - ``self.output.flush(hold=True)``, the default: they are dropped and
           the frame on screen holds until the next call's frames land.
-        - ``self.output.flush(hold=True, tracks=["main_audio"])``: the sound
-          stops at once and the picture plays them out silent, so a model whose
-          frames continue from the last one it rendered shows no jump.
+        - ``self.output.flush(tracks=["main_audio"])``: the sound stops at
+          once and the picture plays them out silent, so a model whose frames
+          continue from the last one it rendered shows no jump; the next
+          reply plays after them.
         - no flush: they play out with their speech, so the face finishes the
           words it was already saying, and the next reply plays after them.
-          That reply's ``playback_finished`` then waits until they have landed,
-          and reports the speech they showed.
+          The cut reply's ``playback_finished`` then waits until they have
+          played, and reports the speech they showed; the reports of the
+          replies after it wait with it.
 
         Only the flushes made inside this call count, and a flush of the
-        picture flushes the sound with it. A model that can stop a render
+        picture flushes the sound with it. An interrupt that lands while the
+        frames of an earlier one still play out with their speech cuts them
+        too, as its flushes say. A model that can stop a render
         early does so here, for the call :attr:`AvatarInterrupt.call` names,
         and calls ``super().on_interrupt(interrupt)`` to keep the default
         flush; the result of a call whose frames are dropped is dropped

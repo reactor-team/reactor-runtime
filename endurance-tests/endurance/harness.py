@@ -543,6 +543,11 @@ _STREAM_PUSH_SAMPLES = 480
 # The samples of 24 kHz speech in each push of a reply an avatar client sends.
 _AVATAR_PUSH_SAMPLES = 2_400
 
+# How long after pushing a reply the avatar client cuts it: the fake avatar
+# renders at once and plays 0.4 s chunks, so its first frames are playing and
+# the rest of the reply is queued or rendering.
+_AVATAR_CLEAR_AFTER_S = 0.25
+
 
 class V1Client(BareClient):
     """A :class:`BareClient` that speaks the v1 protobuf protocol, as current SDKs do.
@@ -816,18 +821,26 @@ class AvatarClient(V1Client):
     """A :class:`V1Client` for a talking avatar: it publishes nothing and speaks in streams.
 
     Once a second it pings, sends client stats, and pushes a short reply as a
-    stream to ``agent_audio``. Every third reply it cuts with ``clear_buffer``,
-    a request that must be answered, and leaves that reply's stream open: the
-    runtime ends it when the client leaves.
+    stream to ``agent_audio``. Every third reply is longer, and it cuts that
+    one with ``clear_buffer`` a moment after pushing it, once its first frames
+    are playing and its later ones are still queued or rendering, a request
+    that must be answered; it leaves that reply's stream open: the runtime
+    ends it when the client leaves.
     """
 
     sends_webcam = False
+
+    # The interrupt still to send, with when it is due.
+    _clear_due: tuple[float, str] | None = None
 
     async def _push_frame(self, frame: tuple[bytes, int, int]) -> None:
         await asyncio.sleep(1 / _FPS)
 
     def _on_tick(self) -> None:
         now = time.monotonic()
+        if self._clear_due is not None and now >= self._clear_due[0]:
+            self._clear(self._clear_due[1])
+            self._clear_due = None
         if now < self._next_tick:
             return
         self._next_tick = now + _V1_INTERVAL_S
@@ -839,23 +852,27 @@ class AvatarClient(V1Client):
         self._send_control(
             control_pb2.ControlClientMessage(kind=_NOTIFICATION, client_stats=self._client_stats(n))
         )
-        interrupted = n % 3 == 2
-        self._say(f"reply-{n}", end=not interrupted)
-        if interrupted:
-            request_id = f"clear-{n}"
-            with self._lock:
-                self._pending[request_id] = ("clear_buffer", frozenset({None}))
-            self._data.send(
-                data_pb2.DataClientMessage(
-                    request_id=request_id,
-                    kind=_REQUEST,
-                    command=model_pb2.Command(type="clear_buffer", data=struct_pb2.Struct()),
-                ).SerializeToString(),
-                binary=True,
-            )
+        if n % 3 == 2:
+            self._say(f"reply-{n}", end=False, pushes=12)
+            self._clear_due = (now + _AVATAR_CLEAR_AFTER_S, f"clear-{n}")
+        else:
+            self._say(f"reply-{n}", end=True)
 
-    def _say(self, stream_id: str, *, end: bool) -> None:
-        """Push 0.4 s of 24 kHz speech to ``agent_audio`` as one stream, in four pushes."""
+    def _clear(self, request_id: str) -> None:
+        """Send ``clear_buffer``, a request that must be answered."""
+        with self._lock:
+            self._pending[request_id] = ("clear_buffer", frozenset({None}))
+        self._data.send(
+            data_pb2.DataClientMessage(
+                request_id=request_id,
+                kind=_REQUEST,
+                command=model_pb2.Command(type="clear_buffer", data=struct_pb2.Struct()),
+            ).SerializeToString(),
+            binary=True,
+        )
+
+    def _say(self, stream_id: str, *, end: bool, pushes: int = 4) -> None:
+        """Push *pushes* tenths of a second of 24 kHz speech to ``agent_audio`` as one stream."""
         piece = np.full(_AVATAR_PUSH_SAMPLES, 2_000, dtype="<i2").tobytes()
         frame = step_pb2.Frame(
             encoding=step_pb2.FRAME_ENCODING_RAW,
@@ -863,13 +880,13 @@ class AvatarClient(V1Client):
             shape=[1, _AVATAR_PUSH_SAMPLES],
             data=piece,
         )
-        for index in range(4):
+        for index in range(pushes):
             entry = step_pb2.TrackFrames(
                 track="agent_audio",
                 frames=[frame],
                 rate=24_000,
                 stream_id=stream_id,
-                stream_end=end and index == 3,
+                stream_end=end and index == pushes - 1,
             )
             self._data.send(
                 data_pb2.DataClientMessage(

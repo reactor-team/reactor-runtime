@@ -140,14 +140,15 @@ class _Session:
     shown: deque[_Shown] = field(default_factory=deque)
     on_screen: tuple[str, dict[str, Any]] | None = None
     warned_unstreamed: bool = False
-    # Replies an interrupt cut whose rendered frames still land, because the
+    # Replies an interrupt cut whose rendered frames still play, because the
     # model's on_interrupt() kept the picture; and of those, the ones whose
-    # sound it flushed, which land silent.
+    # sound it flushed, which play silent.
     tails: list[Reply] = field(default_factory=list)
     silent_tails: list[Reply] = field(default_factory=list)
-    # The playback_finished reports of an interrupt, in reply order, held until
-    # the cut replies' rendered frames with their speech have landed. A
-    # position of None is such a reply's: the speech its frames showed.
+    # The playback_finished reports of the replies interrupts cut, in reply
+    # order. A position of None is a reply whose frames play out with their
+    # speech: it is reported, with the speech they showed, once they have
+    # played, and the reports after it wait with it.
     held_reports: list[tuple[Reply, float | None]] = field(default_factory=list)
 
 
@@ -485,25 +486,28 @@ class _AvatarLoop:
             StepCompleted(output=out, elapsed=call.elapsed)
         )
         self.app._report_step(report, s.number, files=files)
-        if tail:
-            if s.held_reports:
-                await self._send_all(self._release_reports(s))
-            _forget_landed(s)
 
-    def _release_reports(self, s: _Session) -> list[ModelMessage]:
-        """The held reports of an interrupt, once every cut reply's frames have landed."""
-        if any(reply.rendering for reply, position in s.held_reports if position is None):
-            return []
-        held, s.held_reports = s.held_reports, []
-        return [
-            PlaybackFinished(
-                playback_position=round(
-                    sum(b.seconds for b in reply.blocks) if position is None else position, 3
-                ),
-                interrupted=True,
+    def _release_reports(self, s: _Session, now: float) -> list[ModelMessage]:
+        """The held reports the clock has reached, in reply order.
+
+        A reply whose frames play out with their speech is reported once all
+        of them have landed and played, after its ``playback_started``, with
+        the speech they showed.
+        """
+        released: list[ModelMessage] = []
+        while s.held_reports:
+            reply, position = s.held_reports[0]
+            if position is None:
+                end = max((b.start + b.seconds for b in reply.blocks), default=now)
+                if reply.rendering or now < end or not reply.started_reported:
+                    break
+                position = sum(b.seconds for b in reply.blocks)
+            s.held_reports.pop(0)
+            released.append(
+                PlaybackFinished(playback_position=round(position, 3), interrupted=True)
             )
-            for reply, position in held
-        ]
+        _forget_landed(s)
+        return released
 
     async def _fail(self, s: _Session, reason: str, error: BaseException | None = None) -> None:
         """Stop rendering for the session and tell its clients why; the runtime stays up."""
@@ -563,12 +567,14 @@ class _AvatarLoop:
         it.
 
         What happens to the frames already rendered of the replies that have
-        started playing is the model's: :meth:`ReactorAvatarApp.on_interrupt`
+        frames in playout is the model's: :meth:`ReactorAvatarApp.on_interrupt`
         runs, and the class follows what it flushed. A flush of the picture
         drops them, and the frame on screen holds. A flush of the sound alone
         plays them out silent. No flush plays them out with their speech; those
-        replies then report the speech the frames showed once they have landed,
-        and the reports after them wait with them.
+        replies then report the speech the frames showed once they have
+        played, and the reports after them wait with them. A later interrupt
+        applies its flush to them too: frames still playing out with their
+        speech are what it cuts.
         """
         s = self.session
         if s is None or s.stepped:
@@ -577,12 +583,15 @@ class _AvatarLoop:
         self._drain(s, now)
         natural = self._due(s, now)
         active = s.replies.active()
-        playing = next((r for r in active if r.blocks), active[0] if active else None)
-        rendering = s.rendering
-        speech_rendering = rendering is not None and rendering.reply is not None
-        if playing is None and not speech_rendering:
+        speaking = [r for r in s.tails if not _holds(s.silent_tails, r)]
+        if not active and not speaking:
             await self._send_all(natural)
             return
+        rendering = s.rendering
+        cuts = rendering is not None and (
+            _holds(active, rendering.reply) or _holds(speaking, rendering.reply)
+        )
+        call = rendering.input.call if rendering is not None and cuts else None
         for reply in s.replies:
             if not reply.finished_reported:
                 reply.cleared = True
@@ -590,34 +599,35 @@ class _AvatarLoop:
         for reply in active:
             reply.finished_reported = True
         self.epoch += 1
-        call = rendering.input.call if rendering is not None and speech_rendering else None
         video, audio = self._model_interrupt(AvatarInterrupt(call=call))
-        # The replies whose frames already went to playout keep them when the
-        # model kept the picture.
-        tails = [] if video else [r for r in active if r.blocks]
+        # The replies with frames in playout keep them when the model kept the picture.
+        kept = [] if video else [r for r in active if r.blocks]
+        if video or audio:
+            # Their speech stops now, earlier interrupts' tails included.
+            for reply in [*active, *s.tails]:
+                reply.stop_at(now)
+            s.held_reports = [
+                (reply, reply.position(now) if position is None else position)
+                for reply, position in s.held_reports
+            ]
         if video:
             if not audio:
                 # A face's speech cannot outlive its picture.
-                self.app.output.flush(hold=True, tracks=[_AUDIO_TRACK])
+                self.app.output.flush(tracks=[_AUDIO_TRACK])
+            s.tails, s.silent_tails = [], []
             s.planner.interrupted(now)
             while s.shown and s.shown[-1].start > now:
                 s.shown.pop()
         elif audio:
-            for reply in tails:
-                reply.stop_at(now)
+            s.silent_tails.extend(r for r in [*kept, *speaking] if not _holds(s.silent_tails, r))
             s.planner.interrupted(now, keep_video=True)
-            s.silent_tails.extend(tails)
-        s.tails.extend(tails)
-        self._wake()
-        # A reply whose frames play out with their speech reports the speech they
-        # show, known once they have landed: a call may return fewer frames than
-        # its speech fills, and the rest of that speech never plays.
-        speaking = tails if not audio else []
+        s.tails.extend(kept)
         s.held_reports.extend(
-            (reply, None if _holds(speaking, reply) else reply.position(now)) for reply in active
+            (reply, None if not audio and _holds(kept, reply) else reply.position(now))
+            for reply in active
         )
-        await self._send_all([*natural, *self._release_reports(s)])
-        _forget_landed(s)
+        self._wake()
+        await self._send_all([*natural, *self._release_reports(s, now)])
 
     def _model_interrupt(self, interrupt: AvatarInterrupt) -> tuple[bool, bool]:
         """Run the model's ``on_interrupt()``; whether it flushed the picture, and the sound.
@@ -649,13 +659,22 @@ class _AvatarLoop:
 
     def _due(self, s: _Session, now: float) -> list[ModelMessage]:
         """The reports and the state change the clock has passed, marked sent."""
-        due: list[ModelMessage] = []
+        # The held reports go first: a cut reply ends before the next one starts.
+        due: list[ModelMessage] = self._release_reports(s, now)
+        # Cut replies whose frames play out with their speech start playing
+        # like any other; their end is a held report.
+        speaking = [r for r in s.tails if not _holds(s.silent_tails, r)]
         for reply in s.replies:
-            if reply.cleared or reply.finished_reported or not reply.blocks:
+            if not reply.blocks:
+                continue
+            tail = _holds(speaking, reply)
+            if (reply.cleared or reply.finished_reported) and not tail:
                 continue
             if not reply.started_reported and now >= reply.blocks[0].start:
                 reply.started_reported = True
                 due.append(PlaybackStarted())
+            if tail:
+                continue
             finish = reply.finish_at()
             if finish is not None and now >= finish:
                 reply.finished_reported = True

@@ -37,6 +37,6 @@ class Talker(ReactorAvatarApp):
     def on_interrupt(self, interrupt: AvatarInterrupt) -> None:
         """Flush what ``ENDURANCE_AVATAR_FLUSH`` names, so each way an interrupt ends is churned."""
         if FLUSH == "audio":
-            self.output.flush(hold=True, tracks=["main_audio"])
+            self.output.flush(tracks=["main_audio"])
         elif FLUSH != "none":
             super().on_interrupt(interrupt)

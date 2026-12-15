@@ -146,15 +146,17 @@ class Talker(ReactorAvatarApp):
     # and the frame on screen holds until the next call's frames land.
 
     def on_interrupt(self, interrupt: AvatarInterrupt) -> None:
-        # The sound stops at once; the picture plays the frames out silent.
-        self.output.flush(hold=True, tracks=["main_audio"])
+        # The sound stops at once; the picture plays the frames out silent,
+        # and the next reply plays after them.
+        self.output.flush(tracks=["main_audio"])
 ```
 
 - No flush at all plays the frames out with their speech: the face finishes
   the words it was saying, the next reply plays after them, and the cut
-  reply's `playback_finished` waits until they land and reports the speech
-  they showed. That keeps the voice going after `clear_buffer`, so check the
-  protocol the avatar serves allows it.
+  reply's `playback_finished` waits until they have played and reports the
+  speech they showed. That keeps the voice going after `clear_buffer`, so
+  check the protocol the avatar serves allows it. A later interrupt cuts
+  those frames as its own flushes say.
 - A flush of `main_video` flushes `main_audio` with it.
 - A model whose frames continue from the last one it rendered shows the
   default as a jump; one of the other two avoids it.

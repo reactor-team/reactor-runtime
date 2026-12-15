@@ -256,3 +256,15 @@ def test_an_interrupt_cuts_the_clock() -> None:
 
     assert planner.playout.lead(0.2) == 0.0
     assert kind(planner.next(Replies(), 0.2)) == "silent"
+
+
+def test_video_kept_at_an_interrupt_stays_queued_and_the_next_reply_queues_behind_it() -> None:
+    planner = Planner(PACING, now=0.0)
+    planner.place(0.0, 10, speech=True, opens_reply=True)
+
+    planner.interrupted(0.2, keep_video=True)
+
+    assert planner.playout.lead(0.2) == pytest.approx(0.2)
+    start, cut = planner.place(0.25, 10, speech=True, opens_reply=True)
+    assert not cut
+    assert start == pytest.approx(0.4)

@@ -24,8 +24,9 @@ from endurance.report import DEFAULT_OUTPUT_DIR
 DESCRIPTION = (
     "Each cycle starts a session of a fake talking avatar under a fresh id. A v1 client "
     "that publishes nothing joins, receives the avatar's frames until 60 come back, and "
-    "once a second pushes a short reply as a stream to agent_audio, cutting every third "
-    "with clear_buffer and leaving that stream open. The avatar's on_interrupt() flushes "
+    "once a second pushes a short reply as a stream to agent_audio; every third is longer "
+    "and is cut with clear_buffer while its first frames play, leaving that stream open. "
+    "The avatar's on_interrupt() flushes "
     "{flush}. The session is then stopped, and the runtime is read once it is ready "
     "again: the avatar must hold no reply, call or interrupted reply."
 )
