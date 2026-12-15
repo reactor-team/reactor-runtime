@@ -3,8 +3,18 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
-from reactor_runtime.apps.avatar.planner import IDLE_MARGIN_S, Pacing, Plan, Planner, Playout
+from reactor_runtime.apps.avatar.planner import (
+    IDLE_MARGIN_S,
+    RENDER_WINDOW,
+    RENDER_WINDOW_MIN,
+    SPEECH_MARGIN_FLOOR_S,
+    Pacing,
+    Plan,
+    Planner,
+    Playout,
+)
 from reactor_runtime.apps.avatar.utterances import Replies
 
 PACING = Pacing(fps=25, chunk_frames=10)
@@ -61,7 +71,7 @@ def test_the_end_of_a_reply_is_rendered_even_short_of_a_chunk() -> None:
     assert plan.kind == "speech"
 
 
-def test_speech_starts_once_the_queued_video_drops_to_a_render_time_and_a_chunk() -> None:
+def test_speech_starts_at_a_render_time_and_a_chunk_until_render_times_are_known() -> None:
     planner = Planner(PACING, now=0.0)
     planner.rendered(planner.render_s)
     planner.playout.schedule(0.0, 2.0)
@@ -83,8 +93,52 @@ def test_a_slower_model_starts_its_speech_earlier() -> None:
     for planner in (fast, slow):
         planner.playout.schedule(0.0, 1.0)
 
-    assert fast.next(replies, 0.4) is None
-    assert kind(slow.next(replies, 0.4)) == "speech"
+    assert fast.next(replies, 0.6) is None
+    assert kind(slow.next(replies, 0.6)) == "speech"
+
+
+def test_the_speech_margin_is_one_chunk_until_enough_calls_are_timed() -> None:
+    planner = Planner(PACING, now=0.0)
+
+    for _ in range(RENDER_WINDOW_MIN - 1):
+        planner.rendered(0.1)
+        assert planner.speech_margin == PACING.chunk_seconds
+
+    planner.rendered(0.1)
+    assert planner.speech_margin < PACING.chunk_seconds
+
+
+def test_steady_render_times_keep_only_the_floor_queued() -> None:
+    planner = Planner(PACING, now=0.0)
+    for _ in range(RENDER_WINDOW):
+        planner.rendered(0.1)
+    planner.render_s = 0.1
+    planner.playout.schedule(0.0, 2.0)
+    replies = Replies()
+    replies.receive("r", speech(PACING.chunk_samples))
+    due = 2.0 - (0.1 + SPEECH_MARGIN_FLOOR_S)
+
+    assert planner.speech_margin == pytest.approx(SPEECH_MARGIN_FLOOR_S)
+    assert planner.next(replies, due - 0.01) is None
+    assert kind(planner.next(replies, due + 0.01)) == "speech"
+
+
+def test_render_times_that_vary_keep_their_spread_queued() -> None:
+    planner = Planner(PACING, now=0.0)
+    for elapsed in [0.1] * (RENDER_WINDOW - 2) + [0.2, 0.2]:
+        planner.rendered(elapsed)
+    planner.render_s = 0.1
+
+    assert planner.speech_margin == pytest.approx(SPEECH_MARGIN_FLOOR_S + 0.1)
+
+
+def test_the_speech_margin_never_exceeds_one_chunk() -> None:
+    planner = Planner(PACING, now=0.0)
+    for elapsed in [0.05] * (RENDER_WINDOW - 2) + [1.0, 1.0]:
+        planner.rendered(elapsed)
+    planner.render_s = 0.05
+
+    assert planner.speech_margin == PACING.chunk_seconds
 
 
 def test_a_silent_call_waits_until_the_queued_video_runs_low() -> None:
