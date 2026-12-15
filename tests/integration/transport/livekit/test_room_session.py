@@ -55,6 +55,7 @@ from reactor_runtime.transport.livekit.participant import (
     DATA_TOPIC,
     MAX_PACKET_BYTES,
 )
+from reactor_runtime.transport.livekit.room import JOIN_TIMEOUT_SECONDS
 from reactor_wire.v1 import data_pb2, model_pb2
 
 LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "")
@@ -273,9 +274,14 @@ async def _open(http: httpx.AsyncClient, token: str) -> int:
 
 
 async def _settled(http: httpx.AsyncClient, conn_id: int) -> dict[str, Any]:
-    """Poll a room connection until its join has ended, and return its status."""
+    """Poll a room connection until its join has ended, and return its status.
+
+    Polls past the runtime's own join deadline, so a slow join ends as the
+    runtime reports it. A process's first join also sets up the LiveKit SDK,
+    which takes seconds on a host with GPUs.
+    """
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 15.0
+    deadline = loop.time() + JOIN_TIMEOUT_SECONDS + 5.0
     while True:
         response = await http.get(f"{_CONNECTIONS}/{conn_id}")
         if response.status_code == 200:
@@ -556,7 +562,7 @@ async def test_the_room_closing_closes_the_room_connection_and_keeps_the_session
 ) -> None:
     runner.start_session({})
     conn_id = await _open(http, _token(room_name, "model"))
-    await _settled(http, conn_id)
+    assert (await _settled(http, conn_id))["state"] == "open"
 
     http_url = LIVEKIT_URL.replace("ws://", "http://").replace("wss://", "https://")
     service = api.LiveKitAPI(http_url, API_KEY, API_SECRET)
