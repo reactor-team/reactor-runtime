@@ -92,6 +92,38 @@ async def test_the_first_call_renders_before_any_client_connects() -> None:
         await harness.stop()
 
 
+async def test_the_preroll_call_excludes_client_wait_and_does_not_pace_the_planner() -> None:
+    from reactor_runtime.core.model import SessionStarted
+
+    harness = Harness(Face())
+    hold = threading.Event()
+    try:
+        harness.tasks = [
+            asyncio.create_task(harness.app._inbound_loop()),
+            asyncio.create_task(harness.app.run()),
+        ]
+        harness.post(SessionStarted("s", stepped=False, starting_input=False))
+        await harness.until(lambda: len(harness.app.inputs) == 1)
+        session = harness.app._avatar.session
+        assert session is not None
+        assert session.preroll is not None
+        await harness.until(session.preroll[1].done)
+        initial_render_s = session.planner.render_s
+
+        # Hold the next call so only the preroll call lands before the checks.
+        harness.app.hold = hold
+        await asyncio.sleep(0.2)
+        harness.connect()
+        await harness.until(lambda: bool(harness.reports))
+
+        assert session.planner.render_s == pytest.approx(initial_render_s)
+        assert harness.reports[0].elapsed is not None
+        assert harness.reports[0].elapsed < 0.1
+    finally:
+        hold.set()
+        await harness.stop()
+
+
 async def test_a_reply_plays_with_its_speech_and_is_reported_once(face: Harness[Face]) -> None:
     await face.start()
 
