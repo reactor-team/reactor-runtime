@@ -187,8 +187,8 @@ class V1Connection:
         self.id = ConnId(cid)
         self.capabilities = ConnectionCapabilities(carries_video=True)
         self.protocol_version = V1
-        self.sent: list[bytes | str] = []
-        self.control: list[bytes | str] = []
+        self.sent: list[bytes] = []
+        self.control: list[bytes] = []
         self.media: list[MediaChunk] = []
 
     max_message_size = 64 * 1024 * 1024
@@ -198,10 +198,10 @@ class V1Connection:
         self.send_message(payload)
         return True
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         self.sent.append(payload)
 
-    def send_control(self, payload: bytes | str) -> None:
+    def send_control(self, payload: bytes) -> None:
         self.control.append(payload)
 
     def send_media(self, chunk: MediaChunk) -> None:

@@ -133,18 +133,18 @@ def _codec(version: ProtocolVersion) -> Codec:
 
 
 def encoded_step(
-    payload: bytes | str, version: ProtocolVersion, channel: Channel
+    payload: bytes, version: ProtocolVersion, channel: Channel
 ) -> data_pb2.DataClientMessage | None:
     """Return the step request or push *payload* carries if one of its frames is encoded.
 
-    ``None`` for any other message. Only a v1 data-channel frame can carry a
-    step request or a push. A frame that does not parse is the runner's to
+    ``None`` for any other message. Only a data-channel frame can carry a step
+    request or a push. A frame that does not parse is the runner's to
     reject, so it is returned as ``None`` too.
 
     A push is named in the step vocabulary, as :class:`DecodedStep` and
     ``deliver_step`` name it: its frames are step input sent outside a step.
     """
-    if version is not ProtocolVersion.V1 or channel is not Channel.DATA or isinstance(payload, str):
+    if channel is not Channel.DATA:
         return None
     try:
         message = _codec(version).decode_inbound(payload, channel)
@@ -165,17 +165,12 @@ def encoded_step(
     return None
 
 
-def unpublished_track(
-    payload: bytes | str, version: ProtocolVersion, channel: Channel
-) -> str | None:
+def unpublished_track(payload: bytes, version: ProtocolVersion, channel: Channel) -> str | None:
     """Return the name of the track *payload* unpublishes, or ``None`` if it unpublishes none.
 
-    Only a v1 control frame is read: a v0 client cannot send a step request,
-    so its tracks never hold a decoder.
+    Only a control frame is read.
     """
-    if version is not ProtocolVersion.V1 or channel is not Channel.CONTROL:
-        return None
-    if isinstance(payload, str):
+    if channel is not Channel.CONTROL:
         return None
     try:
         message = _codec(version).decode_inbound(payload, channel)
@@ -780,7 +775,7 @@ def _push_frame(
     return opened, picture
 
 
-def _decode_failed(version: ProtocolVersion, track: str, reason: str) -> bytes | str:
+def _decode_failed(version: ProtocolVersion, track: str, reason: str) -> bytes:
     """Encode the notification that *track*'s pushed frames stopped decoding."""
     message = data_pb2.DataServerMessage(
         kind=common_pb2.MessageKind.MESSAGE_KIND_NOTIFICATION,
@@ -790,7 +785,7 @@ def _decode_failed(version: ProtocolVersion, track: str, reason: str) -> bytes |
     return frame
 
 
-def _refusal(version: ProtocolVersion, request_id: str, refusal: StepFrameRefusal) -> bytes | str:
+def _refusal(version: ProtocolVersion, request_id: str, refusal: StepFrameRefusal) -> bytes:
     result = step_pb2.StepResult(
         failure_code=step_pb2.STEP_FAILURE_CODE_REFUSED,
         error=refusal.reason,
@@ -833,9 +828,9 @@ class StepFrameGate:
 
     def __init__(
         self,
-        deliver: Callable[[bytes | str, ProtocolVersion, Channel], None],
+        deliver: Callable[[bytes, ProtocolVersion, Channel], None],
         deliver_step: Callable[[DecodedStep, ProtocolVersion], None],
-        reply: Callable[[bytes | str], None],
+        reply: Callable[[bytes], None],
         video_inputs: Collection[str],
     ) -> None:
         """Bind the gate to the connection's upward deliveries and its outbound send.
@@ -851,7 +846,7 @@ class StepFrameGate:
         self._deliver_step = deliver_step
         self._reply = reply
         self._video_inputs = frozenset(video_inputs)
-        self._backlog: deque[tuple[bytes | str, ProtocolVersion, Channel]] = deque()
+        self._backlog: deque[tuple[bytes, ProtocolVersion, Channel]] = deque()
         self._draining: asyncio.Task[None] | None = None
         self._decoders: dict[str, TrackDecoder] = {}
         # Tracks whose pushed frames wait for a keyframe after the client was
@@ -863,7 +858,7 @@ class StepFrameGate:
         """The number of track decoders the gate holds open."""
         return len(self._decoders)
 
-    def submit(self, payload: bytes | str, version: ProtocolVersion, channel: Channel) -> None:
+    def submit(self, payload: bytes, version: ProtocolVersion, channel: Channel) -> None:
         """Take one inbound message: deliver it now, or queue it behind a decode."""
         if self._draining is None and encoded_step(payload, version, channel) is None:
             self._pass(payload, version, channel)
@@ -881,7 +876,7 @@ class StepFrameGate:
             self._draining.cancel()
             self._draining = None
 
-    def _pass(self, payload: bytes | str, version: ProtocolVersion, channel: Channel) -> None:
+    def _pass(self, payload: bytes, version: ProtocolVersion, channel: Channel) -> None:
         """Deliver a message that carries no encoded frame, releasing any track it unpublishes."""
         name = unpublished_track(payload, version, channel)
         if name is not None:

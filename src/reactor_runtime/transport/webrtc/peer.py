@@ -153,7 +153,7 @@ from reactor_runtime.core import (
     TrackInfo,
     TrackKind,
 )
-from reactor_runtime.protocol import Channel, ProtocolVersion, sniff
+from reactor_runtime.protocol import Channel, ProtocolVersion
 from reactor_runtime.transport.step_codecs import (
     BY_SDP_NAME,
     STEP_FRAME_CODECS,
@@ -480,10 +480,9 @@ class WebRTCPeer:
     """
 
     def __init__(self) -> None:
-        # The wire codec for this connection's data channels. Seeded by the
-        # factory, then latched to whatever the first inbound frame sniffs as.
-        self.protocol_version: ProtocolVersion = ProtocolVersion.V0
-        self._protocol_sniffed = False
+        # The wire codec for this connection's data channels, set by the
+        # factory from the client's transport version.
+        self.protocol_version: ProtocolVersion = ProtocolVersion.V1
 
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -501,7 +500,7 @@ class WebRTCPeer:
         self._step_frame_encodings: dict[str, step_pb2.FrameEncoding.ValueType] = {}
 
         # Inbound callbacks the connection registers; invoked on the asyncio loop.
-        self._cb_message: Callable[[bytes | str, ProtocolVersion, Channel], None] | None = None
+        self._cb_message: Callable[[bytes, ProtocolVersion, Channel], None] | None = None
         self._cb_media: Callable[[str, InputFrame], None] | None = None
         self._cb_ping: Callable[[], None] | None = None
         self._cb_connected: Callable[[], None] | None = None
@@ -620,7 +619,7 @@ class WebRTCPeer:
         # Inbound frames that arrived before the wire counted as open, in arrival
         # order, each with the codec version and channel it came in on. Guarded
         # by ``_ready_lock`` so a frame is either held or delivered, never both.
-        self._early_frames: list[tuple[bytes | str, ProtocolVersion, Channel, float | None]] = []
+        self._early_frames: list[tuple[bytes, ProtocolVersion, Channel, float | None]] = []
 
         logger.info("WebRTCPeer initialized")
 
@@ -628,7 +627,7 @@ class WebRTCPeer:
     # Seam: inbound callback registrars
     # =========================================================================
 
-    def on_message(self, callback: Callable[[bytes | str, ProtocolVersion, Channel], None]) -> None:
+    def on_message(self, callback: Callable[[bytes, ProtocolVersion, Channel], None]) -> None:
         """Register the sink for inbound frames on either channel.
 
         A frame that arrives before the wire is open is held and delivered, in
@@ -1119,11 +1118,11 @@ class WebRTCPeer:
         def sink(data: bytes, binary: bool) -> None:
             if self._stop_event.is_set():
                 return
+            if not binary:
+                self._fire(self._refuse_text_frame, channel)
+                return
             arrived_at = time.perf_counter()
-            payload: bytes | str = bytes(data) if binary else data.decode("utf-8", "replace")
-            if not self._protocol_sniffed:
-                self.protocol_version = sniff(payload)
-                self._protocol_sniffed = True
+            payload = bytes(data)
             with self._ready_lock:
                 if not self._connected.is_set():
                     self._hold(payload, channel, arrived_at)
@@ -1132,9 +1131,24 @@ class WebRTCPeer:
 
         return sink
 
-    def _hold(
-        self, payload: bytes | str, channel: Channel, arrived_at: float | None = None
-    ) -> None:
+    def _refuse_text_frame(self, channel: Channel) -> None:
+        """Close the connection of a client that sent a text frame.
+
+        Every frame on the wire is binary protobuf, so a text frame comes from
+        a client that speaks another protocol, such as JSON. Nothing it sends
+        can be read and nothing sent to it can be understood, so the
+        connection is closed rather than left to drop its frames one by one.
+        """
+        if self._stop_event.is_set():
+            return
+        logger.warning(
+            "closing the connection: the client sent a text frame on the %s channel, "
+            "and the runtime reads binary protobuf frames only",
+            channel.value,
+        )
+        self._report_loss()
+
+    def _hold(self, payload: bytes, channel: Channel, arrived_at: float | None = None) -> None:
         """Keep a frame that arrived before the wire is open, within the bound.
 
         *arrived_at* rides with it, so the frame's ``loop_wait`` covers the
@@ -1151,7 +1165,7 @@ class WebRTCPeer:
 
     def _deliver(
         self,
-        payload: bytes | str,
+        payload: bytes,
         version: ProtocolVersion,
         channel: Channel,
         arrived_at: float | None = None,
@@ -1162,7 +1176,7 @@ class WebRTCPeer:
 
     def _message_on_loop(
         self,
-        payload: bytes | str,
+        payload: bytes,
         version: ProtocolVersion,
         channel: Channel,
         arrived_at: float | None,
@@ -1605,21 +1619,19 @@ class WebRTCPeer:
                     logger.debug("step result send failed", exc_info=True)
                 return True
 
-    def send_message(self, payload: bytes | str) -> None:
-        """Send an already-encoded frame over the data channel (text or binary)."""
+    def send_message(self, payload: bytes) -> None:
+        """Send an already-encoded frame over the data channel, as a binary frame."""
         self._send_on(self._data_channel, payload)
 
-    def send_control(self, payload: bytes | str) -> None:
-        """Send an already-encoded frame over the control channel (text or binary)."""
+    def send_control(self, payload: bytes) -> None:
+        """Send an already-encoded frame over the control channel, as a binary frame."""
         self._send_on(self._control_channel, payload)
 
-    def _send_on(self, channel: rw.DataChannel | None, payload: bytes | str) -> None:
+    def _send_on(self, channel: rw.DataChannel | None, payload: bytes) -> None:
         if self._stop_event.is_set() or channel is None:
             return
-        binary = not isinstance(payload, str)
-        data = payload if isinstance(payload, bytes) else payload.encode("utf-8")
         try:
-            channel.send(data, binary=binary)
+            channel.send(payload, binary=True)
         except (rw.DataChannelMessageTooLarge, rw.DataChannelQueueFull) as exc:
             # Refused whole, with the channel left open: larger than the
             # client accepts, or more than the channel may queue. The frame is
@@ -1631,7 +1643,7 @@ class WebRTCPeer:
             level = logging.DEBUG if key in self._refusals_warned else logging.WARNING
             self._refusals_warned.add(key)
             logger.log(
-                level, "data-channel send refused: %d bytes on %s: %s", len(data), label, exc
+                level, "data-channel send refused: %d bytes on %s: %s", len(payload), label, exc
             )
         except Exception:
             logger.debug("data-channel send failed", exc_info=True)
@@ -2033,9 +2045,8 @@ async def libwebrtc_peer_factory(
     """Negotiate *offer* into a :class:`WebRTCPeer` and its SDP answer.
 
     Threads the connection's config and the client's declared track map into the
-    peer, then drives the offer/answer exchange. *version* seeds the wire codec as
-    the pre-first-frame default; the first inbound data-channel frame is sniffed
-    and latches the codec the peer holds for its life.
+    peer, then drives the offer/answer exchange. *version* is the wire codec the
+    peer holds for its life.
     """
     logger.debug("negotiating libwebrtc peer for connection %s", conn_id)
     peer = WebRTCPeer()

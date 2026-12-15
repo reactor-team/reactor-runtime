@@ -56,7 +56,7 @@ class V1Connection:
         self.id = ConnId(cid)
         self.capabilities = ConnectionCapabilities(carries_video=False)
         self.protocol_version = V1
-        self.sent: list[bytes | str] = []
+        self.sent: list[bytes] = []
 
     max_message_size = 64 * 1024 * 1024
     message_chunking = True
@@ -65,10 +65,10 @@ class V1Connection:
         self.send_message(payload)
         return True
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         self.sent.append(payload)
 
-    def send_control(self, payload: bytes | str) -> None: ...
+    def send_control(self, payload: bytes) -> None: ...
 
     def send_media(self, chunk: MediaChunk) -> None: ...
 
@@ -648,9 +648,9 @@ async def test_a_push_from_a_replaced_wire_opens_no_stream_on_the_new_one(
 class _ControlConnection(V1Connection):
     def __init__(self, cid: int) -> None:
         super().__init__(cid)
-        self.control: list[bytes | str] = []
+        self.control: list[bytes] = []
 
-    def send_control(self, payload: bytes | str) -> None:
+    def send_control(self, payload: bytes) -> None:
         self.control.append(payload)
 
 

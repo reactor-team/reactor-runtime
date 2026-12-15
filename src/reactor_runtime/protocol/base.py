@@ -33,10 +33,8 @@ Message = ClientMessage | ServerMessage
 
 
 class ProtocolVersion(Enum):
-    """A wire format. Both encode the same ``reactor_wire.v1`` messages."""
+    """A wire format for the ``reactor_wire.v1`` messages."""
 
-    V0 = "v0"
-    """Legacy JSON spoken by shipped clients."""
     V1 = "v1"
     """Binary protobuf."""
 
@@ -78,16 +76,15 @@ class Codec(ABC):
     version: ProtocolVersion
 
     @abstractmethod
-    def encode(self, message: Message) -> tuple[Channel, bytes | str]:
+    def encode(self, message: Message) -> tuple[Channel, bytes]:
         """Encode a message into its physical channel and frame.
 
-        The channel is returned because it is version-dependent: v0 places most
-        control-plane messages on the data channel, while v1 maps each message
-        to its own channel.
+        The channel is returned because the wire version places the message:
+        v1 maps each message to its logical channel.
         """
 
     @abstractmethod
-    def decode(self, frame: bytes | str, channel: Channel, direction: Direction) -> Message:
+    def decode(self, frame: bytes, channel: Channel, direction: Direction) -> Message:
         """Decode a frame received on a physical channel travelling a direction.
 
         Raises:
@@ -95,11 +92,11 @@ class Codec(ABC):
                 version, or is malformed.
         """
 
-    def encode_outbound(self, message: ServerMessage) -> tuple[Channel, bytes | str]:
+    def encode_outbound(self, message: ServerMessage) -> tuple[Channel, bytes]:
         """Encode a runtime-to-client message (the runtime's outbound path)."""
         return self.encode(message)
 
-    def decode_inbound(self, frame: bytes | str, channel: Channel) -> ClientMessage:
+    def decode_inbound(self, frame: bytes, channel: Channel) -> ClientMessage:
         """Decode a client-to-runtime frame (the runtime's inbound path)."""
         message = self.decode(frame, channel, Direction.CLIENT)
         if isinstance(message, data_pb2.DataServerMessage | control_pb2.ControlServerMessage):
@@ -112,7 +109,7 @@ class Codec(ABC):
         data: Mapping[str, Any],
         *,
         request_id: str | None = None,
-    ) -> tuple[Channel, bytes | str]:
+    ) -> tuple[Channel, bytes]:
         """Encode a model's outbound message into a server frame.
 
         Wraps a model message — its name and already-serialised payload — into a
@@ -133,7 +130,7 @@ class Codec(ABC):
         )
         return self.encode(message)
 
-    def encode_command_ack(self, request_id: str) -> tuple[Channel, bytes | str]:
+    def encode_command_ack(self, request_id: str) -> tuple[Channel, bytes]:
         """Encode a bodyless acknowledgement that a command was processed.
 
         Correlated by *request_id* so a client's awaited command resolves once
@@ -148,7 +145,7 @@ class Codec(ABC):
 
     def encode_command_error(
         self, request_id: str, code: str, detail: str
-    ) -> tuple[Channel, bytes | str]:
+    ) -> tuple[Channel, bytes]:
         """Encode a command's failure, correlated by *request_id*.
 
         Carries a short *code* and human-readable *detail* so a client's awaited
@@ -164,7 +161,7 @@ class Codec(ABC):
 
     def encode_step_result(
         self, request_id: str, result: step_pb2.StepResult
-    ) -> tuple[Channel, bytes | str]:
+    ) -> tuple[Channel, bytes]:
         """Encode a step's result as the response to its request."""
         message = data_pb2.DataServerMessage(
             request_id=request_id,
@@ -175,7 +172,7 @@ class Codec(ABC):
 
     def encode_publish_response(
         self, request_id: str, *, granted: bool, reason: str = ""
-    ) -> tuple[Channel, bytes | str]:
+    ) -> tuple[Channel, bytes]:
         """Encode the runtime's reply to a client's publish-track request.
 
         A grant carries an empty :class:`PublishTrackResponse`; a refusal carries
@@ -201,13 +198,13 @@ class Codec(ABC):
 
     def encode_schema_response(
         self, request_id: str, openapi: Mapping[str, Any]
-    ) -> tuple[Channel, bytes | str]:
+    ) -> tuple[Channel, bytes]:
         """Encode the runtime's reply to a client's schema request.
 
         Wraps the rendered OpenAPI document in a ``ControlServerMessage`` and
         encodes it for this wire version, correlated by *request_id*. The
-        physical channel is version-dependent — v0 carries the schema on the data
-        channel, v1 on the control channel — and is returned alongside the frame.
+        physical channel the wire version places it on is returned alongside
+        the frame.
         """
         message = control_pb2.ControlServerMessage(
             request_id=request_id,
@@ -216,16 +213,13 @@ class Codec(ABC):
         )
         return self.encode(message)
 
-    def encode_clip_ready(
-        self, request_id: str, clip: Mapping[str, Any]
-    ) -> tuple[Channel, bytes | str]:
+    def encode_clip_ready(self, request_id: str, clip: Mapping[str, Any]) -> tuple[Channel, bytes]:
         """Encode the runtime's reply to a client's clip or recording request.
 
         Wraps the clip descriptor — its recording id, kind, marker range, ready
         estimate, and playlist URL — in a ``ControlServerMessage`` and encodes it
-        for this wire version, correlated by *request_id*. The physical channel is
-        version-dependent (v0 carries the reply on the data channel, v1 on the
-        control channel) and is returned alongside the frame.
+        for this wire version, correlated by *request_id*. The physical channel
+        the wire version places it on is returned alongside the frame.
         """
         message = control_pb2.ControlServerMessage(
             request_id=request_id,
@@ -242,7 +236,7 @@ class Codec(ABC):
         )
         return self.encode(message)
 
-    def encode_clip_failed(self, request_id: str, reason: str) -> tuple[Channel, bytes | str]:
+    def encode_clip_failed(self, request_id: str, reason: str) -> tuple[Channel, bytes]:
         """Encode the runtime's refusal of a clip or recording request.
 
         Carries the human-readable *reason* in a ``ControlServerMessage``,
@@ -263,7 +257,7 @@ class Codec(ABC):
         input_kind: str = "",
         command: str = "",
         categories: list[str] | None = None,
-    ) -> tuple[Channel, bytes | str]:
+    ) -> tuple[Channel, bytes]:
         """Encode a content-moderation verdict for the client.
 
         A moderation notice is runtime-authored and unsolicited, so it rides a
@@ -284,7 +278,7 @@ class Codec(ABC):
         )
         return self.encode(wire)
 
-    def encode_session_ended(self, *, reason: str) -> tuple[Channel, bytes | str]:
+    def encode_session_ended(self, *, reason: str) -> tuple[Channel, bytes]:
         """Encode the platform's session-ended notice for the client.
 
         Like a moderation verdict, the notice is unsolicited, so it rides a
@@ -302,23 +296,8 @@ class Codec(ABC):
 
 def select(version: ProtocolVersion) -> Codec:
     """Return the codec for a negotiated wire version."""
-    from reactor_runtime.protocol.v0.codec import V0Codec
     from reactor_runtime.protocol.v1.codec import V1Codec
 
-    if version is ProtocolVersion.V0:
-        return V0Codec()
-    return V1Codec()
-
-
-def sniff(frame: bytes | str) -> ProtocolVersion:
-    """Detect a frame's wire version.
-
-    A text frame, or a binary frame whose first non-space byte opens a JSON
-    document, is legacy v0; anything else is binary v1. This is the robustness
-    fallback to the authoritative transport-version negotiation.
-    """
-    if isinstance(frame, str):
-        return ProtocolVersion.V0
-    if frame.lstrip()[:1] in (b"{", b"["):
-        return ProtocolVersion.V0
-    return ProtocolVersion.V1
+    match version:
+        case ProtocolVersion.V1:
+            return V1Codec()

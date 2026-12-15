@@ -197,11 +197,11 @@ class ParticipantConnection:
         """Participants speak protocol version 1."""
         return ProtocolVersion.V1
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         """Send a data message to this participant, from any thread."""
         self._enqueue(DATA_TOPIC, payload)
 
-    def send_control(self, payload: bytes | str) -> None:
+    def send_control(self, payload: bytes) -> None:
         """Send a control message to this participant, from any thread."""
         self._enqueue(CONTROL_TOPIC, payload)
 
@@ -522,13 +522,12 @@ class ParticipantConnection:
                 self._inbound_full.clear()
             self._on_message(data, channel)
 
-    def _enqueue(self, topic: str, payload: bytes | str) -> None:
+    def _enqueue(self, topic: str, payload: bytes) -> None:
         if self._closed:
             return
-        data = payload.encode("utf-8") if isinstance(payload, str) else payload
         if self._loop.is_closed():
             return
-        self._loop.call_soon_threadsafe(self._admit, topic, data)
+        self._loop.call_soon_threadsafe(self._admit, topic, payload)
 
     def _admit(self, topic: str, data: bytes) -> None:
         """Queue a message to send, on the loop, if the outbox has room for it.

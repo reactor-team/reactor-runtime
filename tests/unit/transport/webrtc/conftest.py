@@ -23,21 +23,21 @@ class FakePeer:
 
     def __init__(self, stats: PeerStats | None = None) -> None:
         self.ice: list[IceCandidate] = []
-        self.messages: list[bytes | str] = []
-        self.control_sent: list[bytes | str] = []
+        self.messages: list[bytes] = []
+        self.control_sent: list[bytes] = []
         self.sent_media: list[MediaBundle] = []
         self.resumed: list[str] = []
         self.paused: list[str] = []
         self.flushes = 0
         self.closed = False
-        self.protocol_version = ProtocolVersion.V0
+        self.protocol_version = ProtocolVersion.V1
         self.last_config: WebRtcConfig | None = None
         self.last_tracks: TrackMap | None = None
         self.stats_fail_times = 0
         self.frame_stages = FrameStageWindow()
         self.message_stages = MessageStageWindow()
         self._stats = stats if stats is not None else PeerStats(rtt_seconds=0.1)
-        self._on_message: Callable[[bytes | str, ProtocolVersion, Channel], None] | None = None
+        self._on_message: Callable[[bytes, ProtocolVersion, Channel], None] | None = None
         self._on_media: Callable[[str, InputFrame], None] | None = None
         self._on_ping: Callable[[], None] | None = None
         self._on_connected: Callable[[], None] | None = None
@@ -57,10 +57,10 @@ class FakePeer:
         self.send_message(payload)
         return True
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         self.messages.append(payload)
 
-    def send_control(self, payload: bytes | str) -> None:
+    def send_control(self, payload: bytes) -> None:
         self.control_sent.append(payload)
 
     def send_media(self, bundle: MediaBundle) -> None:
@@ -85,7 +85,7 @@ class FakePeer:
         self.closed = True
         self.closed_with_drain = drain
 
-    def on_message(self, callback: Callable[[bytes | str, ProtocolVersion, Channel], None]) -> None:
+    def on_message(self, callback: Callable[[bytes, ProtocolVersion, Channel], None]) -> None:
         self._on_message = callback
 
     def on_media(self, callback: Callable[[str, InputFrame], None]) -> None:
@@ -114,7 +114,7 @@ class FakePeer:
         assert self._on_ping is not None
         self._on_ping()
 
-    def fire_message(self, payload: bytes | str, channel: Channel = Channel.DATA) -> None:
+    def fire_message(self, payload: bytes, channel: Channel = Channel.DATA) -> None:
         assert self._on_message is not None
         self._on_message(payload, self.protocol_version, channel)
 

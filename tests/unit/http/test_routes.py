@@ -99,7 +99,7 @@ async def test_start_session_serves_the_capabilities_descriptor(
     assert body["model"]["name"]
     assert body["server_info"]["server_version"]
     caps = body["capabilities"]
-    assert caps["protocol_version"] == "v0"
+    assert caps["protocol_version"] == "v1"
     assert {"name": "main", "kind": "video", "direction": "recvonly"} in caps["tracks"]
     # Commands are served at /schema, not carried on the descriptor.
     assert caps["commands"] == []

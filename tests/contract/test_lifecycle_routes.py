@@ -29,7 +29,7 @@ async def test_start_session_returns_the_descriptor(harness: Harness) -> None:
     assert body["state"] == "waiting"
     assert body["model"]["name"]
     capabilities = body["capabilities"]
-    assert capabilities["protocol_version"] == "v0"
+    assert capabilities["protocol_version"] == "v1"
     assert capabilities["commands"] == []
     # Track directions are client-perspective: a track the model emits is one
     # the client receives (recvonly), an input track is one it sends (sendonly),

@@ -12,7 +12,6 @@ from reactor_runtime.core import (
     TrackKind,
 )
 from reactor_runtime.protocol import Channel, ProtocolVersion
-from reactor_runtime.protocol.v0.codec import V0Codec
 from reactor_runtime.protocol.v1.codec import V1Codec
 from reactor_runtime.transport.webrtc.client_stats import (
     _decode_message_stages,
@@ -21,7 +20,7 @@ from reactor_runtime.transport.webrtc.client_stats import (
 from reactor_wire.v1 import control_pb2, platform_pb2
 
 
-def _v1_frame(stats: platform_pb2.ClientStats) -> bytes | str:
+def _v1_frame(stats: platform_pb2.ClientStats) -> bytes:
     _, frame = V1Codec().encode(control_pb2.ControlClientMessage(client_stats=stats))
     return frame
 
@@ -264,11 +263,6 @@ def test_a_frame_off_the_control_channel_is_not_a_batch() -> None:
 
 def test_an_undecodable_control_frame_is_not_a_batch() -> None:
     assert read_client_stats(b"\xff\xfe not a frame", ProtocolVersion.V1, Channel.CONTROL) is None
-
-
-def test_a_v0_control_frame_is_not_a_batch() -> None:
-    channel, ping = V0Codec().encode(control_pb2.ControlClientMessage(ping=platform_pb2.Ping()))
-    assert read_client_stats(ping, ProtocolVersion.V0, channel) is None
 
 
 def test_the_connections_message_stages_decode_in_the_order_sent() -> None:

@@ -114,7 +114,6 @@ from reactor_wire.v1 import common_pb2, control_pb2, data_pb2, model_pb2
 DATA = protocol.Channel.DATA
 CONTROL = protocol.Channel.CONTROL
 SERVER = protocol.Direction.SERVER
-V0 = protocol.ProtocolVersion.V0
 V1 = protocol.ProtocolVersion.V1
 
 
@@ -208,9 +207,9 @@ class FakeConnection:
     def __init__(self, cid: int) -> None:
         self.id = ConnId(cid)
         self.capabilities = ConnectionCapabilities(carries_video=True)
-        self.protocol_version = V0
-        self.sent: list[bytes | str] = []
-        self.control: list[bytes | str] = []
+        self.protocol_version = V1
+        self.sent: list[bytes] = []
+        self.control: list[bytes] = []
         self.closed = False
         self.media_rate: float | None = None
         self.media_depth: int | None = None
@@ -223,10 +222,10 @@ class FakeConnection:
         self.send_message(payload)
         return True
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         self.sent.append(payload)
 
-    def send_control(self, payload: bytes | str) -> None:
+    def send_control(self, payload: bytes) -> None:
         self.control.append(payload)
 
     def send_media(self, chunk: MediaChunk) -> None: ...
@@ -483,7 +482,7 @@ def test_broadcast_encodes_a_model_message_and_fans_it_out() -> None:
     runner._broadcast_message(Greeting(text="hello"))
 
     assert len(conn.sent) == 1
-    decoded = protocol.select(V0).decode(conn.sent[0], DATA, SERVER)
+    decoded = protocol.select(V1).decode(conn.sent[0], DATA, SERVER)
     assert isinstance(decoded, data_pb2.DataServerMessage)
     assert decoded.message.type == "greeting"
     assert struct_to_dict(decoded.message.data) == {"text": "hello"}
@@ -569,10 +568,19 @@ def test_addressed_send_reaches_only_the_target() -> None:
     assert len(b.sent) == 1
 
 
-def _decode_control_reply(frame: bytes | str) -> control_pb2.ControlServerMessage:
-    decoded = protocol.select(V0).decode(frame, CONTROL, SERVER)
+def _decode_control_reply(frame: bytes) -> control_pb2.ControlServerMessage:
+    decoded = protocol.select(V1).decode(frame, CONTROL, SERVER)
     assert isinstance(decoded, control_pb2.ControlServerMessage)
     return decoded
+
+
+def _control_notice(conn: FakeConnection, payload: str) -> control_pb2.ControlServerMessage | None:
+    """Return the control frame *conn* was sent that carries *payload*, or ``None``."""
+    for frame in conn.control:
+        decoded = _decode_control_reply(frame)
+        if decoded.WhichOneof("payload") == payload:
+            return decoded
+    return None
 
 
 def test_publish_request_grants_and_replies_on_the_control_channel() -> None:
@@ -611,22 +619,6 @@ async def _started_runner(monkeypatch: pytest.MonkeyPatch) -> Runner:
     return runner
 
 
-async def test_schema_request_v0_replies_on_the_data_channel(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runner = await _started_runner(monkeypatch)
-    try:
-        runner.start_session({})
-        conn = FakeConnection(1)
-        runner.connection_opened(conn)
-        runner.schema_requested(ConnId(1), "ctrl_3")
-        decoded = protocol.select(V0).decode(conn.sent[0], DATA, SERVER)
-        assert isinstance(decoded, control_pb2.ControlServerMessage)
-        assert decoded.WhichOneof("payload") == "model_schema"
-    finally:
-        await runner.stop()
-
-
 async def test_schema_request_v1_replies_on_control_correlated_by_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -634,7 +626,6 @@ async def test_schema_request_v1_replies_on_control_correlated_by_id(
     try:
         runner.start_session({})
         conn = FakeConnection(2)
-        conn.protocol_version = V1
         runner.connection_opened(conn)
         runner.schema_requested(ConnId(2), "ctrl_9")
         decoded = protocol.select(V1).decode(conn.control[0], CONTROL, SERVER)
@@ -648,7 +639,6 @@ async def test_schema_request_v1_replies_on_control_correlated_by_id(
 def test_bodyless_reply_acks_a_v1_connection() -> None:
     runner = _runner()
     conn = FakeConnection(1)
-    conn.protocol_version = V1
     runner.connection_opened(conn)
 
     runner._send_addressed(ConnId(1), None, "req-1")
@@ -664,7 +654,6 @@ def test_bodyless_reply_acks_a_v1_connection() -> None:
 def test_command_rejection_carries_its_reason_on_v1() -> None:
     runner = _runner()
     conn = FakeConnection(1)
-    conn.protocol_version = V1
     runner.connection_opened(conn)
 
     runner._reject_command(ConnId(1), "req-2", "invalid_command", "value out of range")
@@ -677,20 +666,9 @@ def test_command_rejection_carries_its_reason_on_v1() -> None:
     assert decoded.error.message == "value out of range"
 
 
-def test_bodyless_reply_is_withheld_from_a_legacy_connection() -> None:
-    runner = _runner()
-    conn = FakeConnection(1)  # v0 by default: fire-and-forget commands, no acks
-    runner.connection_opened(conn)
-
-    runner._send_addressed(ConnId(1), None, "req-1")
-
-    assert conn.sent == []
-
-
 def test_bodyless_reply_without_a_request_id_sends_nothing() -> None:
     runner = _runner()
     conn = FakeConnection(1)
-    conn.protocol_version = V1
     runner.connection_opened(conn)
 
     runner._send_addressed(ConnId(1), None, None)
@@ -701,7 +679,6 @@ def test_bodyless_reply_without_a_request_id_sends_nothing() -> None:
 def test_a_handler_failure_travels_as_an_error_on_v1() -> None:
     runner = _runner()
     conn = FakeConnection(1)
-    conn.protocol_version = V1
     runner.connection_opened(conn)
 
     runner._send_addressed(
@@ -714,18 +691,6 @@ def test_a_handler_failure_travels_as_an_error_on_v1() -> None:
     assert decoded.WhichOneof("payload") == "error"
     assert decoded.error.code == "quota_exceeded"
     assert decoded.error.message == "No credits remain."
-
-
-def test_a_handler_failure_is_withheld_from_a_legacy_connection() -> None:
-    runner = _runner()
-    conn = FakeConnection(1)  # v0 by default: fire-and-forget commands, no acks
-    runner.connection_opened(conn)
-
-    runner._send_addressed(
-        ConnId(1), CommandFailure("quota_exceeded", "No credits remain."), "req-3"
-    )
-
-    assert conn.sent == []
 
 
 async def test_a_handler_failure_is_journalled_with_its_correlation(
@@ -750,7 +715,6 @@ async def test_a_handler_failure_is_journalled_with_its_correlation(
 def test_an_uncorrelated_handler_failure_is_journalled_but_not_sent() -> None:
     runner = _runner()
     conn = FakeConnection(1)
-    conn.protocol_version = V1
     runner.connection_opened(conn)
 
     # Every command a client sends carries a request id, minted by the gateway when
@@ -860,7 +824,7 @@ def test_an_observer_that_raises_does_not_stop_the_others() -> None:
 class BrokenWire(ObservingConnection):
     """An observer whose encoded sends fail, as a wire that is not up yet does."""
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         raise RuntimeError("data path not up")
 
 
@@ -900,7 +864,7 @@ def test_a_connection_that_joins_during_a_broadcast_takes_neither_form_of_it() -
     late = ObservingConnection(2)
 
     class Slow(FakeConnection):
-        def send_message(self, payload: bytes | str) -> None:
+        def send_message(self, payload: bytes) -> None:
             # Another connection registers while this broadcast is on the wire.
             runner.connection_opened(late)
             super().send_message(payload)
@@ -2346,8 +2310,9 @@ async def test_a_session_that_reaches_its_steps_tells_its_clients(started_runner
     started_runner._record_step(_step(started_runner))
     await started_runner._drain_teardown()
 
-    frame = next(f for f in conn.sent if isinstance(f, str) and "sessionEnded" in f)
-    reason = json.loads(frame)["data"]["data"]["reason"]
+    notice = _control_notice(conn, "session_ended")
+    assert notice is not None
+    reason = notice.session_ended.reason
     assert reason == "Session ended: the requested steps are complete."
     assert len(reason) <= 64
     assert conn.closed
@@ -2755,7 +2720,7 @@ async def test_track_map_reports_declared_tracks(started_runner: Runner) -> None
     assert tracks["main"]["direction"] == "out"
 
 
-async def test_descriptor_renders_the_v0_shape(started_runner: Runner) -> None:
+async def test_descriptor_renders_the_session_shape(started_runner: Runner) -> None:
     started_runner.start_session({})
     descriptor = started_runner.descriptor()
 
@@ -2764,7 +2729,7 @@ async def test_descriptor_renders_the_v0_shape(started_runner: Runner) -> None:
     assert descriptor["server_info"]["server_version"]
     assert descriptor["selected_transport"] == {"protocol": "webrtc", "version": "1.0"}
     caps = descriptor["capabilities"]
-    assert caps["protocol_version"] == "v0"
+    assert caps["protocol_version"] == "v1"
     # The model's outbound track is reported from the client's perspective.
     assert {"name": "main", "kind": "video", "direction": "recvonly"} in caps["tracks"]
     # Commands are not carried on the descriptor; a client reads them from /schema.
@@ -2864,27 +2829,17 @@ async def test_moderated_stop_notifies_every_client_before_teardown(
     started_runner: Runner,
 ) -> None:
     started_runner.start_session({})
-    v0_conn = FakeConnection(1)
-    v1_conn = FakeConnection(2)
-    v1_conn.protocol_version = V1
-    started_runner.connection_opened(v0_conn)
-    started_runner.connection_opened(v1_conn)
+    conns = [FakeConnection(1), FakeConnection(2)]
+    for conn in conns:
+        started_runner.connection_opened(conn)
 
     started_runner.stop_session(moderated=True)
 
-    # The v0 client sees the legacy runtime-scope JSON on the data channel.
-    v0_frame = next(f for f in v0_conn.sent if isinstance(f, str) and "moderation" in f)
-    body = json.loads(v0_frame)
-    assert body["scope"] == "runtime"
-    assert body["data"]["type"] == "moderation"
-    assert body["data"]["data"]["action"] == "terminate"
-    # The v1 client sees the binary notification on the control channel.
-    raw = v1_conn.control[-1]
-    assert isinstance(raw, bytes)
-    decoded = protocol.select(V1).decode(raw, CONTROL, SERVER)
-    assert isinstance(decoded, control_pb2.ControlServerMessage)
-    assert decoded.WhichOneof("payload") == "moderation"
-    assert decoded.moderation.action == "terminate"
+    # Every client sees the notification on the control channel.
+    for conn in conns:
+        decoded = _decode_control_reply(conn.control[-1])
+        assert decoded.WhichOneof("payload") == "moderation"
+        assert decoded.moderation.action == "terminate"
 
 
 async def test_plain_stop_sends_no_moderation_notice(started_runner: Runner) -> None:
@@ -2894,42 +2849,30 @@ async def test_plain_stop_sends_no_moderation_notice(started_runner: Runner) -> 
 
     started_runner.stop_session()
 
-    assert not any(isinstance(f, str) and "moderation" in f for f in conn.sent)
+    assert _control_notice(conn, "moderation") is None
 
 
 async def test_reasoned_stop_notifies_every_client_before_teardown(
     started_runner: Runner,
 ) -> None:
     started_runner.start_session({})
-    v0_conn = FakeConnection(1)
-    v1_conn = FakeConnection(2)
-    v1_conn.protocol_version = V1
-    started_runner.connection_opened(v0_conn)
-    started_runner.connection_opened(v1_conn)
+    conns = [FakeConnection(1), FakeConnection(2)]
+    for conn in conns:
+        started_runner.connection_opened(conn)
 
     started_runner.stop_session(reason="Session ended: the model was updated.")
 
     # The notice is queued synchronously on entering CLOSING; the connections
-    # only close in the teardown task that has not run yet.
-    assert not v0_conn.closed
-    assert not v1_conn.closed
-    # The v0 client sees the legacy runtime-scope JSON on the data channel.
-    v0_frame = next(f for f in v0_conn.sent if isinstance(f, str) and "sessionEnded" in f)
-    body = json.loads(v0_frame)
-    assert body["scope"] == "runtime"
-    assert body["data"]["type"] == "sessionEnded"
-    assert body["data"]["data"]["reason"] == "Session ended: the model was updated."
-    # The v1 client sees the binary notification on the control channel.
-    raw = v1_conn.control[-1]
-    assert isinstance(raw, bytes)
-    decoded = protocol.select(V1).decode(raw, CONTROL, SERVER)
-    assert isinstance(decoded, control_pb2.ControlServerMessage)
-    assert decoded.WhichOneof("payload") == "session_ended"
-    assert decoded.session_ended.reason == "Session ended: the model was updated."
+    # only close in the teardown task that has not run yet. Every client sees
+    # it on the control channel.
+    for conn in conns:
+        assert not conn.closed
+        decoded = _decode_control_reply(conn.control[-1])
+        assert decoded.WhichOneof("payload") == "session_ended"
+        assert decoded.session_ended.reason == "Session ended: the model was updated."
 
     await asyncio.sleep(0.01)
-    assert v0_conn.closed
-    assert v1_conn.closed
+    assert all(conn.closed for conn in conns)
 
 
 async def test_reasoned_stop_ends_the_session_as_stopped(
@@ -2954,9 +2897,9 @@ async def test_the_close_reason_reaches_the_client_verbatim(
 
     started_runner.stop_session(reason="cosmic rays flipped a bit")
 
-    frame = next(f for f in conn.sent if isinstance(f, str) and "sessionEnded" in f)
-    body = json.loads(frame)
-    assert body["data"]["data"]["reason"] == "cosmic rays flipped a bit"
+    notice = _control_notice(conn, "session_ended")
+    assert notice is not None
+    assert notice.session_ended.reason == "cosmic rays flipped a bit"
 
 
 async def test_plain_stop_sends_no_session_ended_notice(started_runner: Runner) -> None:
@@ -2966,7 +2909,7 @@ async def test_plain_stop_sends_no_session_ended_notice(started_runner: Runner) 
 
     started_runner.stop_session()
 
-    assert not any(isinstance(f, str) and "sessionEnded" in f for f in conn.sent)
+    assert _control_notice(conn, "session_ended") is None
 
 
 async def test_a_moderated_and_reasoned_stop_sends_only_the_moderation_notice(
@@ -2978,8 +2921,8 @@ async def test_a_moderated_and_reasoned_stop_sends_only_the_moderation_notice(
 
     started_runner.stop_session(moderated=True, reason="deployment")
 
-    assert any(isinstance(f, str) and "moderation" in f for f in conn.sent)
-    assert not any(isinstance(f, str) and "sessionEnded" in f for f in conn.sent)
+    assert _control_notice(conn, "moderation") is not None
+    assert _control_notice(conn, "session_ended") is None
 
 
 async def test_reasoned_stop_without_a_client_still_stops(started_runner: Runner) -> None:
@@ -3022,9 +2965,9 @@ async def test_drain_tells_clients_the_server_is_stopping(started_runner: Runner
 
     await started_runner.drain()
 
-    frame = next(f for f in conn.sent if isinstance(f, str) and "sessionEnded" in f)
-    body = json.loads(frame)
-    assert body["data"]["data"]["reason"] == _DRAIN_CLOSE_REASON
+    notice = _control_notice(conn, "session_ended")
+    assert notice is not None
+    assert notice.session_ended.reason == _DRAIN_CLOSE_REASON
     # The bound the stop route enforces on platform reasons; ours obeys it too.
     assert len(_DRAIN_CLOSE_REASON) <= 64
     assert conn.closed
@@ -3290,7 +3233,6 @@ async def test_rejected_command_is_journalled_as_an_error(started_runner: Runner
 async def test_rejected_command_error_acks_the_v1_sender(started_runner: Runner) -> None:
     started_runner.start_session({})
     conn = FakeConnection(1)
-    conn.protocol_version = V1
     started_runner.connection_opened(conn)
     command = InboundCommand(
         name="set_mode",
@@ -4367,9 +4309,8 @@ def test_clip_request_replies_clip_ready(monkeypatch: pytest.MonkeyPatch) -> Non
 
     runner.clip_requested(ConnId(1), 30.0, "ctrl_c")
 
-    # v0 carries the clip reply on the data channel.
-    decoded = protocol.select(V0).decode(conn.sent[0], DATA, SERVER)
-    assert isinstance(decoded, control_pb2.ControlServerMessage)
+    decoded = _decode_control_reply(conn.control[0])
+    assert decoded.request_id == "ctrl_c"
     assert decoded.WhichOneof("payload") == "clip_ready"
     assert decoded.clip_ready.session_id == "rec-1"
 
@@ -4381,15 +4322,13 @@ def test_clip_request_on_a_disabled_recorder_replies_clip_failed() -> None:
 
     runner.clip_requested(ConnId(1), 30.0, "ctrl_c")
 
-    decoded = protocol.select(V0).decode(conn.sent[0], DATA, SERVER)
-    assert isinstance(decoded, control_pb2.ControlServerMessage)
+    decoded = _decode_control_reply(conn.control[0])
     assert decoded.WhichOneof("payload") == "clip_failed"
 
 
 def test_recording_request_reply_is_correlated_on_v1() -> None:
     runner = _runner()
     conn = FakeConnection(2)
-    conn.protocol_version = V1
     runner.connection_opened(conn)
 
     runner.recording_requested(ConnId(2), "ctrl_r")

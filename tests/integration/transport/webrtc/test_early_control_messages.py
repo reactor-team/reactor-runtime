@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -38,6 +37,7 @@ from tests.integration.transport.webrtc._signalling import (  # noqa: E402
 from reactor_runtime import Output, ReactorApp, Video  # noqa: E402
 from reactor_runtime.transport.webrtc import WebRtcConfig  # noqa: E402
 from reactor_runtime.transport.webrtc.peer import _get_factory  # noqa: E402
+from reactor_wire.v1 import common_pb2, control_pb2, track_pb2  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
 
@@ -45,9 +45,10 @@ pytestmark = pytest.mark.asyncio
 # calls it paused. A loopback wire that is resumed delivers within a second.
 _FIRST_FRAME_S = 8.0
 
-_RESUME_MAIN = json.dumps(
-    {"type": "notification", "event": "resume_track", "data": {"name": "main"}}
-)
+_RESUME_MAIN = control_pb2.ControlClientMessage(
+    kind=common_pb2.MessageKind.MESSAGE_KIND_NOTIFICATION,
+    resume_track=track_pb2.ResumeTrack(name="main"),
+).SerializeToString()
 
 
 class _StreamingOutput(Output):
@@ -166,7 +167,7 @@ async def test_a_resume_sent_once_both_channels_are_open_starts_the_track() -> N
         assert await asyncio.to_thread(client.data_open.wait, TIMEOUT_S)
         # Registration follows the data channel opening on the runtime's loop.
         await asyncio.sleep(0.5)
-        client.control.send(_RESUME_MAIN.encode(), binary=False)
+        client.control.send(_RESUME_MAIN, binary=True)
         assert await _frames_arrive(client), "a resumed track never delivered a frame"
 
 
@@ -178,7 +179,7 @@ async def test_a_resume_sent_before_the_data_channel_opens_starts_the_track() ->
     once the wire is up, rather than staying paused for the whole session.
     """
     async with serve(_StreamingModel, "early:Model") as http, _connected_client(http) as client:
-        client.control.send(_RESUME_MAIN.encode(), binary=False)
+        client.control.send(_RESUME_MAIN, binary=True)
         # Give the runtime time to read the resume before the wire completes.
         await asyncio.sleep(0.5)
         client.open_data()

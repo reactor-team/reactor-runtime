@@ -1,6 +1,6 @@
 """Unit tests for the libwebrtc peer's connection-independent logic.
 
-These exercise the peer without a live libwebrtc connection: protocol sniffing,
+These exercise the peer without a live libwebrtc connection: inbound frames,
 media routing and pause, ICE-config mapping, stats mapping, and the loss/close
 lifecycle. Importing the peer pulls in the native ``reactor_webrtc`` module, so
 the suite skips cleanly when the wheel is absent.
@@ -173,26 +173,53 @@ def _video_bundle(
     )
 
 
-# ── Protocol sniffing and liveness ──────────────────────────────────────────
+# ── Inbound frames and liveness ─────────────────────────────────────────────
 
 
-async def test_message_sink_sniffs_once_and_reports_ping() -> None:
+async def test_message_sink_delivers_binary_frames_and_reports_ping() -> None:
     peer = WebRTCPeer()
     peer._loop = asyncio.get_running_loop()
     peer._connected.set()
-    messages: list[tuple[bytes | str, ProtocolVersion, Channel]] = []
+    messages: list[tuple[bytes, ProtocolVersion, Channel]] = []
     pings: list[int] = []
     peer.on_message(lambda payload, version, channel: messages.append((payload, version, channel)))
     peer.on_ping(lambda: pings.append(1))
 
     sink = peer._make_message_sink(Channel.DATA)
-    sink(b'{"type": "hello"}', False)  # text JSON latches v0
-    sink(b"\xff\xff", True)  # binary afterwards keeps the latched version
+    sink(b"\x08\x01", True)
+    sink(b"\xff\xff", True)
     await asyncio.sleep(0.01)
 
-    assert messages[0] == ('{"type": "hello"}', ProtocolVersion.V0, Channel.DATA)
-    assert messages[1] == (b"\xff\xff", ProtocolVersion.V0, Channel.DATA)
+    assert messages == [
+        (b"\x08\x01", ProtocolVersion.V1, Channel.DATA),
+        (b"\xff\xff", ProtocolVersion.V1, Channel.DATA),
+    ]
     assert pings == [1, 1]
+
+
+async def test_a_text_frame_closes_the_connection(caplog: pytest.LogCaptureFixture) -> None:
+    peer = WebRTCPeer()
+    peer._loop = asyncio.get_running_loop()
+    peer._connected.set()
+    messages: list[tuple[bytes, ProtocolVersion, Channel]] = []
+    disconnects: list[int] = []
+    peer.on_message(lambda payload, version, channel: messages.append((payload, version, channel)))
+    peer.on_ping(lambda: None)
+    peer.on_disconnect(lambda: disconnects.append(1))
+
+    sink = peer._make_message_sink(Channel.DATA)
+    with caplog.at_level(logging.WARNING):
+        sink(b'{"scope": "application", "data": {}}', False)
+        sink(b'{"scope": "application", "data": {}}', False)
+        await asyncio.sleep(0.01)
+    sink(b"\x08\x01", True)
+    await asyncio.sleep(0.01)
+
+    assert messages == []
+    assert disconnects == [1]
+    assert peer._stop_event.is_set()
+    assert len(_warnings(caplog)) == 1
+    assert "text frame" in _warnings(caplog)[0]
 
 
 async def test_control_channel_sink_tags_control() -> None:
@@ -203,7 +230,7 @@ async def test_control_channel_sink_tags_control() -> None:
     peer.on_message(lambda _p, _v, channel: seen.append(channel))
     peer.on_ping(lambda: None)
 
-    peer._make_message_sink(Channel.CONTROL)(b'{"a":1}', False)
+    peer._make_message_sink(Channel.CONTROL)(b"\x08\x01", True)
     await asyncio.sleep(0.01)
 
     assert seen == [Channel.CONTROL]
@@ -219,10 +246,10 @@ def test_send_message_and_control_route_by_channel() -> None:
     peer._data_channel = data
     peer._control_channel = control
 
-    peer.send_message("hi")  # str encodes to a text frame
-    peer.send_control(b"\x01\x02")  # bytes send as a binary frame
+    peer.send_message(b"hi")
+    peer.send_control(b"\x01\x02")
 
-    assert data.sent == [(b"hi", False)]
+    assert data.sent == [(b"hi", True)]
     assert control.sent == [(b"\x01\x02", True)]
 
 
@@ -2363,9 +2390,9 @@ async def test_connected_fires_once_the_peer_and_both_channels_are_up() -> None:
     await _settle()
 
     assert fired == [1]
-    peer.send_message("hello")
+    peer.send_message(b"hello")
     peer.send_control(b"\x01")
-    assert data.sent == [(b"hello", False)]
+    assert data.sent == [(b"hello", True)]
     assert control.sent == [(b"\x01", True)]
 
 
@@ -2471,7 +2498,7 @@ def _open_wire(peer: WebRTCPeer) -> None:
 async def test_a_frame_before_the_wire_opens_waits_for_it() -> None:
     peer, events = _recording_peer()
 
-    peer._make_message_sink(Channel.CONTROL)(b'{"type": "hello"}', False)
+    peer._make_message_sink(Channel.CONTROL)(b'{"type": "hello"}', True)
     await _settle()
 
     assert events == []
@@ -2480,13 +2507,13 @@ async def test_a_frame_before_the_wire_opens_waits_for_it() -> None:
 async def test_a_held_frame_is_delivered_right_after_the_connected_callback() -> None:
     peer, events = _recording_peer()
 
-    peer._make_message_sink(Channel.CONTROL)(b'{"type": "hello"}', False)
+    peer._make_message_sink(Channel.CONTROL)(b'{"type": "hello"}', True)
     _open_wire(peer)
     await _settle()
 
     assert events == [
         ("connected", None),
-        ("message", ('{"type": "hello"}', ProtocolVersion.V0, Channel.CONTROL)),
+        ("message", (b'{"type": "hello"}', ProtocolVersion.V1, Channel.CONTROL)),
         ("ping", None),
     ]
 
@@ -2496,17 +2523,17 @@ async def test_held_frames_keep_their_arrival_order_across_channels() -> None:
     control = peer._make_message_sink(Channel.CONTROL)
     data = peer._make_message_sink(Channel.DATA)
 
-    control(b'{"n": 1}', False)
-    data(b'{"n": 2}', False)
-    control(b'{"n": 3}', False)
+    control(b'{"n": 1}', True)
+    data(b'{"n": 2}', True)
+    control(b'{"n": 3}', True)
     _open_wire(peer)
     await _settle()
 
     messages = [detail for kind, detail in events if kind == "message"]
     assert [(payload, channel) for payload, _, channel in messages] == [
-        ('{"n": 1}', Channel.CONTROL),
-        ('{"n": 2}', Channel.DATA),
-        ('{"n": 3}', Channel.CONTROL),
+        (b'{"n": 1}', Channel.CONTROL),
+        (b'{"n": 2}', Channel.DATA),
+        (b'{"n": 3}', Channel.CONTROL),
     ]
 
 
@@ -2514,21 +2541,21 @@ async def test_a_frame_after_the_wire_opens_follows_the_held_ones() -> None:
     peer, events = _recording_peer()
     control = peer._make_message_sink(Channel.CONTROL)
 
-    control(b'{"n": 1}', False)
+    control(b'{"n": 1}', True)
     _open_wire(peer)
-    control(b'{"n": 2}', False)
+    control(b'{"n": 2}', True)
     await _settle()
 
     assert [kind for kind, _ in events] == ["connected", "message", "ping", "message", "ping"]
     payloads = [detail[0] for kind, detail in events if kind == "message"]
-    assert payloads == ['{"n": 1}', '{"n": 2}']
+    assert payloads == [b'{"n": 1}', b'{"n": 2}']
 
 
 async def test_held_frames_are_discarded_when_the_wire_is_lost() -> None:
     peer, events = _recording_peer()
     peer.on_disconnect(lambda: None)
 
-    peer._make_message_sink(Channel.CONTROL)(b'{"type": "hello"}', False)
+    peer._make_message_sink(Channel.CONTROL)(b'{"type": "hello"}', True)
     peer._report_loss()
     _open_wire(peer)
     await _settle()
@@ -2545,12 +2572,12 @@ async def test_frames_past_the_bound_are_dropped_and_logged(
 
     with caplog.at_level(logging.WARNING):
         for n in range(_MAX_EARLY_FRAMES + 3):
-            sink(f'{{"n": {n}}}'.encode(), False)
+            sink(f'{{"n": {n}}}'.encode(), True)
     _open_wire(peer)
     await _settle()
 
     payloads = [detail[0] for kind, detail in events if kind == "message"]
-    assert payloads == [f'{{"n": {n}}}' for n in range(_MAX_EARLY_FRAMES)]
+    assert payloads == [f'{{"n": {n}}}'.encode() for n in range(_MAX_EARLY_FRAMES)]
     assert len(_warnings(caplog)) == 3
 
 
@@ -2694,7 +2721,7 @@ async def test_close_is_idempotent() -> None:
 async def test_factory_rejects_empty_offer() -> None:
     with pytest.raises(ValueError, match="empty SDP offer"):
         await libwebrtc_peer_factory(
-            ConnId(1), SdpOffer(sdp="   "), TrackMap(), WebRtcConfig(), ProtocolVersion.V0
+            ConnId(1), SdpOffer(sdp="   "), TrackMap(), WebRtcConfig(), ProtocolVersion.V1
         )
 
 

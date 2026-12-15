@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -41,6 +40,7 @@ from reactor_runtime import InputBuffer, MediaInput, ReactorApp, ReadMode, Video
 from reactor_runtime.transport.webrtc import WebRtcConfig  # noqa: E402
 from reactor_runtime.transport.webrtc.frames import rgb_to_bgra  # noqa: E402
 from reactor_runtime.transport.webrtc.peer import _get_factory  # noqa: E402
+from reactor_wire.v1 import common_pb2, control_pb2, track_pb2  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
 
@@ -101,7 +101,7 @@ class _Peer:
     def __init__(self) -> None:
         self.control_open = threading.Event()
         self.data_open = threading.Event()
-        self.replies: list[dict[str, Any]] = []
+        self.replies: list[control_pb2.ControlServerMessage] = []
         self.replied = threading.Event()
         self.ice: list[Any] = []
 
@@ -126,7 +126,7 @@ class _Peer:
         return channel
 
     def _on_control(self, data: bytes, _binary: bool) -> None:
-        self.replies.append(json.loads(bytes(data)))
+        self.replies.append(control_pb2.ControlServerMessage.FromString(bytes(data)))
         self.replied.set()
 
     async def offer(self, http: httpx.AsyncClient, cid: int, *, method: str) -> None:
@@ -148,25 +148,22 @@ class _Peer:
                 f"the {label} channel never opened"
             )
 
-    async def publish(self, name: str, request_id: str) -> dict[str, Any]:
+    async def publish(self, name: str, request_id: str) -> control_pb2.ControlServerMessage:
         """Send a ``publish_track`` request and return the runtime's reply to it."""
         self.replied.clear()
         self.control.send(
-            json.dumps(
-                {
-                    "type": "request",
-                    "method": "publish_track",
-                    "request_id": request_id,
-                    "data": {"name": name},
-                }
-            ).encode(),
-            binary=False,
+            control_pb2.ControlClientMessage(
+                request_id=request_id,
+                kind=common_pb2.MessageKind.MESSAGE_KIND_REQUEST,
+                publish_track=track_pb2.PublishTrack(name=name),
+            ).SerializeToString(),
+            binary=True,
         )
         loop = asyncio.get_running_loop()
         deadline = loop.time() + TIMEOUT_S
         while loop.time() < deadline:
             for reply in self.replies:
-                if reply.get("request_id") == request_id:
+                if reply.request_id == request_id:
                     return reply
             await asyncio.to_thread(self.replied.wait, 0.1)
             self.replied.clear()
@@ -217,7 +214,9 @@ async def _published_then_reoffered(
         peers.append(first)
         await first.wire_open()
         reply = await first.publish("webcam", "first")
-        assert "error" not in reply, f"the first publish was refused: {reply}"
+        assert reply.WhichOneof("payload") == "publish_track", (
+            f"the first publish was refused: {reply}"
+        )
 
     stack = contextlib.AsyncExitStack()
     second = await stack.enter_async_context(_wire(http, cid, method="PUT"))
@@ -253,8 +252,9 @@ async def test_a_track_published_before_a_reoffer_is_granted_again_on_the_new_wi
                 # wire that has settled, where the next test publishes at open.
                 await asyncio.sleep(0.5)
                 reply = await second.publish("webcam", "again")
-                assert "error" not in reply, f"the publish after the reconnect was refused: {reply}"
-                assert reply["method"] == "publish_track"
+                assert reply.WhichOneof("payload") == "publish_track", (
+                    f"the publish after the reconnect was refused: {reply}"
+                )
                 assert await _webcam_frames_arrive(second), (
                     "no webcam frame sent on the new wire reached the model"
                 )
@@ -285,7 +285,7 @@ async def test_a_publish_sent_the_moment_the_new_wire_opens_is_granted() -> None
                 second = peers[-1]
                 await second.wire_open()
                 reply = await second.publish("webcam", "at-open")
-                assert "error" not in reply, (
+                assert reply.WhichOneof("payload") == "publish_track", (
                     f"the first publish on the new wire was refused: {reply}"
                 )
     finally:

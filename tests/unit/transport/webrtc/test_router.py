@@ -93,7 +93,7 @@ class FakeRunner:
         self.closed.append(conn_id)
 
     def message_received(
-        self, conn_id: ConnId, payload: bytes | str, version: ProtocolVersion, channel: Channel
+        self, conn_id: ConnId, payload: bytes, version: ProtocolVersion, channel: Channel
     ) -> None:
         pass
 
@@ -488,7 +488,7 @@ def test_offer_is_accepted_then_answer_is_polled(
     assert answer.json() == {"sdp_answer": "answer-sdp", "connection_id": 5001}
     # The codec the router mapped from the (absent) WebRTC version reached the
     # peer it built for the connection.
-    assert fake_peer.protocol_version is ProtocolVersion.V0
+    assert fake_peer.protocol_version is ProtocolVersion.V1
 
 
 def test_reconnect_reoffers_on_the_same_connection_with_put(

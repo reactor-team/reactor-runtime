@@ -183,10 +183,10 @@ class RoomConnection:
         """The codec a message to the room connection is encoded in, before it is dropped."""
         return ProtocolVersion.V1
 
-    def send_message(self, payload: bytes | str) -> None:
+    def send_message(self, payload: bytes) -> None:
         """Drop a data frame: participants receive messages on their own connections."""
 
-    def send_control(self, payload: bytes | str) -> None:
+    def send_control(self, payload: bytes) -> None:
         """Drop a control frame."""
 
     @property

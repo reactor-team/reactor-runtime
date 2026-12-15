@@ -148,7 +148,7 @@ def _entries(*entries: tuple[str, list[step_pb2.Frame]]) -> data_pb2.DataClientM
     return message
 
 
-def _as_bytes(payload: bytes | str) -> bytes:
+def _as_bytes(payload: bytes) -> bytes:
     assert isinstance(payload, bytes)
     return payload
 
@@ -512,7 +512,6 @@ def test_only_a_v1_data_step_with_an_encoded_frame_is_picked_out() -> None:
     assert encoded_step(raw, ProtocolVersion.V1, Channel.DATA) is None
     assert encoded_step(command, ProtocolVersion.V1, Channel.DATA) is None
     assert encoded_step(encoded, ProtocolVersion.V1, Channel.CONTROL) is None
-    assert encoded_step(encoded, ProtocolVersion.V0, Channel.DATA) is None
     assert encoded_step(b"\xff not protobuf", ProtocolVersion.V1, Channel.DATA) is None
 
 
@@ -527,7 +526,7 @@ class _Recorder:
         self.replies: list[bytes] = []
 
     def gate(self) -> StepFrameGate:
-        def deliver(payload: bytes | str, version: ProtocolVersion, channel: Channel) -> None:
+        def deliver(payload: bytes, version: ProtocolVersion, channel: Channel) -> None:
             self.delivered.append(_as_bytes(payload))
             self.order.append("message")
 
@@ -649,7 +648,6 @@ def test_only_a_v1_control_unpublish_names_an_unpublished_track() -> None:
     assert unpublished_track(_unpublish("webcam"), ProtocolVersion.V1, Channel.CONTROL) == "webcam"
     assert unpublished_track(_publish("webcam"), ProtocolVersion.V1, Channel.CONTROL) is None
     assert unpublished_track(_unpublish("webcam"), ProtocolVersion.V1, Channel.DATA) is None
-    assert unpublished_track(_unpublish("webcam"), ProtocolVersion.V0, Channel.CONTROL) is None
     ping = _wire(control_pb2.ControlClientMessage(ping=platform_pb2.Ping()))
     assert unpublished_track(ping, ProtocolVersion.V1, Channel.CONTROL) is None
     assert unpublished_track(b"\xff not protobuf", ProtocolVersion.V1, Channel.CONTROL) is None

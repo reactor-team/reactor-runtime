@@ -3,8 +3,8 @@
 The runtime runs from source in its own process, started by ``launcher.py``,
 and every resource reading is of that process, never of pytest's. The client
 is a ``reactor_webrtc`` peer driven from here: it does the runtime's HTTP
-signaling and the control messages itself, in v0 JSON (:class:`BareClient`) or
-v1 protobuf (:class:`V1Client`), so no client SDK is involved.
+signaling and the v1 protobuf control messages itself (:class:`BareClient` and
+its subclasses), so no client SDK is involved.
 """
 
 from __future__ import annotations
@@ -264,7 +264,9 @@ class BareClient:
 
     Sends a synthetic webcam, receives ``main_video`` and ``main_audio``, and
     closes by dropping its peer connection, which is how a ``reactor_webrtc``
-    peer is closed.
+    peer is closed. On the control channel it only publishes the webcam and
+    resumes both outputs, and waits on no reply: a subclass that exercises more
+    of the protocol overrides :meth:`_start_wire`.
     """
 
     # The requests a cycle sent that were refused or never answered; ``None``
@@ -472,37 +474,35 @@ class BareClient:
         """Read the runtime's answer before it is applied; a bare client checks nothing."""
 
     def _start_wire(self, control: Any, data: Any) -> None:
-        """Publish the webcam and resume both output tracks, in v0 JSON."""
-        control.send(
-            json.dumps(
-                {
-                    "type": "request",
-                    "method": "publish_track",
-                    "request_id": "publish-webcam",
-                    "data": {"name": "webcam"},
-                }
-            ).encode(),
-            binary=False,
-        )
+        """Publish the webcam and resume both output tracks, waiting on no reply."""
+        if self.sends_webcam:
+            control.send(
+                control_pb2.ControlClientMessage(
+                    request_id="publish-webcam",
+                    kind=_REQUEST,
+                    publish_track=track_pb2.PublishTrack(name="webcam"),
+                ).SerializeToString(),
+                binary=True,
+            )
         for name in ("main_video", "main_audio"):
             control.send(
-                json.dumps(
-                    {"type": "notification", "event": "resume_track", "data": {"name": name}}
-                ).encode(),
-                binary=False,
+                control_pb2.ControlClientMessage(
+                    kind=_NOTIFICATION, resume_track=track_pb2.ResumeTrack(name=name)
+                ).SerializeToString(),
+                binary=True,
             )
 
     def _on_tick(self) -> None:
-        """Run once per webcam frame sent; the v0 client sends nothing more."""
+        """Run once per webcam frame sent; the bare client sends nothing more."""
 
     async def _settle(self) -> None:
-        """Wait, before closing, for what the client is still owed; v0 is owed nothing."""
+        """Wait, before closing, for what the client is owed; the bare client is owed nothing."""
 
     def _on_data_message(self, data: bytes, binary: bool) -> None:
-        """Read a data-channel frame from the runtime; v0 reads none."""
+        """Read a data-channel frame from the runtime; the bare client reads none."""
 
     def _on_control_message(self, data: bytes, binary: bool) -> None:
-        """Read a control-channel frame from the runtime; v0 reads none."""
+        """Read a control-channel frame from the runtime; the bare client reads none."""
 
     def _on_control_state(self, state: rw.DataChannelState, control_open: threading.Event) -> None:
         if state == rw.DataChannelState.Open:

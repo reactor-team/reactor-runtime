@@ -513,7 +513,7 @@ class ConnectionManager:
 
     def broadcast(
         self,
-        encode: Callable[[ProtocolVersion], bytes | str],
+        encode: Callable[[ProtocolVersion], bytes],
         *,
         observe: Callable[[MessageObserver], None] | None = None,
     ) -> None:
@@ -539,7 +539,7 @@ class ConnectionManager:
     def send(
         self,
         cid: ConnId,
-        encode: Callable[[ProtocolVersion], bytes | str],
+        encode: Callable[[ProtocolVersion], bytes],
         *,
         observe: Callable[[MessageObserver], None] | None = None,
     ) -> None:
@@ -560,24 +560,21 @@ class ConnectionManager:
     def send_command_ack(
         self,
         cid: ConnId,
-        encode: Callable[[ProtocolVersion], bytes | str],
+        encode: Callable[[ProtocolVersion], bytes],
         *,
         observe: Callable[[MessageObserver], None] | None = None,
     ) -> None:
-        """Send a command acknowledgement to one connection, if its codec carries one.
+        """Send a command acknowledgement to one connection.
 
         The ack correlates a client's awaited command to its completion on the
-        data channel. A legacy (v0) client issues fire-and-forget commands and
-        expects no reply, so it is sent none. *observe* reaches an observing
-        connection first, as in :meth:`send`, whatever its codec.
+        data channel. *observe* reaches an observing connection first, as in
+        :meth:`send`.
         """
         conn = self._by_id.get(cid)
         if conn is None:
             return
         if observe is not None and isinstance(conn, MessageObserver):
             _observe(conn, observe)
-        if conn.protocol_version is ProtocolVersion.V0:
-            return
         conn.send_message(encode(conn.protocol_version))
 
     def observe(self, cid: ConnId, observe: Callable[[MessageObserver], None]) -> None:
@@ -587,17 +584,16 @@ class ConnectionManager:
             _observe(conn, observe)
 
     def send_step_reply(
-        self, cid: ConnId, encode: Callable[[ProtocolVersion], tuple[Channel, bytes | str]]
+        self, cid: ConnId, encode: Callable[[ProtocolVersion], tuple[Channel, bytes]]
     ) -> None:
         """Send a reply to a step request on the data channel, where the request came in.
 
         Every reply to a step travels the channel its request did, whatever
         channel the codec names, so a client reads a step's replies in the order
-        they were sent. Only the v1 codec carries step traffic; a v0 client
-        cannot send a step request, so it is sent no reply.
+        they were sent.
         """
         conn = self._by_id.get(cid)
-        if conn is None or conn.protocol_version is ProtocolVersion.V0:
+        if conn is None:
             return
         _, frame = encode(conn.protocol_version)
         conn.send_message(frame)
@@ -611,11 +607,10 @@ class ConnectionManager:
         connection's own limit or the media engine refuses it, is never sent:
         *too_large*, given the result's size, renders the media-free result
         that goes out instead. A connection whose queue is full is waited on,
-        so the result is not lost. A v0 client cannot request a step, so it is
-        sent nothing.
+        so the result is not lost.
         """
         conn = self._by_id.get(cid)
-        if conn is None or conn.protocol_version is ProtocolVersion.V0:
+        if conn is None:
             return
         if len(frame) <= conn.max_message_size and await conn.send_step_result(frame):
             return
@@ -642,7 +637,7 @@ class ConnectionManager:
             return {}
         return conn.step_frame_encodings
 
-    def send_control(self, cid: ConnId, encode: Callable[[ProtocolVersion], bytes | str]) -> None:
+    def send_control(self, cid: ConnId, encode: Callable[[ProtocolVersion], bytes]) -> None:
         """Encode and send a control frame to one connection in its codec, if registered.
 
         The runtime's reply to a client's control request — a publish-track
@@ -654,14 +649,13 @@ class ConnectionManager:
             conn.send_control(encode(conn.protocol_version))
 
     def send_response(
-        self, cid: ConnId, encode: Callable[[ProtocolVersion], tuple[Channel, bytes | str]]
+        self, cid: ConnId, encode: Callable[[ProtocolVersion], tuple[Channel, bytes]]
     ) -> None:
         """Encode and send a server reply to one connection on the channel the codec picks.
 
-        A reply's physical channel is version-dependent — a v0 platform reply
-        (e.g. the model schema) rides the data channel, while v1 places it on the
-        control channel — so *encode* returns the channel alongside the frame and
-        the manager routes to the matching send.
+        The codec places each reply on its physical channel (v1 carries the
+        model schema on the control channel), so *encode* returns the channel
+        alongside the frame and the manager routes to the matching send.
         """
         conn = self._by_id.get(cid)
         if conn is None:
@@ -670,7 +664,7 @@ class ConnectionManager:
         self._send_on_channel(conn, channel, frame)
 
     def broadcast_response(
-        self, encode: Callable[[ProtocolVersion], tuple[Channel, bytes | str]]
+        self, encode: Callable[[ProtocolVersion], tuple[Channel, bytes]]
     ) -> None:
         """Encode and send an unsolicited server frame to every connection.
 
@@ -690,7 +684,7 @@ class ConnectionManager:
             )
 
     @staticmethod
-    def _send_on_channel(conn: Connection, channel: Channel, frame: bytes | str) -> None:
+    def _send_on_channel(conn: Connection, channel: Channel, frame: bytes) -> None:
         """Send an already-encoded frame on the channel its codec picked for it."""
         if channel is Channel.CONTROL:
             conn.send_control(frame)

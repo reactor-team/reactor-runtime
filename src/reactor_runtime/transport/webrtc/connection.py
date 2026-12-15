@@ -108,7 +108,7 @@ class WebRTCConnection:
             video_tracks, self._peer.send_media, fps=initial_fps, stages=self._peer.frame_stages
         )
 
-        self._on_message: Callable[[bytes | str, ProtocolVersion, Channel], None] | None = None
+        self._on_message: Callable[[bytes, ProtocolVersion, Channel], None] | None = None
         self._on_decoded_step: Callable[[DecodedStep, ProtocolVersion], None] | None = None
         # Decodes the encoded frames of a step request or a push before it goes
         # up, in arrival order; a request it cannot decode is answered here, as
@@ -207,7 +207,7 @@ class WebRTCConnection:
         """The wire codec the connection negotiated, held by its peer."""
         return self._peer.protocol_version
 
-    def on_message(self, callback: Callable[[bytes | str, ProtocolVersion, Channel], None]) -> None:
+    def on_message(self, callback: Callable[[bytes, ProtocolVersion, Channel], None]) -> None:
         """Register the sink for inbound frames, with the codec version and channel.
 
         A step request whose media carries encoded frames goes to
@@ -270,8 +270,8 @@ class WebRTCConnection:
         """Register an optional observer for each stats sample."""
         self._on_stats = callback
 
-    def send_message(self, payload: bytes | str) -> None:
-        """Send an already-encoded frame (text or binary) to this client."""
+    def send_message(self, payload: bytes) -> None:
+        """Send an already-encoded frame to this client."""
         self._peer.send_message(payload)
 
     @property
@@ -304,8 +304,8 @@ class WebRTCConnection:
         """
         return await self._peer.send_step_result(payload)
 
-    def send_control(self, payload: bytes | str) -> None:
-        """Send an already-encoded control frame (text or binary) to this client."""
+    def send_control(self, payload: bytes) -> None:
+        """Send an already-encoded control frame to this client."""
         self._peer.send_control(payload)
 
     def send_media(self, chunk: MediaChunk) -> None:
@@ -372,9 +372,7 @@ class WebRTCConnection:
         if self._on_closed is not None:
             self._on_closed()
 
-    def _handle_message(
-        self, payload: bytes | str, version: ProtocolVersion, channel: Channel
-    ) -> None:
+    def _handle_message(self, payload: bytes, version: ProtocolVersion, channel: Channel) -> None:
         batch = read_client_stats(payload, version, channel)
         if batch is not None:
             if self._on_client_stats is not None:
@@ -382,9 +380,7 @@ class WebRTCConnection:
             return
         self._steps.submit(payload, version, channel)
 
-    def _forward_message(
-        self, payload: bytes | str, version: ProtocolVersion, channel: Channel
-    ) -> None:
+    def _forward_message(self, payload: bytes, version: ProtocolVersion, channel: Channel) -> None:
         if self._on_message is not None:
             self._on_message(payload, version, channel)
 

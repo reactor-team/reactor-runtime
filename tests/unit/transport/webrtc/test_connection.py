@@ -58,7 +58,7 @@ async def _connect(
         SdpOffer("offer"),
         tracks,
         WebRtcConfig(ping_timeout=ping_timeout),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
         peer_factory=factory,
         video_inputs=video_inputs,
     )
@@ -73,7 +73,7 @@ def _idr() -> bytes:
     return encoded.data
 
 
-def _h264_step(request_id: str, track: str, data: bytes) -> bytes | str:
+def _h264_step(request_id: str, track: str, data: bytes) -> bytes:
     frame = step_pb2.Frame(
         encoding=step_pb2.FRAME_ENCODING_H264, dtype="uint8", shape=[32, 32, 3], data=data
     )
@@ -98,14 +98,14 @@ async def test_create_returns_answer_and_capabilities(
         SdpOffer("offer"),
         out_av_tracks,
         WebRtcConfig(),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
         peer_factory=factory_for(fake_peer),
     )
     assert answer.sdp == "answer-sdp"
     assert conn.id == ConnId(9)
     assert conn.capabilities.carries_video is True
     assert conn.capabilities.carries_audio is True
-    assert conn.protocol_version is ProtocolVersion.V0
+    assert conn.protocol_version is ProtocolVersion.V1
 
 
 async def test_data_only_tracks_carry_no_media(
@@ -141,11 +141,11 @@ async def test_outbound_commands_delegate_to_peer(
 ) -> None:
     conn = await _connect(fake_peer, factory_for(fake_peer), out_av_tracks)
     conn.send_message(b"payload")
-    conn.send_message('{"type":"current_mode"}')
+    conn.send_message(b"mode")
     conn.resume_track("main_video")
     conn.pause_track("main_video")
     await conn.add_ice(IceCandidate("cand", "0", 0))
-    assert fake_peer.messages == [b"payload", '{"type":"current_mode"}']
+    assert fake_peer.messages == [b"payload", b"mode"]
     assert fake_peer.resumed == ["main_video"]
     assert fake_peer.paused == ["main_video"]
     assert fake_peer.ice == [IceCandidate("cand", "0", 0)]
@@ -267,19 +267,19 @@ async def test_inbound_message_and_media_forwarded(
     out_av_tracks: TrackMap,
 ) -> None:
     conn = await _connect(fake_peer, factory_for(fake_peer), out_av_tracks)
-    messages: list[tuple[bytes | str, ProtocolVersion, Channel]] = []
+    messages: list[tuple[bytes, ProtocolVersion, Channel]] = []
     media: list[tuple[str, InputFrame]] = []
     conn.on_message(lambda payload, version, channel: messages.append((payload, version, channel)))
     conn.on_media(lambda track, frame: media.append((track, frame)))
 
     frame = InputFrame(np.zeros((1, 1, 3), dtype=np.uint8))
     fake_peer.fire_message(b"hello")
-    fake_peer.fire_message('{"type":"notification"}', Channel.CONTROL)
+    fake_peer.fire_message(b"notice", Channel.CONTROL)
     fake_peer.fire_media("webcam", frame)
 
     assert messages == [
-        (b"hello", ProtocolVersion.V0, Channel.DATA),
-        ('{"type":"notification"}', ProtocolVersion.V0, Channel.CONTROL),
+        (b"hello", ProtocolVersion.V1, Channel.DATA),
+        (b"notice", ProtocolVersion.V1, Channel.CONTROL),
     ]
     assert media == [("webcam", frame)]
 
@@ -291,7 +291,7 @@ async def test_a_client_stats_frame_goes_to_on_client_stats_not_on_message(
 ) -> None:
     conn = await _connect(fake_peer, factory_for(fake_peer), out_av_tracks)
     fake_peer.protocol_version = ProtocolVersion.V1
-    messages: list[bytes | str] = []
+    messages: list[bytes] = []
     batches: list[ClientStatsBatch] = []
     conn.on_message(lambda payload, version, channel: messages.append(payload))
     conn.on_client_stats(batches.append)
@@ -321,7 +321,7 @@ async def test_an_encoded_step_reaches_on_decoded_step_or_is_refused_to_the_clie
         fake_peer, factory_for(fake_peer), out_av_tracks, video_inputs=("webcam",)
     )
     fake_peer.protocol_version = ProtocolVersion.V1
-    messages: list[bytes | str] = []
+    messages: list[bytes] = []
     steps: list[DecodedStep] = []
     conn.on_message(lambda payload, version, channel: messages.append(payload))
     conn.on_decoded_step(lambda step, version: steps.append(step))
@@ -389,8 +389,8 @@ async def test_send_control_delegates_to_peer(
     out_av_tracks: TrackMap,
 ) -> None:
     conn = await _connect(fake_peer, factory_for(fake_peer), out_av_tracks)
-    conn.send_control('{"type":"response"}')
-    assert fake_peer.control_sent == ['{"type":"response"}']
+    conn.send_control(b"response")
+    assert fake_peer.control_sent == [b"response"]
 
 
 async def test_ping_reports_keepalive(

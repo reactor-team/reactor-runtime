@@ -57,7 +57,7 @@ class FakeSink:
     def __init__(self) -> None:
         self.opened: list[ConnId] = []
         self.closed: list[ConnId] = []
-        self.messages: list[tuple[ConnId, bytes | str]] = []
+        self.messages: list[tuple[ConnId, bytes]] = []
         self.steps: list[tuple[ConnId, DecodedStep]] = []
         self.media: list[tuple[ConnId, str]] = []
         self.keepalives: list[ConnId] = []
@@ -72,7 +72,7 @@ class FakeSink:
         self.closed.append(conn_id)
 
     def message_received(
-        self, conn_id: ConnId, payload: bytes | str, version: ProtocolVersion, channel: Channel
+        self, conn_id: ConnId, payload: bytes, version: ProtocolVersion, channel: Channel
     ) -> None:
         self.messages.append((conn_id, payload))
 
@@ -156,7 +156,7 @@ async def _negotiate(
     conn_id: ConnId,
     offer: SdpOffer,
     tracks: TrackMap,
-    version: ProtocolVersion = ProtocolVersion.V0,
+    version: ProtocolVersion = ProtocolVersion.V1,
 ) -> SdpAnswer | None:
     """Start an offer and drive its background negotiation to completion.
 
@@ -196,7 +196,7 @@ async def test_offer_ice_servers_override_the_configured_ones(
         IceServer(urls=("turn:turn.example:3478",), username="u", credential="p"),
         IceServer(urls=("stun:stun.example:3478",)),
     )
-    acceptor.start_offer(ConnId(7), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V0, servers)
+    acceptor.start_offer(ConnId(7), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V1, servers)
     await acceptor._negotiating[ConnId(7)]
 
     assert fake_peer.last_config is not None
@@ -210,7 +210,7 @@ async def test_offer_without_ice_servers_keeps_the_configured_ones(
 ) -> None:
     sink = FakeSink()
     acceptor = _acceptor(sink, fake_peer, factory_for)
-    acceptor.start_offer(ConnId(7), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(7), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V1)
     await acceptor._negotiating[ConnId(7)]
 
     assert fake_peer.last_config is not None
@@ -230,7 +230,7 @@ async def test_offer_ice_credentials_override_the_configured_ones(
         ConnId(7),
         SdpOffer("offer"),
         out_av_tracks,
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
         ice_credentials=credentials,
     )
     await acceptor._negotiating[ConnId(7)]
@@ -246,7 +246,7 @@ async def test_offer_without_ice_credentials_leaves_the_engine_to_generate_them(
 ) -> None:
     sink = FakeSink()
     acceptor = _acceptor(sink, fake_peer, factory_for)
-    acceptor.start_offer(ConnId(7), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(7), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V1)
     await acceptor._negotiating[ConnId(7)]
 
     assert fake_peer.last_config is not None
@@ -265,7 +265,7 @@ async def test_offer_port_range_overrides_the_configured_one(
         ConnId(7),
         SdpOffer("offer"),
         out_av_tracks,
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
         port_range=(51820, 51820),
     )
     await acceptor._negotiating[ConnId(7)]
@@ -287,7 +287,7 @@ async def test_each_override_is_independent_of_the_others(
         ConnId(7),
         SdpOffer("offer"),
         out_av_tracks,
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
         ice_servers=servers,
     )
     await acceptor._negotiating[ConnId(7)]
@@ -305,7 +305,7 @@ async def test_take_answer_is_none_until_negotiation_completes(
 ) -> None:
     sink = FakeSink()
     acceptor = _acceptor(sink, fake_peer, factory_for)
-    acceptor.start_offer(ConnId(7), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(7), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V1)
     # The negotiation task has been queued but not yet run.
     assert acceptor.take_answer(ConnId(7)) is None
     await acceptor._negotiating[ConnId(7)]
@@ -482,9 +482,9 @@ async def test_re_offer_supersedes_a_pending_negotiation(
 ) -> None:
     sink = FakeSink()
     acceptor = _acceptor(sink, fake_peer, factory_for)
-    acceptor.start_offer(ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V1)
     first = acceptor._negotiating[ConnId(7)]
-    acceptor.start_offer(ConnId(7), SdpOffer("second"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(7), SdpOffer("second"), out_av_tracks, ProtocolVersion.V1)
     second = acceptor._negotiating[ConnId(7)]
     assert second is not first
     with pytest.raises(asyncio.CancelledError):
@@ -606,9 +606,9 @@ async def test_a_superseded_offer_is_not_measured(
     metrics = _metrics()
     acceptor = _acceptor(FakeSink(), fake_peer, factory_for, metrics)
 
-    acceptor.start_offer(ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V1)
     first = acceptor._negotiating[ConnId(7)]
-    acceptor.start_offer(ConnId(7), SdpOffer("second"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(7), SdpOffer("second"), out_av_tracks, ProtocolVersion.V1)
     second = acceptor._negotiating[ConnId(7)]
     with pytest.raises(asyncio.CancelledError):
         await first
@@ -642,12 +642,12 @@ async def test_a_new_offer_past_the_ceiling_is_refused(
     out_av_tracks: TrackMap,
 ) -> None:
     acceptor = _capped_acceptor(fake_peer, factory_for, limit=1)
-    acceptor.start_offer(ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V1)
 
     # The first connection fills the single slot, so a second, distinct
     # connection is refused rather than negotiated into a second native peer.
     with pytest.raises(TooManyConnectionsError):
-        acceptor.start_offer(ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V0)
+        acceptor.start_offer(ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V1)
     assert ConnId(8) not in acceptor._negotiating
     await acceptor._negotiating[ConnId(7)]
 
@@ -662,7 +662,7 @@ async def test_a_reconnect_is_admitted_at_the_ceiling(
 
     # A re-offer on the connection already holding the slot is a reconnect, not a
     # new peer, so it passes even with no slot free.
-    acceptor.start_offer(ConnId(7), SdpOffer("again"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(7), SdpOffer("again"), out_av_tracks, ProtocolVersion.V1)
     await acceptor._negotiating[ConnId(7)]
     assert acceptor.take_answer(ConnId(7)) is not None
 
@@ -677,7 +677,7 @@ async def test_a_reconnect_closes_the_replaced_connection_without_a_drain(
     acceptor = _capped_acceptor(fake_peer, factory_for, limit=0)
     await _negotiate(acceptor, ConnId(7), SdpOffer("first"), out_av_tracks)
 
-    acceptor.start_offer(ConnId(7), SdpOffer("again"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(7), SdpOffer("again"), out_av_tracks, ProtocolVersion.V1)
     await acceptor._negotiating[ConnId(7)]
 
     assert fake_peer.closed is True
@@ -696,7 +696,7 @@ async def test_a_freed_slot_admits_a_later_connection(
 
     # The first connection dropped and freed the slot, so a fresh connection is
     # admitted: the ceiling bounds concurrency, not the session's lifetime total.
-    acceptor.start_offer(ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V1)
     await acceptor._negotiating[ConnId(8)]
 
 
@@ -708,7 +708,7 @@ async def test_zero_ceiling_disables_the_cap(
     acceptor = _capped_acceptor(fake_peer, factory_for, limit=0)
     tasks = []
     for cid in range(7, 20):
-        acceptor.start_offer(ConnId(cid), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V0)
+        acceptor.start_offer(ConnId(cid), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V1)
         tasks.append(acceptor._negotiating[ConnId(cid)])
     await asyncio.gather(*tasks)
 
@@ -731,13 +731,13 @@ async def test_a_second_connection_pinned_to_a_held_port_is_refused(
     """
     acceptor = _acceptor(FakeSink(), fake_peer, factory_for)
     acceptor.start_offer(
-        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(7)]
 
     with pytest.raises(PortRangeUnavailableError) as refused:
         acceptor.start_offer(
-            ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+            ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
         )
 
     assert refused.value.port == 51820
@@ -753,7 +753,7 @@ async def test_only_a_single_port_range_is_measured(
     """A range with room to choose is not a claim on any port inside it."""
     acceptor = _acceptor(FakeSink(), fake_peer, factory_for)
     acceptor.start_offer(
-        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(7)]
 
@@ -763,7 +763,7 @@ async def test_only_a_single_port_range_is_measured(
         ConnId(8),
         SdpOffer("second"),
         out_av_tracks,
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
         port_range=(51810, 51830),
     )
     await acceptor._negotiating[ConnId(8)]
@@ -775,7 +775,7 @@ async def test_only_a_single_port_range_is_measured(
         ConnId(9),
         SdpOffer("third"),
         out_av_tracks,
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
         port_range=(51830, 51830),
     )
     await acceptor._negotiating[ConnId(9)]
@@ -789,12 +789,12 @@ async def test_a_reconnect_keeps_its_own_pinned_port(
     """A re-offer closes its own peer before building the new one."""
     acceptor = _acceptor(FakeSink(), fake_peer, factory_for)
     acceptor.start_offer(
-        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(7)]
 
     acceptor.start_offer(
-        ConnId(7), SdpOffer("again"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(7), SdpOffer("again"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(7)]
     assert acceptor.take_answer(ConnId(7)) is not None
@@ -808,15 +808,15 @@ async def test_a_reconnect_that_stops_pinning_releases_the_port(
     """The new peer gathers where its own range allows, so the old claim is stale."""
     acceptor = _acceptor(FakeSink(), fake_peer, factory_for)
     acceptor.start_offer(
-        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(7)]
 
-    acceptor.start_offer(ConnId(7), SdpOffer("again"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(7), SdpOffer("again"), out_av_tracks, ProtocolVersion.V1)
     await acceptor._negotiating[ConnId(7)]
 
     acceptor.start_offer(
-        ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(8)]
 
@@ -834,18 +834,18 @@ async def test_a_superseded_offer_releases_the_port_it_pinned(
     """
     acceptor = _acceptor(FakeSink(), fake_peer, factory_for)
     acceptor.start_offer(
-        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     superseded = acceptor._negotiating[ConnId(7)]
 
-    acceptor.start_offer(ConnId(7), SdpOffer("again"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(7), SdpOffer("again"), out_av_tracks, ProtocolVersion.V1)
     replacement = acceptor._negotiating[ConnId(7)]
     with pytest.raises(asyncio.CancelledError):
         await superseded
     await replacement
 
     acceptor.start_offer(
-        ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(8)]
 
@@ -858,14 +858,14 @@ async def test_a_dropped_connection_frees_its_pinned_port(
     """The reservation lasts as long as the connection, not the session."""
     acceptor = _acceptor(FakeSink(), fake_peer, factory_for)
     acceptor.start_offer(
-        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(7)]
     fake_peer.fire_connected()
     fake_peer.fire_disconnect()
 
     acceptor.start_offer(
-        ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(8)]
 
@@ -891,13 +891,13 @@ async def test_a_failed_negotiation_frees_its_pinned_port(
 
     acceptor = _acceptor(FakeSink(), fake_peer, refuses)
     acceptor.start_offer(
-        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(7)]
     assert acceptor._pinned_ports == {}
 
     acceptor.start_offer(
-        ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(8)]
 
@@ -910,7 +910,7 @@ async def test_a_reaped_connection_frees_its_pinned_port(
     """A connection reaped for never going live releases its port with its slot."""
     acceptor = _capped_acceptor(fake_peer, factory_for, limit=0, negotiation_timeout=0.05)
     acceptor.start_offer(
-        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(7), SdpOffer("first"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(7)]
 
@@ -918,7 +918,7 @@ async def test_a_reaped_connection_frees_its_pinned_port(
     await deadline
 
     acceptor.start_offer(
-        ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V0, port_range=_PINNED
+        ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V1, port_range=_PINNED
     )
     await acceptor._negotiating[ConnId(8)]
 
@@ -984,7 +984,7 @@ async def test_negotiation_deadline_reaps_a_connection_that_never_goes_live(
     assert fake_peer.closed is True
 
     # The freed slot admits a fresh connection at the single-slot ceiling.
-    acceptor.start_offer(ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(8), SdpOffer("second"), out_av_tracks, ProtocolVersion.V1)
     await acceptor._negotiating[ConnId(8)]
 
 
@@ -1025,7 +1025,7 @@ async def test_a_reconnects_deadline_survives_the_superseded_teardown(
     await deadline
     assert ConnId(7) not in acceptor._conns
     assert ConnId(7) not in acceptor._deadlines
-    acceptor.start_offer(ConnId(8), SdpOffer("third"), out_av_tracks, ProtocolVersion.V0)
+    acceptor.start_offer(ConnId(8), SdpOffer("third"), out_av_tracks, ProtocolVersion.V1)
     await acceptor._negotiating[ConnId(8)]
 
 
@@ -1049,7 +1049,7 @@ async def test_a_failed_negotiation_leaves_no_deadline_behind(
     acceptor = _capped_acceptor(fake_peer, refuses, limit=1, negotiation_timeout=0.05)
     for attempt in range(5):
         acceptor.start_offer(
-            ConnId(100 + attempt), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V0
+            ConnId(100 + attempt), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V1
         )
         await acceptor._negotiating[ConnId(100 + attempt)]
 

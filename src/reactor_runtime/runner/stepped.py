@@ -163,7 +163,7 @@ class StepConnections(Protocol):
         ...
 
     def send_step_reply(
-        self, cid: ConnId, encode: Callable[[ProtocolVersion], tuple[Channel, bytes | str]]
+        self, cid: ConnId, encode: Callable[[ProtocolVersion], tuple[Channel, bytes]]
     ) -> None:
         """Send a reply to a step request on the data channel."""
         ...
