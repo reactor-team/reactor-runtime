@@ -8,6 +8,19 @@ session's output: every output track is published to the room as a LiveKit
 track, and the model's media reaches it through a :class:`RoomPacer`. The room
 gets one copy of the output, whoever subscribes.
 
+An output video track is published on the model's first frame for it. A
+LiveKit video source published before it has been given a frame sends black
+frames at the size it was made with until its first one, so a track published
+at the join would show a viewer already in the room a black picture until the
+model's first frame. The first frame goes into the source before the publish,
+which keeps those black frames out of the room. The room sends the frames
+captured once the track is published, so a viewer's first picture is the
+model's from a few frames after its first. This assumes a model that streams
+its video continuously, as the pacer sends nothing through a gap: a model that
+sends a single frame and then pauses shows no picture until it sends more, and
+capturing that frame again after the publish would not change it, since a
+viewer only gets a picture once a few frames have reached the room.
+
 It drops the messages sent to it: participants are clients of their own and
 receive messages on their own connections.
 """
@@ -16,8 +29,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from livekit import rtc
@@ -48,8 +62,25 @@ AUDIO_QUEUE_MS = 1000
 # per track. Bounded so a room that stops draining cannot grow it.
 _AUDIO_PUMP_MAX = 64
 
-# The size a VideoSource starts at, until the first frame sets its own.
-_INITIAL_VIDEO_SIZE = (1280, 720)
+VideoPublisher = Callable[[str, rtc.VideoSource], Coroutine[Any, Any, None]]
+"""Publish an output video track to the room, given its name and the source that feeds it."""
+
+VIDEO_SOURCE_SIZE = (1280, 720)
+"""The size each output video track's source is made at, whatever the model's frame size.
+
+LiveKit picks a published video track's simulcast layers and bitrate caps from
+the size its source was made at, not from the frames captured into it, so this
+size sets the track's encodings: three layers up to 1280x720 with a 3 Mbps cap
+on the top one. A model's frames of another size are encoded at their own size
+within those caps.
+"""
+
+
+@dataclass
+class _VideoOut:
+    """One output video track: its source, made on the model's first frame for it."""
+
+    source: rtc.VideoSource | None = None
 
 
 @dataclass
@@ -66,9 +97,10 @@ class RoomConnection:
     """The session's system connection to a LiveKit room.
 
     Built by :class:`~reactor_runtime.transport.livekit.room.RoomSession` once
-    the join succeeds and the output tracks are published. The pacer starts
-    with the connection, so the model's first frame is the first frame the
-    room sees.
+    the join succeeds and the output audio tracks are published. Each output
+    video track is published on the model's first frame for it, once that
+    frame is in its source, so the room never shows a black placeholder
+    before the model's picture.
     """
 
     origin = ConnectionOrigin(transport=TRANSPORT_NAME, system=True)
@@ -77,33 +109,48 @@ class RoomConnection:
         self,
         conn_id: ConnId,
         loop: asyncio.AbstractEventLoop,
-        video: Mapping[str, rtc.VideoSource],
         audio: Mapping[str, rtc.AudioSource],
         tracks: Mapping[str, TrackInfo],
         on_close: Callable[[], Awaitable[None]],
         on_input_freed: Callable[[str], None] | None = None,
+        *,
+        publish_video: VideoPublisher,
+        video_source: Callable[[int, int], rtc.VideoSource] = rtc.VideoSource,
     ) -> None:
-        """Bind the connection to the sources of its published tracks.
+        """Bind the connection to its output tracks.
 
         Args:
             conn_id: The id minted for the connection.
-            loop: The loop the room runs on, which an audio source is fed on.
-            video: The video source of each published output video track.
+            loop: The loop the room runs on, which an audio source is fed on
+                and a video track is published on.
             audio: The audio source of each published output audio track.
-            tracks: The model's output tracks, by name.
+            tracks: The model's output tracks, by name. Each video track among
+                them is published on the model's first frame for it.
             on_close: Leaves the room. Awaited once, when the connection
                 closes, so a session that ends leaves its room.
             on_input_freed: Takes the name of each input track the session
                 frees, so the room can start a participant it held back.
+            publish_video: Publishes an output video track, given its name
+                and its source, which the model's first frame for it has
+                already been captured into. Run on *loop*, once per video
+                track, unless the connection has closed by then; the
+                connection keeps sending frames to the source meanwhile. It
+                handles its own failure; one that raises is logged.
+            video_source: Makes a video track's source, given the width and
+                height in :data:`VIDEO_SOURCE_SIZE`.
         """
         self.id = conn_id
         self._on_close = on_close
         self._on_input_freed = on_input_freed
+        video = [name for name, info in tracks.items() if info.kind is TrackKind.VIDEO]
         self.capabilities = ConnectionCapabilities(
             carries_video=bool(video), carries_audio=bool(audio)
         )
         self._loop = loop
-        self._video = dict(video)
+        self._video = {name: _VideoOut() for name in video}
+        self._publish_video = publish_video
+        self._video_source = video_source
+        self._publishing: set[asyncio.Task[None]] = set()
         self._audio = {
             name: _AudioOut(
                 source=source,
@@ -114,12 +161,16 @@ class RoomConnection:
         }
         initial_fps = max((t.rate for t in tracks.values() if t.kind is TrackKind.VIDEO), default=0)
         self._pacer = RoomPacer(
-            {name: tracks[name] for name in video},
             self._send_frame,
             fps=initial_fps or 30.0,
         )
         self._dropped_audio = 0
         self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        """Whether :meth:`close` has started: from then on no video track is published."""
+        return self._closed
 
     def start(self) -> None:
         """Start pacing the model's media into the room."""
@@ -214,15 +265,41 @@ class RoomConnection:
         for name, data in bundle.tracks.items():
             key = name if name in self._video or name in self._audio else data.info.name
             if data.info.kind is TrackKind.VIDEO:
-                source = self._video.get(key)
-                if source is not None:
+                video = self._video.get(key)
+                if video is None:
+                    continue
+                if video.source is None:
+                    if self._closed:
+                        continue
+                    # Given a frame before the track is published, the source sends
+                    # no black placeholder frames into the room. A source whose first
+                    # capture fails is dropped, and the next frame starts over.
+                    source = self._video_source(*VIDEO_SOURCE_SIZE)
                     source.capture_frame(_video_frame(data.data))
+                    video.source = source
+                    self._loop.call_soon_threadsafe(self._start_publish, key, source)
+                else:
+                    video.source.capture_frame(_video_frame(data.data))
             else:
                 out = self._audio.get(key)
                 samples = to_int16_mono(data.data)
                 if out is not None and samples.size:
                     frame = rtc.AudioFrame(samples.tobytes(), out.sample_rate, 1, samples.size)
                     self._loop.call_soon_threadsafe(self._queue_audio, out, frame)
+
+    def _start_publish(self, name: str, source: rtc.VideoSource) -> None:
+        """Publish a video track whose source has its first frame, on the loop."""
+        if self._closed:
+            return
+        task = self._loop.create_task(self._run_publish(name, source), name=f"room-publish-{name}")
+        self._publishing.add(task)
+        task.add_done_callback(self._publishing.discard)
+        task.add_done_callback(_log_publish_failure)
+
+    async def _run_publish(self, name: str, source: rtc.VideoSource) -> None:
+        # The task can start after close() has begun, while it waits for the pacer.
+        if not self._closed:
+            await self._publish_video(name, source)
 
     def _queue_audio(self, out: _AudioOut, frame: rtc.AudioFrame) -> None:
         """Queue one frame for its track's pump, dropping the oldest when full."""
@@ -269,6 +346,12 @@ class RoomConnection:
                     logger.exception("feeding an audio frame to the room failed; dropping it")
                 else:
                     logger.debug("feeding an audio frame to the room failed; dropping it")
+
+
+def _log_publish_failure(task: asyncio.Task[None]) -> None:
+    """Log a video publish that raised instead of handling its own failure."""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.error("publishing a video track failed", exc_info=error)
 
 
 def _video_frame(data: np.ndarray) -> rtc.VideoFrame:

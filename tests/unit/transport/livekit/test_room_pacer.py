@@ -46,7 +46,7 @@ class Sink:
 
 def make_pacer(depth: int = 10) -> tuple[RoomPacer, Sink]:
     sink = Sink()
-    return RoomPacer({"main_video": VIDEO}, sink, queue_depth=depth), sink
+    return RoomPacer(sink, queue_depth=depth), sink
 
 
 def test_the_first_frame_the_room_sees_is_the_models() -> None:
@@ -96,6 +96,66 @@ def test_a_plain_flush_cuts_to_one_black_frame_at_the_last_size() -> None:
     black = sink.seen[1].tracks
     assert set(black) == {"main_video"}  # no audio rides the black frame
     assert black["main_video"].data.shape == (4, 4, 3)
+
+
+def test_a_plain_flush_sends_black_only_on_tracks_with_a_frame_each_at_its_size() -> None:
+    side = TrackInfo(name="side_video", kind=TrackKind.VIDEO, direction=TrackDirection.OUT)
+    sink = Sink()
+    pacer = RoomPacer(sink)
+    pacer.submit(av_chunk([9]))
+    pacer._emit_one_tick()
+    sized = MediaBundle(
+        tracks={"side_video": TrackData(info=side, data=np.full((1, 2, 6, 3), 4, np.uint8))}
+    )
+    pacer.submit(MediaChunk(bundle=sized, fps=25.0, n_frames=1))
+    pacer._emit_one_tick()
+
+    pacer.flush()
+    pacer._emit_one_tick()
+
+    black = sink.seen[2].tracks
+    assert {name: track.data.shape for name, track in black.items()} == {
+        "main_video": (4, 4, 3),
+        "side_video": (2, 6, 3),
+    }
+
+
+def test_a_plain_flush_sends_no_black_on_a_video_track_with_no_frame_yet() -> None:
+    sink = Sink()
+    pacer = RoomPacer(sink)
+    audio_only = MediaBundle(
+        tracks={"main_audio": TrackData(info=AUDIO, data=np.zeros((1, 960), np.int16))}
+    )
+    pacer.submit(MediaChunk(bundle=audio_only, fps=25.0, n_frames=1))
+    pacer._emit_one_tick()
+
+    pacer.flush()
+    pacer._emit_one_tick()
+
+    # A video track with no frame yet is not published: a black frame would be its
+    # first, and would publish it.
+    assert len(sink.seen) == 1
+
+
+def test_a_plain_flush_sends_no_black_on_a_track_whose_first_frame_the_sink_refused() -> None:
+    seen: list[MediaBundle] = []
+
+    def refuse_first(bundle: MediaBundle) -> None:
+        if not seen:
+            seen.append(bundle)
+            raise RuntimeError("the source refused the frame")
+        seen.append(bundle)
+
+    pacer = RoomPacer(refuse_first)
+    pacer.submit(av_chunk([9]))
+    pacer._emit_one_tick()
+
+    pacer.flush()
+    pacer._emit_one_tick()
+
+    # The track never took a frame, so it is not published: a black frame would
+    # publish it with black first.
+    assert len(seen) == 1
 
 
 def test_a_hold_flush_drops_the_queue_and_sends_nothing() -> None:
