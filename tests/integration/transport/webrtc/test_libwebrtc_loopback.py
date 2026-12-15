@@ -1158,7 +1158,7 @@ async def test_a_flush_of_the_audio_silences_it_while_the_video_plays_on() -> No
         SdpOffer(sdp=offer_sdp),
         tracks,
         WebRtcConfig(ice_gathering_timeout_ms=4000),
-        ProtocolVersion.V0,
+        ProtocolVersion.V1,
     )
     peer.on_message(lambda *_: None)
     peer.on_media(lambda *_: None)
