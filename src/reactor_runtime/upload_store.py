@@ -16,6 +16,7 @@ bytes a handler needs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from dataclasses import dataclass
 
@@ -95,6 +96,10 @@ class UploadStore:
         self._activity: dict[UploadId, asyncio.Event] = {}
         # Advanced by clear(), so a fetch that started before it gives up at once.
         self._epoch = 0
+        # When each upload id last made progress, on the event loop's monotonic
+        # clock. A fetch measures its idle time from this, so a part that arrives
+        # in the same loop step as the wait's deadline still counts.
+        self._progress_at: dict[UploadId, float] = {}
 
     def create_slot(
         self, name: str, mime_type: str, size: int, upload_id: UploadId | None = None
@@ -185,6 +190,7 @@ class UploadStore:
             upload_id: The slot's id, from :meth:`create_slot`.
         """
         if upload_id in self._slots:
+            self._progress_at[upload_id] = asyncio.get_running_loop().time()
             self._signal(upload_id)
 
     async def fetch(self, upload_id: UploadId, wait_seconds: float = 0.0) -> UploadedFile:
@@ -226,15 +232,18 @@ class UploadStore:
         if wait_seconds <= 0:
             raise UnknownUploadError(upload_id)
         epoch = self._epoch
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         while True:
-            try:
-                await asyncio.wait_for(self._activity_event(upload_id).wait(), wait_seconds)
-            except TimeoutError:
-                # The bytes can complete in the same loop step the wait times out.
-                slot = self._slots.get(upload_id)
-                if self._epoch == epoch and slot is not None and slot.data is not None:
-                    return UploadedFile(name=slot.name, mime_type=slot.mime_type, data=slot.data)
-                raise UnknownUploadError(upload_id) from None
+            last = max(started, self._progress_at.get(upload_id, started))
+            remaining = last + wait_seconds - loop.time()
+            if remaining <= 0:
+                raise UnknownUploadError(upload_id)
+            # The bytes, or a part of them, can arrive in the same loop step the
+            # wait times out, so a timeout only leads to a re-check of the slot
+            # and the idle time.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._activity_event(upload_id).wait(), remaining)
             if self._epoch != epoch:
                 raise UnknownUploadError(upload_id)
             slot = self._slots.get(upload_id)
@@ -249,6 +258,7 @@ class UploadStore:
         """
         self._slots.clear()
         self._epoch += 1
+        self._progress_at.clear()
         activity, self._activity = self._activity, {}
         for event in activity.values():
             event.set()

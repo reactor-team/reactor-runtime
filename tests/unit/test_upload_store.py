@@ -169,6 +169,32 @@ async def test_fetch_fails_once_the_bytes_stop_arriving() -> None:
     await task
 
 
+async def test_progress_at_the_idle_deadline_keeps_the_fetch_waiting() -> None:
+    # A part lands in the same loop step as the wait's deadline: the fetch counts
+    # it as progress and keeps waiting for the rest of the bytes.
+    store = UploadStore()
+    upload_id = store.create_slot("big.bin", "application/octet-stream", 2)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 0.05
+    loop.call_at(deadline, store.note_progress, upload_id)
+    loop.call_at(deadline + 0.03, store.put, upload_id, b"ok")
+
+    file = await store.fetch(upload_id, wait_seconds=0.05)
+
+    assert file.data == b"ok"
+
+
+async def test_bytes_completed_at_the_idle_deadline_are_returned() -> None:
+    store = UploadStore()
+    upload_id = store.create_slot("a.bin", "application/octet-stream", 2)
+    loop = asyncio.get_running_loop()
+    loop.call_at(loop.time() + 0.05, store.put, upload_id, b"ok")
+
+    file = await store.fetch(upload_id, wait_seconds=0.05)
+
+    assert file.data == b"ok"
+
+
 def test_progress_for_an_unreserved_id_is_ignored() -> None:
     store = UploadStore()
     store.note_progress("nobody")
