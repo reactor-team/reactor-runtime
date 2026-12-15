@@ -593,14 +593,18 @@ async def test_bounding_the_process_exit_arms_a_fresh_deadline(
     assert exits == [1]
 
 
+_CRASH_GATE = threading.Event()
+
+
 class _CrashingModel(ReactorApp):
-    """A model whose run loop dies as soon as it starts."""
+    """A model whose run loop dies once the test releases its gate."""
 
     output: _GatedOut
 
     def load(self, config_path: Path | None) -> None: ...
 
     async def run(self) -> None:
+        await asyncio.to_thread(_CRASH_GATE.wait, 5.0)
         raise RuntimeError("gpu fell off")
 
 
@@ -614,6 +618,7 @@ async def test_a_crashed_model_ends_the_service_in_seconds_with_a_subscriber_att
 ) -> None:
     _no_signals(monkeypatch)
     _intercept_exit(monkeypatch)
+    _CRASH_GATE.clear()
     monkeypatch.setattr(
         "reactor_runtime.runner.runner.import_model_class", lambda ref: _CrashingModel
     )
@@ -643,12 +648,14 @@ async def test_a_crashed_model_ends_the_service_in_seconds_with_a_subscriber_att
         async with httpx.AsyncClient() as client, client.stream("GET", url) as stream:
             assert stream.status_code == 200
             started_at = asyncio.get_running_loop().time()
+            _CRASH_GATE.set()
             await asyncio.wait_for(task, timeout=10.0)
             elapsed = asyncio.get_running_loop().time() - started_at
         assert elapsed < 5.0
         assert _state(runner) is SessionState.TERMINATED
         assert service.exit_code == 1
     finally:
+        _CRASH_GATE.set()
         if not task.done():
             service.request_shutdown()
             await asyncio.wait_for(task, timeout=10.0)
