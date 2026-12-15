@@ -1145,6 +1145,81 @@ async def test_outbound_audio_plays_at_its_pitch_whatever_rate_its_track_declare
         client.pc = None  # type: ignore[assignment]
 
 
+async def test_a_flush_of_the_audio_silences_it_while_the_video_plays_on() -> None:
+    factory = _get_factory(WebRtcConfig())
+    client = await _Client.create(factory)
+    offer_sdp = await client.create_offer()
+    tracks = client.track_map(audio_rate=48_000)
+    connected = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    peer, answer = await libwebrtc_peer_factory(
+        ConnId(1),
+        SdpOffer(sdp=offer_sdp),
+        tracks,
+        WebRtcConfig(ice_gathering_timeout_ms=4000),
+        ProtocolVersion.V0,
+    )
+    peer.on_message(lambda *_: None)
+    peer.on_media(lambda *_: None)
+    peer.on_ping(lambda: None)
+    peer.on_connected(connected.set)
+    peer.on_disconnect(lambda: None)
+
+    stop_trickle = asyncio.Event()
+    trickle_task = asyncio.create_task(_trickle_until(client, peer, stop_trickle))
+    try:
+        await client.accept_answer(answer.sdp)
+        assert await _reached(connected), "peer connection never reached connected"
+        assert await asyncio.to_thread(client.audio_track_seen.wait, _TIMEOUT_S)
+        assert await asyncio.to_thread(client.video_track_seen.wait, _TIMEOUT_S)
+        peer.resume_track("out_video")
+        peer.resume_track("out_audio")
+        video_info, audio_info = tracks.tracks[0].info, tracks.tracks[1].info
+
+        def tone(index: int) -> np.ndarray:
+            t = np.arange(index * 480, (index + 1) * 480) / 48_000
+            return (8_000 * np.sin(2 * np.pi * 440.0 * t)).astype(np.int16).reshape(1, -1)
+
+        # A tone queued 200 ms ahead of the wire, as a pacer leaves it, then sent
+        # in real time with a video frame every 40 ms; after 400 ms the audio is
+        # flushed and only the video goes on.
+        for index in range(20):
+            peer.send_media(
+                MediaBundle(tracks={"out_audio": TrackData(info=audio_info, data=tone(index))})
+            )
+        started = loop.time()
+        for tick in range(80):
+            tracks_now = {}
+            if tick < 40:
+                tracks_now["out_audio"] = TrackData(info=audio_info, data=tone(20 + tick))
+            if tick % 4 == 0:
+                tracks_now["out_video"] = TrackData(info=video_info, data=_solid_frame(tick))
+            if tick == 40:
+                peer.flush_media(tracks=frozenset({"out_audio"}))
+                video_at_flush = client.received_video
+                heard_at_flush = len(client.received_pcm)
+            if tracks_now:
+                peer.send_media(MediaBundle(tracks=tracks_now))
+            await asyncio.sleep(max(0.0, started + (tick + 1) * 0.01 - loop.time()))
+        await asyncio.sleep(0.2)
+
+        def loud(frames: list[tuple[bytes, int, int]]) -> int:
+            return sum(np.abs(np.frombuffer(p, np.int16)).max() > 1_000 for p, _, _ in frames)
+
+        assert client.received_video - video_at_flush >= 5, "the video stopped at the flush"
+        assert loud(client.received_pcm[:heard_at_flush]) > 10, "no tone before the flush"
+        # Each frame is 10 ms. Without the flush the 200 ms queued ahead of the
+        # wire, about 20 frames of tone, would still arrive; what does arrive is
+        # what was already on its way.
+        assert loud(client.received_pcm[heard_at_flush:]) < 12, "the queued tone played on"
+    finally:
+        stop_trickle.set()
+        trickle_task.cancel()
+        await peer.close()
+        client.pc = None  # type: ignore[assignment]
+
+
 def _first_video_codec(sdp: str) -> str:
     """The `rtpmap` codec name for the first payload type on the `m=video` line."""
     video_line = next(line for line in sdp.splitlines() if line.startswith("m=video"))

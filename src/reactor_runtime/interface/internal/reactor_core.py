@@ -18,7 +18,7 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast, get_type_hints
@@ -45,7 +45,7 @@ from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.internal.input_buffer import InputBuffer
 from reactor_runtime.interface.internal.subclass_guard import refuse_replaced_private_names
 from reactor_runtime.interface.tracks import MediaInput, Metadata, Output
-from reactor_runtime.interface.tracks.output import encode_metadata
+from reactor_runtime.interface.tracks.output import all_output_tracks, encode_metadata
 
 if TYPE_CHECKING:
     # The app package imports this module, so the step type is named for the
@@ -128,12 +128,13 @@ class MediaOps:
 
     Attributes:
         flush: Drop queued media, then cut playout to black, or with ``True``
-            keep the last frame on screen.
+            keep the last frame on screen. The second argument names the
+            tracks to drop, or is ``None`` for every track.
         set_rate: Re-pace queued media at a new frames-per-second immediately.
         set_depth: Bound how many frames may queue between model and wire.
     """
 
-    flush: Callable[[bool], None]
+    flush: Callable[[bool, frozenset[str] | None], None]
     set_rate: Callable[[float], None]
     set_depth: Callable[[int], None]
 
@@ -143,7 +144,8 @@ class OutputStream:
 
     Emission and playout control in one place: :meth:`emit` hands a finished
     output downstream, :attr:`fps` is the live playout rate, and :meth:`flush`
-    drops everything queued and cuts playout to black, or holds the last frame.
+    drops everything queued, or only the tracks it names, and cuts playout to
+    black, or holds the last frame.
 
     There is no single buffer behind this handle — queued media lives
     downstream, in each connection's own pacer and transport — so every operation fans out
@@ -248,7 +250,7 @@ class OutputStream:
             await asyncio.to_thread(core._out_media, chunk)
         await asyncio.sleep(0)
 
-    def flush(self, *, hold: bool = False) -> None:
+    def flush(self, *, hold: bool = False, tracks: Collection[str] | None = None) -> None:
         """Drop queued media on every connection, then cut playout to black or hold it.
 
         Call it when generation resets or restarts, so nothing of the old
@@ -260,16 +262,33 @@ class OutputStream:
         the cut. The session recording is not flushed — a playout cut is not
         an archive boundary.
 
+        With *tracks*, only the named output tracks lose their queued media:
+        the frames queued on every other track keep playing at their pace,
+        and a producer blocked in :meth:`emit` carries on with the rest of its
+        chunk, without the named tracks. ``flush(hold=True,
+        tracks=["main_audio"])`` stops a model's sound at once while the
+        picture already queued plays on. A connection whose transport cannot
+        drop single tracks drops all of its queued media instead, so a flushed
+        track never plays past the cut.
+
         Args:
             hold: Keep the last frame on screen instead of cutting to black,
                 until the next emitted frame replaces it. For a model that
                 cuts what it was saying and carries on rendering, such as an
-                avatar returning to idle.
+                avatar returning to idle. With *tracks*, it applies to the
+                named video tracks only.
+            tracks: The names of the output tracks to flush, or ``None`` (the
+                default) for every track.
+
+        Raises:
+            ValueError: *tracks* is empty, or names a track that no output of
+                the model declares.
         """
+        names = None if tracks is None else _flushed_tracks(tracks)
         ops = self._core._media_ops
         if ops is not None:
             self._core._flushes += 1
-            ops.flush(hold)
+            ops.flush(hold, names)
 
 
 @dataclass(frozen=True)
@@ -1046,6 +1065,19 @@ class ReactorCore:
             if isinstance(hint, type) and issubclass(hint, base) and hint is not base:
                 return attr_name, hint
         return None
+
+
+def _flushed_tracks(tracks: Collection[str]) -> frozenset[str]:
+    """The output track names a flush names, checked."""
+    if isinstance(tracks, str):
+        raise ValueError(f"tracks must be a collection of track names, not the string {tracks!r}")
+    names = frozenset(tracks)
+    if not names:
+        raise ValueError("tracks names no track: pass None to flush every track")
+    unknown = sorted(names - all_output_tracks().keys())
+    if unknown:
+        raise ValueError(f"tracks names {unknown}, which no output declares")
+    return names
 
 
 def _discard_taken_files(copying: asyncio.Future[dict[str, bytes | OwnedLocalFile]]) -> None:

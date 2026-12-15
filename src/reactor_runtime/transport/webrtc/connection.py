@@ -319,16 +319,20 @@ class WebRTCConnection:
         """
         self._pacer.submit(chunk)
 
-    def flush_media(self, *, hold: bool = False) -> None:
+    def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         """Drop this connection's queued media, then cut playout to black or hold it.
 
         The pacer's queue goes first, so nothing more is handed to the peer,
         then what the peer still holds for the wire, both between two pacer
         ticks: once this returns, no frame queued before it reaches the wire.
+        With *tracks*, only those tracks are dropped, at both stages.
         """
         with self._pacer.between_ticks():
-            self._pacer.flush(hold=hold)
-            self._peer.flush_media()
+            self._pacer.flush(hold=hold, tracks=tracks)
+            if tracks is None:
+                self._peer.flush_media()
+            else:
+                self._peer.flush_media(tracks=tracks)
 
     def set_media_rate(self, fps: float) -> None:
         """Re-pace this connection's queued media at *fps* immediately."""

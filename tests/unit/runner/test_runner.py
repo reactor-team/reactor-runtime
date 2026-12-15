@@ -230,7 +230,7 @@ class FakeConnection:
 
     def send_media(self, chunk: MediaChunk) -> None: ...
 
-    def flush_media(self, *, hold: bool = False) -> None:
+    def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         self.flushed = True
 
     def set_media_rate(self, fps: float) -> None:
@@ -520,7 +520,7 @@ def test_a_hold_flush_reaches_every_connection_as_a_hold() -> None:
     held: list[ConnId] = []
 
     class Holding(FakeConnection):
-        def flush_media(self, *, hold: bool = False) -> None:
+        def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
             if hold:
                 held.append(self.id)
 
@@ -4188,6 +4188,51 @@ async def test_a_chunk_emitted_before_a_flush_reaches_no_connection_once_it_land
 
     assert played == [after]
     assert recorded == [before, after]
+
+
+async def test_a_chunk_emitted_before_a_flush_of_some_tracks_plays_without_them(
+    started_runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    played: list[MediaChunk] = []
+
+    class Playing(FakeConnection):
+        def send_media(self, chunk: MediaChunk) -> None:
+            played.append(chunk)
+
+    started_runner.start_session({})
+    started_runner.connection_opened(Playing(1))
+    monkeypatch.setattr(started_runner._recorder, "on_chunk", lambda c: None)
+    audio = TrackData(
+        info=TrackInfo(name="sound", kind=TrackKind.AUDIO), data=np.ones((1, 480), np.int16)
+    )
+    bundle = MediaBundle(tracks={**_video_bundle().tracks, "sound": audio})
+    before = MediaChunk(bundle=bundle, fps=30.0, n_frames=1, flushes=0)
+
+    started_runner._flush_media(True, frozenset({"sound"}))
+    started_runner._emit_media(before)
+
+    (sent,) = played
+    assert set(sent.bundle.tracks) == {"main"}
+
+
+async def test_a_chunk_left_with_no_track_by_a_flush_reaches_no_connection(
+    started_runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    played: list[MediaChunk] = []
+
+    class Playing(FakeConnection):
+        def send_media(self, chunk: MediaChunk) -> None:
+            played.append(chunk)
+
+    started_runner.start_session({})
+    started_runner.connection_opened(Playing(1))
+    monkeypatch.setattr(started_runner._recorder, "on_chunk", lambda c: None)
+    before = MediaChunk(bundle=_video_bundle(), fps=30.0, n_frames=1, flushes=0)
+
+    started_runner._flush_media(True, frozenset({"main"}))
+    started_runner._emit_media(before)
+
+    assert played == []
 
 
 async def test_every_output_track_the_model_declares_starts_at_zero(

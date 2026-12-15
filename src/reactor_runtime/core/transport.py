@@ -107,7 +107,7 @@ class Connection(Protocol):
         room for it.
         """
 
-    def flush_media(self, *, hold: bool = False) -> None:
+    def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         """Drop this connection's queued media, then cut playout to black or hold it.
 
         Drops what the connection holds for its wire as well as what its pacer
@@ -115,6 +115,12 @@ class Connection(Protocol):
         it. With *hold*, no black frame is sent and the last frame stays on
         screen until new media arrives. A plain flush is called with no
         argument.
+
+        With *tracks*, only the named tracks are dropped, matched by a bundle's
+        key or a track's own name: what is queued on every other track plays
+        on at its pace, and *hold* applies to the named video tracks only. A
+        connection that cannot drop single tracks leaves the keyword out, and
+        is then given a flush of every track instead.
         """
 
     def set_media_rate(self, fps: float) -> None:

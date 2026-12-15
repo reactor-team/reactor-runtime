@@ -85,7 +85,7 @@ class FakeConnection:
         self._outbound()
         self.media.append(chunk)
 
-    def flush_media(self, *, hold: bool = False) -> None:
+    def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         self._outbound()
         self.flushed = True
 
@@ -635,7 +635,7 @@ def test_a_hold_flush_reaches_every_connection_as_a_hold() -> None:
     held: list[ConnId] = []
 
     class Holding(FakeConnection):
-        def flush_media(self, *, hold: bool = False) -> None:
+        def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
             if hold:
                 held.append(self.id)
 
@@ -664,6 +664,56 @@ def test_a_flush_still_reaches_a_connection_without_the_hold_argument(hold: bool
     cm.flush_media(hold=hold)
 
     assert conn.flushed
+
+
+def test_a_flush_of_some_tracks_reaches_every_connection_with_them() -> None:
+    flushed: list[tuple[bool, frozenset[str] | None]] = []
+
+    class Tracking(FakeConnection):
+        def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
+            flushed.append((hold, tracks))
+
+    cm, _ = waiting_manager()
+    cm.register(Tracking(1))
+
+    cm.flush_media(hold=True, tracks=frozenset({"main_audio"}))
+
+    assert flushed == [(True, frozenset({"main_audio"}))]
+
+
+@pytest.mark.parametrize("hold", [False, True])
+def test_a_connection_without_the_tracks_argument_flushes_every_track(hold: bool) -> None:
+    # A flushed track must not play past the cut, so the whole queue goes.
+    flushed: list[bool] = []
+
+    class Unaware(FakeConnection):
+        """A transport written before the flush of some tracks."""
+
+        def flush_media(self, *, hold: bool = False) -> None:  # type: ignore[ty:invalid-method-override]  # the old shape under test
+            flushed.append(hold)
+
+    cm, _ = waiting_manager()
+    cm.register(cast(Connection, Unaware(1)))
+
+    cm.flush_media(hold=hold, tracks=frozenset({"main_audio"}))
+
+    assert flushed == [hold]
+
+
+def test_a_trimmed_chunk_reaches_the_connections_and_none_stops_the_fan_out() -> None:
+    cm, _ = waiting_manager()
+    a, b = FakeConnection(1), FakeConnection(2)
+    cm.register(a)
+    cm.register(b)
+    trimmed = MediaChunk(bundle=MediaBundle(), fps=24.0, n_frames=1)
+    answers: list[MediaChunk | None] = [trimmed, None]
+
+    cm.broadcast_media(
+        MediaChunk(bundle=MediaBundle(), fps=30.0, n_frames=1), trim=lambda c: answers.pop(0)
+    )
+
+    assert a.media == [trimmed]
+    assert b.media == []
 
 
 def test_set_media_rate_reaches_every_connection() -> None:

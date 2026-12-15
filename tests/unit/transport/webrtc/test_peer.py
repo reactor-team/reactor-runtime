@@ -1056,6 +1056,38 @@ def test_a_flush_clears_every_audio_track() -> None:
     assert peer._audio_bufs == {}
 
 
+def test_a_flush_of_one_track_leaves_the_other_audio_track_buffered() -> None:
+    peer, _, _ = _two_audio_peer()
+    peer._push_bundle(_two_audio_bundle())
+
+    peer.flush_media(tracks=frozenset({"voice"}))
+
+    assert set(peer._audio_bufs) == {"music"}
+
+
+def test_a_waiting_bundle_loses_only_the_track_a_flush_names() -> None:
+    peer, video, _ = _wired_peer()
+    peer.send_media(_av_bundle())
+
+    peer.flush_media(tracks=frozenset({"a"}))
+    peer._push_bundle(*peer._frame_queue.get_nowait())
+
+    assert len(video.pushed) == 1
+    assert peer._audio_bufs.get("a") is None
+
+
+def test_audio_flushed_mid_push_is_dropped_and_other_tracks_are_not() -> None:
+    peer, _, _ = _two_audio_peer()
+    flushes = peer._flushes
+    peer.flush_media(tracks=frozenset({"voice"}))
+    samples = np.ones(_AUDIO_FRAME_SAMPLES, dtype=np.int16)
+
+    peer._enqueue_audio("voice", samples, flushes)
+    peer._enqueue_audio("music", samples, flushes)
+
+    assert set(peer._audio_bufs) == {"music"}
+
+
 def test_what_a_flush_drops_is_not_counted_as_dropped_media() -> None:
     peer, _, _ = _wired_peer()
     for _ in range(3):

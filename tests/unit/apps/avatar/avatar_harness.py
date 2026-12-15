@@ -86,6 +86,7 @@ class Harness[AppT: ReactorAvatarApp]:
         self.reports: list[CompletedStep] = []
         self.refusals: list[StepRefusal] = []
         self.flushes: list[bool] = []
+        self.flushed_tracks: list[frozenset[str] | None] = []
         app.load(None)
         if portrait:
             app._avatar.default_portrait = PORTRAIT
@@ -95,7 +96,7 @@ class Harness[AppT: ReactorAvatarApp]:
             addressed=lambda *args: self.addressed.append(args),
             media=self.chunks.append,
             media_ops=MediaOps(
-                flush=self.flushes.append, set_rate=lambda rate: None, set_depth=lambda depth: None
+                flush=self._flush, set_rate=lambda rate: None, set_depth=lambda depth: None
             ),
             step=self.reports.append,
         )
@@ -104,6 +105,10 @@ class Harness[AppT: ReactorAvatarApp]:
         app._inbound_q = self.queue
         self.tasks: list[asyncio.Task[None]] = []
         self._requests = 0
+
+    def _flush(self, hold: bool, tracks: frozenset[str] | None) -> None:
+        self.flushes.append(hold)
+        self.flushed_tracks.append(tracks)
 
     async def start(self, *, stepped: bool = False, starting_input: bool = False) -> None:
         """Start the loops and a session; a client connects unless the session is stepped."""

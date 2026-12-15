@@ -543,8 +543,12 @@ class WebRTCPeer:
         self._frame_queue: queue.Queue[tuple[MediaBundle, float, int]] = queue.Queue(
             maxsize=_FRAME_QUEUE_MAX
         )
-        # Bumped by flush_media(), under both _video_lock and _audio_lock.
+        # Bumped by flush_media(), under both _video_lock and _audio_lock, with
+        # the count at the last flush of every track and at the last flush of
+        # each track a flush named.
         self._flushes = 0
+        self._full_flush_at = 0
+        self._track_flush_at: dict[str, int] = {}
         # Held from the last flush-count check to the video frame's push, so a
         # flush lands before the check or after the frame is on the wire.
         self._video_lock = threading.Lock()
@@ -1286,14 +1290,17 @@ class WebRTCPeer:
         ``track.push_pcm()``.
 
         A bundle queued under an earlier flush count was queued before a
-        flush that has since landed, and is dropped whole; the count is checked
-        again under the flush's lock right before a video frame is pushed.
+        flush that has since landed, and is dropped whole, or loses the tracks
+        that flush named; the count is checked again under the flush's lock
+        right before a video frame is pushed.
         """
-        if flushes is not None and flushes != self._flushes:
+        if self._flushed(flushes):
             return
         for track_name, data in bundle.tracks.items():
             info = data.info
             if track_name in self._paused_tracks or info.name in self._paused_tracks:
+                continue
+            if self._flushed(flushes, track_name, info.name):
                 continue
             name = self._attached_name(track_name, info)
             if name is None:
@@ -1307,8 +1314,8 @@ class WebRTCPeer:
                 metadata = data.metadata if isinstance(data.metadata, bytes) else None
                 with self._video_lock:
                     # A flush can land while the frame converts.
-                    if flushes is not None and flushes != self._flushes:
-                        return
+                    if self._flushed(flushes, track_name, info.name):
+                        continue
                     # Deliberately unstamped: see the module's Audio/video sync note.
                     self._out_tracks[name].push_video_frame(bgra, width, height, user_data=metadata)
                 if queued_at is not None:
@@ -1324,7 +1331,13 @@ class WebRTCPeer:
                     ):
                         self.frame_stages.add(name, stage, ms * 1000.0)
             else:
-                self._enqueue_audio(name, to_int16_mono(data.data), flushes, rate=info.rate)
+                self._enqueue_audio(
+                    name,
+                    to_int16_mono(data.data),
+                    flushes,
+                    rate=info.rate,
+                    keys=(track_name, info.name),
+                )
 
     def _at_wire_rate(
         self, name: str, rate: float, samples: npt.NDArray[np.int16]
@@ -1364,6 +1377,7 @@ class WebRTCPeer:
         flushes: int | None = None,
         *,
         rate: float = 0.0,
+        keys: tuple[str, ...] = (),
     ) -> None:
         """Append mono samples to *name*'s outbound buffer at 48 kHz, capping its depth.
 
@@ -1377,14 +1391,16 @@ class WebRTCPeer:
         complaint about the sound.
 
         Samples from a bundle queued before a flush that landed while the
-        bundle was being pushed are dropped; the check shares the flush's lock.
+        bundle was being pushed are dropped, when that flush named the track
+        (by *name* or any of *keys*) or every track; the check shares the
+        flush's lock.
         So are samples of a bundle still converting when the peer is done:
         the check shares the lock its buffers are dropped under.
         """
         if not samples.size:
             return
         with self._audio_lock:
-            if flushes is not None and flushes != self._flushes:
+            if self._flushed(flushes, name, *keys):
                 return
             if self._stop_event.is_set():
                 return
@@ -1518,7 +1534,7 @@ class WebRTCPeer:
         if self._stop_event.is_set():
             self._empty_frame_queue()
 
-    def flush_media(self) -> None:
+    def flush_media(self, *, tracks: frozenset[str] | None = None) -> None:
         """Drop the media this peer still holds for the wire.
 
         The bundles waiting for the drain thread are dropped, along with any
@@ -1528,16 +1544,40 @@ class WebRTCPeer:
         model sends audio again, so each track's sample clock keeps running.
         Nothing dropped here counts as dropped media: the model asked for it.
 
+        With *tracks*, only those tracks are dropped: the waiting bundles keep
+        their other tracks, and only the named audio tracks lose their buffer.
+
         Once this returns, no frame queued before it reaches the wire: the
         last checks before a video push and an audio push share its locks.
         """
         with self._video_lock, self._audio_lock:
             self._flushes += 1
-            self._empty_frame_queue()
-            self._audio_bufs.clear()
-            # Audio after the cut is a new stretch: nothing the resampler holds
-            # from before it may reach the wire.
-            self._audio_converters.clear()
+            if tracks is None:
+                self._full_flush_at = self._flushes
+                self._empty_frame_queue()
+                self._audio_bufs.clear()
+                # Audio after the cut is a new stretch: nothing the resampler holds
+                # from before it may reach the wire.
+                self._audio_converters.clear()
+                return
+            for name in tracks:
+                self._track_flush_at[name] = self._flushes
+            for name in [n for n in self._audio_bufs if n in tracks]:
+                del self._audio_bufs[name]
+            for name in [n for n in self._audio_converters if n in tracks]:
+                del self._audio_converters[name]
+
+    def _flushed(self, flushes: int | None, *names: str) -> bool:
+        """Whether media queued under the flush count *flushes* was cut since.
+
+        A flush of every track cuts it; with *names*, so does a flush that
+        named one of them.
+        """
+        if flushes is None or flushes == self._flushes:
+            return False
+        if self._full_flush_at > flushes:
+            return True
+        return any(self._track_flush_at.get(name, 0) > flushes for name in names)
 
     def _drop_outbound_media(self) -> None:
         """Drop what the pumps had not taken yet, once the peer is done.

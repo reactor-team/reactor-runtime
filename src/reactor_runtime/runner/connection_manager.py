@@ -148,19 +148,19 @@ def _deliver(conn: Connection, operation: str, act: Callable[[Connection], None]
 
 def _flush_holding(conn: Connection) -> None:
     """Flush *conn* keeping its picture, or plainly when its transport cannot hold."""
-    if _takes_hold(conn.flush_media):
+    if _takes(conn.flush_media, "hold"):
         conn.flush_media(hold=True)
     else:
         conn.flush_media()
 
 
-def _takes_hold(flush_media: Callable[..., None]) -> bool:
-    """Whether a connection's ``flush_media`` accepts the ``hold`` keyword."""
+def _takes(flush_media: Callable[..., None], keyword: str) -> bool:
+    """Whether a connection's ``flush_media`` accepts *keyword*."""
     try:
         params = inspect.signature(flush_media).parameters
     except (TypeError, ValueError):
         return False
-    return "hold" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+    return keyword in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
 
 
 def _observe(conn: MessageObserver, act: Callable[[MessageObserver], None]) -> None:
@@ -692,7 +692,11 @@ class ConnectionManager:
             conn.send_message(frame)
 
     def broadcast_media(
-        self, chunk: MediaChunk, *, abort: Callable[[], bool] | None = None
+        self,
+        chunk: MediaChunk,
+        *,
+        abort: Callable[[], bool] | None = None,
+        trim: Callable[[MediaChunk], MediaChunk | None] | None = None,
     ) -> list[ConnId]:
         """Send a media chunk to every connection whose wire carries media.
 
@@ -706,6 +710,11 @@ class ConnectionManager:
                 the rest of the fan-out. The runner points it at its flush
                 generation so a chunk flushed mid-broadcast reaches no
                 further connection.
+            trim: Applied to the chunk before each connection; it returns the
+                chunk to send, or ``None`` to send nothing more. The runner
+                points it at the tracks flushed since the chunk was emitted,
+                so a flush of some tracks that lands mid-broadcast takes them
+                out of the rest of the fan-out.
 
         Returns:
             The connections that carry video and took the chunk.
@@ -714,23 +723,34 @@ class ConnectionManager:
         for cid, conn in list(self._by_id.items()):
             if abort is not None and abort():
                 break
+            sent = chunk if trim is None else trim(chunk)
+            if sent is None:
+                break
             caps = conn.capabilities
             if caps.carries_video or caps.carries_audio:
-                took = _deliver(conn, "broadcast_media", lambda c: c.send_media(chunk))
+                took = _deliver(conn, "broadcast_media", lambda c, s=sent: c.send_media(s))
                 if took and caps.carries_video:
                     video.append(cid)
         return video
 
-    def flush_media(self, *, hold: bool = False) -> None:
+    def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         """Drop every connection's queued media, then cut playout to black or hold it.
 
         A plain flush calls ``flush_media()`` with no argument, so a connection
         written before the hold flush existed still takes it. A hold flush
         gives such a connection a plain flush instead: it loses the picture,
-        but still drops what it queued.
+        but still drops what it queued. A flush of some *tracks* gives a
+        connection whose ``flush_media`` takes no ``tracks`` a flush of all of
+        them, so a flushed track never plays past the cut there.
         """
         for conn in self._by_id.values():
-            if hold:
+            if tracks is not None and _takes(conn.flush_media, "tracks"):
+                _deliver(
+                    conn,
+                    "flush_media",
+                    lambda c: c.flush_media(hold=hold, tracks=tracks),
+                )
+            elif hold:
                 _deliver(conn, "flush_media", _flush_holding)
             else:
                 _deliver(conn, "flush_media", lambda c: c.flush_media())

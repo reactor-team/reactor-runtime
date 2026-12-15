@@ -373,7 +373,10 @@ Each names the public symbol whose docstring states it.
   supply its `output.mp4` that way. A `LocalFile` returned here is copied after
   `process_output()` returns, so the file must outlive the method.
 - **`self.output.flush(hold=True)`** drops queued frames and keeps the last one
-  on screen instead of cutting to black; `flush()` cuts.
+  on screen instead of cutting to black; `flush()` cuts. With `tracks`, only the
+  named output tracks are dropped and the rest play on:
+  `flush(hold=True, tracks=["main_audio"])` stops the sound and keeps the
+  picture already queued.
 - **The system client.** A session started with a starting input or a step
   count has one `reactor_runtime.ClientInfo` with `system=True`; it fires
   `@connected` like any client, and nothing sent to it is delivered. Count

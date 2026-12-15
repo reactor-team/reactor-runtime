@@ -212,14 +212,16 @@ class RoomConnection:
         if self._on_input_freed is not None and not self._closed:
             self._on_input_freed(name)
 
-    def flush_media(self, *, hold: bool = False) -> None:
+    def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         """Drop the queued media, the audio waiting for the room included.
 
         Each audio source's own queue is cleared, so the sound stops at the
-        cut rather than up to :data:`AUDIO_QUEUE_MS` later.
+        cut rather than up to :data:`AUDIO_QUEUE_MS` later. With *tracks*,
+        only those tracks are dropped, and only the named audio tracks'
+        sources are cleared.
         """
-        self._pacer.flush(hold=hold)
-        self._loop.call_soon_threadsafe(self._clear_audio)
+        self._pacer.flush(hold=hold, tracks=tracks)
+        self._loop.call_soon_threadsafe(self._clear_audio, tracks)
 
     def set_media_rate(self, fps: float) -> None:
         """Re-pace the queued media at *fps* immediately."""
@@ -308,13 +310,16 @@ class RoomConnection:
             self._dropped_audio += 1
         out.pending.put_nowait(frame)
 
-    def _clear_audio(self) -> None:
+    def _clear_audio(self, tracks: frozenset[str] | None = None) -> None:
         """Drop the audio waiting for each source and the audio each source queues.
 
-        Each source is cleared on its own: one whose queue cannot be cleared is
+        With *tracks*, only the sources of those tracks are cleared. Each
+        source is cleared on its own: one whose queue cannot be cleared is
         logged and does not keep the other tracks playing.
         """
         for name, out in self._audio.items():
+            if tracks is not None and name not in tracks:
+                continue
             while not out.pending.empty():
                 out.pending.get_nowait()
             try:

@@ -9,7 +9,7 @@ the import graph.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import Any, NewType
@@ -372,6 +372,24 @@ class MediaBundle:
     def get_tracks_by_kind(self, kind: TrackKind) -> list[TrackData]:
         """Return the tracks matching *kind*."""
         return [track for track in self.tracks.values() if track.info.kind == kind]
+
+    def without(self, names: Collection[str]) -> MediaBundle:
+        """Return a bundle without the tracks named in *names*, or this one when it has none.
+
+        A track is matched by its key in :attr:`tracks` or by its own name, as a
+        producer may key a bundle by either.
+        """
+        if not names or not any(
+            key in names or data.info.name in names for key, data in self.tracks.items()
+        ):
+            return self
+        return MediaBundle(
+            tracks={
+                key: data
+                for key, data in self.tracks.items()
+                if key not in names and data.info.name not in names
+            }
+        )
 
     @property
     def frame_count(self) -> int:

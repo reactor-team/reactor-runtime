@@ -247,6 +247,20 @@ async def test_a_hold_flush_keeps_the_last_frame_and_still_flushes_the_peer(
     await conn.close()
 
 
+async def test_a_flush_of_some_tracks_reaches_the_pacer_and_the_peer(
+    fake_peer: FakePeer,
+    factory_for: Callable[..., WebRtcPeerFactory],
+    out_av_tracks: TrackMap,
+) -> None:
+    conn = await _connect(fake_peer, factory_for(fake_peer), out_av_tracks)
+
+    conn.flush_media(hold=True, tracks=frozenset({"main_audio"}))
+
+    assert set(conn._pacer._track_flush_at) == {"main_audio"}
+    assert fake_peer.flushed_tracks == [frozenset({"main_audio"})]
+    await conn.close()
+
+
 async def test_send_media_stops_pacing_after_close(
     fake_peer: FakePeer,
     factory_for: Callable[..., WebRtcPeerFactory],

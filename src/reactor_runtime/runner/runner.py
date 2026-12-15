@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
 import importlib.metadata
 import itertools
@@ -355,10 +356,15 @@ class Runner(ServiceComponent, ConnectionSink):
         self._media_rate: float | None = None
         self._media_depth: int | None = None
         # Bumped by every flush. A media fan-out captures it at entry and
-        # abandons the remaining connections when it moves, so a flush that
-        # lands mid-broadcast cuts every connection, not just the one whose
-        # pacer happened to be blocked.
+        # abandons the remaining connections when a flush of every track
+        # lands after it, so a flush that lands mid-broadcast cuts every
+        # connection, not just the one whose pacer happened to be blocked.
         self._media_generation = 0
+        # The generation of the last flush of every track, and of the last
+        # flush of each track a flush named: a chunk emitted before a flush of
+        # some tracks goes on without them.
+        self._full_flush_at = 0
+        self._track_flush_at: dict[str, int] = {}
         # One codec per wire version, built on first use. Inbound decode is
         # driven by the version a connection negotiated; outbound encode picks
         # the codec for each target connection, so a mixed-version session is
@@ -1997,7 +2003,9 @@ class Runner(ServiceComponent, ConnectionSink):
         # reach this point after the flush, and must not play.
         generation = self._media_generation if chunk.flushes is None else chunk.flushes
         sent = self._connections.broadcast_media(
-            chunk, abort=lambda: self._media_generation != generation
+            chunk,
+            abort=lambda: self._full_flush_at > generation,
+            trim=lambda c: self._without_flushed(c, generation),
         )
         # Media from an earlier session (its session-end hook, say) reached
         # nobody for this session's steps.
@@ -2008,15 +2016,30 @@ class Runner(ServiceComponent, ConnectionSink):
         # short: a playout cut is not an archive boundary.
         self._recorder.on_chunk(chunk)
 
-    def _flush_media(self, hold: bool = False) -> None:
+    def _flush_media(self, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         """Drop queued media in every connection, then cut playout to black or hold it.
 
-        The model's ``output.flush()`` lands here. The recorder is not
-        flushed: its stream is the session's archive, and a playout cut is
-        not an archive boundary.
+        The model's ``output.flush()`` lands here. With *tracks*, only those
+        tracks are dropped. The recorder is not flushed: its stream is the
+        session's archive, and a playout cut is not an archive boundary.
         """
         self._media_generation += 1
-        self._connections.flush_media(hold=hold)
+        if tracks is None:
+            self._full_flush_at = self._media_generation
+        else:
+            for name in tracks:
+                self._track_flush_at[name] = self._media_generation
+        self._connections.flush_media(hold=hold, tracks=tracks)
+
+    def _without_flushed(self, chunk: MediaChunk, generation: int) -> MediaChunk | None:
+        """*chunk* without the tracks flushed since *generation*, or ``None`` when none is left."""
+        flushed = {name for name, at in self._track_flush_at.items() if at > generation}
+        if not flushed:
+            return chunk
+        bundle = chunk.bundle.without(flushed)
+        if not bundle.tracks:
+            return None
+        return dataclasses.replace(chunk, bundle=bundle, n_frames=bundle.frame_count)
 
     def _set_media_rate(self, fps: float) -> None:
         """Re-pace every connection now and remember the rate for new ones."""
