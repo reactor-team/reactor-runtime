@@ -296,7 +296,7 @@ class _AvatarLoop:
         self._drain(s, now)
         plan = s.planner.next(s.replies, now)
         if plan is None:
-            await self._sleep(s.planner.wait(now))
+            await self._sleep(s.planner.wait(s.replies, now))
             return None
         if s.portrait is None:
             await self._fail(

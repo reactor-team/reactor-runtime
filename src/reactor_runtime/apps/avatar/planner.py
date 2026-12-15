@@ -5,13 +5,15 @@ emitted finishes playing, counted from the frames it handed over at the
 playout rate. The playback reports and ``avatar_state`` are timed on it.
 
 :class:`Planner` decides what the next ``generate()`` call renders. A reply's
-speech goes first, once a chunk of it is in or its end has arrived, as soon
-as the queued video has dropped to one render time plus a margin: the next
-chunk then lands before playback runs out, with the margin to spare. The
-margin covers a call that renders slower than usual, so it follows the spread
-of the recent render times: :data:`SPEECH_MARGIN_FLOOR_S` for a model whose
-render times barely vary, up to one chunk for one whose render times vary by
-a chunk or more, and one chunk until :data:`RENDER_WINDOW_MIN` calls have
+speech goes first, once a chunk of it is in or its end has arrived. The first
+call of a reply that opens over silent frames renders at once, since those
+frames are dropped when it lands. Every other speech call starts as soon as
+the queued video has dropped to one render time plus a margin, so it lands
+before playback runs out with the margin to spare. The margin covers a call
+that renders slower than usual, so it follows the recent render times:
+:data:`SPEECH_MARGIN_FLOOR_S` plus how much slower than the smoothed render
+time the slowest of the last :data:`RENDER_WINDOW` calls took, never more
+than one chunk, and one chunk until :data:`RENDER_WINDOW_MIN` calls have
 been timed. Otherwise the planner waits until the queued video runs low, then
 plans a silent call, or a listening one while the user talks.
 
@@ -21,7 +23,6 @@ the caller passes, so a test drives it by hand.
 
 from __future__ import annotations
 
-import math
 from collections import deque
 from dataclasses import dataclass
 
@@ -39,9 +40,6 @@ RENDER_WINDOW = 16
 
 RENDER_WINDOW_MIN = 8
 """How many calls must be timed before the speech margin drops below one chunk."""
-
-RENDER_SPREAD_PERCENTILE = 95
-"""The percentile of the recent render times the speech margin covers."""
 
 MIN_WAIT_S = 0.005
 """The shortest the loop waits before asking the planner again, in seconds."""
@@ -136,25 +134,27 @@ class Planner:
     def speech_margin(self) -> float:
         """Seconds of video, beyond one render time, still queued when a reply's next call starts.
 
-        How much slower than the smoothed render time a recent call took, at
-        :data:`RENDER_SPREAD_PERCENTILE`, plus :data:`SPEECH_MARGIN_FLOOR_S`;
-        never above one chunk, and one chunk until :data:`RENDER_WINDOW_MIN`
-        calls have been timed.
+        How much slower than the smoothed render time the slowest of the last
+        :data:`RENDER_WINDOW` calls took, plus :data:`SPEECH_MARGIN_FLOOR_S`:
+        one slow call keeps the margin up until it leaves the window. Never
+        above one chunk, and one chunk until :data:`RENDER_WINDOW_MIN` calls
+        have been timed.
         """
         chunk = self.pacing.chunk_seconds
         if len(self.recent) < RENDER_WINDOW_MIN:
             return chunk
-        times = sorted(self.recent)
-        slow = times[math.ceil(len(times) * RENDER_SPREAD_PERCENTILE / 100) - 1]
-        spread = max(slow - self.render_s, 0.0)
+        spread = max(max(self.recent) - self.render_s, 0.0)
         return min(SPEECH_MARGIN_FLOOR_S + spread, chunk)
 
     def next(self, replies: Replies, now: float) -> Plan | None:
         """Return what the next call renders, or ``None`` to wait."""
         lead = self.playout.lead(now)
         reply = replies.next_speech()
-        if reply is not None and (reply.pending >= self.pacing.chunk_samples or reply.ended):
-            if lead > self.render_s + self.speech_margin:
+        if reply is not None and self._ready(reply):
+            if (
+                not self._opens_over_silence(reply, now)
+                and lead > self.render_s + self.speech_margin
+            ):
                 return None
             return Plan("speech", reply)
         if lead > self.render_s + IDLE_MARGIN_S:
@@ -163,10 +163,20 @@ class Planner:
             return Plan("listening")
         return Plan("silent")
 
-    def wait(self, now: float) -> float:
-        """How long until the queued video runs low enough for a silent call, bounded."""
-        due = self.playout.lead(now) - (self.render_s + IDLE_MARGIN_S)
+    def wait(self, replies: Replies, now: float) -> float:
+        """How long until the next call is due, bounded: a reply's speech call, or a silent one."""
+        reply = replies.next_speech()
+        margin = self.speech_margin if reply is not None and self._ready(reply) else IDLE_MARGIN_S
+        due = self.playout.lead(now) - (self.render_s + margin)
         return min(max(due, MIN_WAIT_S), MAX_WAIT_S)
+
+    def _ready(self, reply: Reply) -> bool:
+        """Whether *reply* has a call's worth of speech in, or its end has arrived."""
+        return reply.pending >= self.pacing.chunk_samples or reply.ended
+
+    def _opens_over_silence(self, reply: Reply, now: float) -> bool:
+        """Whether *reply*'s first call would land on silent frames only, which it drops."""
+        return not reply.blocks and not reply.rendering and self.speech_until <= now
 
     def rendered(self, elapsed: float) -> None:
         """Count a call that took *elapsed* seconds to render."""

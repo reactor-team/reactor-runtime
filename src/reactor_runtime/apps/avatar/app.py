@@ -102,6 +102,16 @@ class ReactorAvatarApp(ReactorApp):
     thread, so commands land while it renders. A session's first call renders
     when the session starts, so its first frame is ready when a client joins.
 
+    How far ahead of playback the class renders is not a setting. A reply's
+    first call renders as soon as a chunk of it is in, or its end has arrived,
+    when only silent frames are queued: they are dropped when it lands. Each
+    later call starts once the queued video drops to one measured render time
+    plus a margin: 0.1 s plus how much slower than the smoothed render time
+    the slowest of the last 16 calls took, at most one chunk, and one chunk
+    until 8 calls have been timed. A model that renders in steady times keeps
+    about 0.1 s queued, so its controls reach the screen sooner and an
+    interrupt has less rendered video behind it.
+
     Experimental: this class and its contract may change in a minor release.
 
     Class attributes:
