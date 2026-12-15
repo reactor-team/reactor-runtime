@@ -99,10 +99,8 @@ class _Call:
     # a call that carries speech.
     epoch: int
     controls: dict[str, Any]
+    # How long generate() took for this call, once it returned.
     elapsed: float = 0.0
-    # When the call was handed to the model, on perf_counter: its frames may
-    # come back with a later call.
-    handed: float = 0.0
 
 
 @dataclass
@@ -132,7 +130,7 @@ class _Session:
     calls: int = 0
     failed: bool = False
     rendering: _Call | None = None
-    preroll: tuple[_Call, asyncio.Future[AvatarOutput]] | None = None
+    preroll: tuple[_Call, asyncio.Future[tuple[AvatarOutput, float]]] | None = None
     # Calls handed to the model whose frames come back with a later call, earliest first.
     waiting: deque[_Call] = field(default_factory=deque)
     clip_waiting: deque[_Clipped] = field(default_factory=deque)
@@ -267,6 +265,9 @@ class _AvatarLoop:
         tasks = [loop.create_task(self._pump(s)), loop.create_task(self._report(s))]
         try:
             while live() and s is self.session and not s.failed:
+                # The session's first call binds the portrait, so its render
+                # time is not representative of steady-state pacing.
+                timed = s.preroll is None
                 if s.preroll is not None:
                     call, future = s.preroll
                     s.preroll = None
@@ -277,6 +278,10 @@ class _AvatarLoop:
                     call, future = planned, self._start_render(planned)
                 output = await self._finish_render(call, future)
                 if output is not None:
+                    if timed and s is self.session:
+                        # The render time of the call that just returned: with a
+                        # pipelined model its frames show an earlier call.
+                        s.planner.rendered(call.elapsed)
                     shown = await self._match(call, *output)
                     if shown is not None:
                         await self._land(*shown)
@@ -365,19 +370,24 @@ class _AvatarLoop:
             return speech
         return _resample(speech, SPEECH_RATE, rate, speech.size * rate // SPEECH_RATE)
 
-    def _start_render(self, call: _Call) -> asyncio.Future[AvatarOutput]:
+    def _start_render(self, call: _Call) -> asyncio.Future[tuple[AvatarOutput, float]]:
         call.session.rendering = call
-        call.elapsed = call.handed = time.perf_counter()
+
+        def render() -> tuple[AvatarOutput, float]:
+            started = time.perf_counter()
+            output = self.app.generate(call.input)
+            return output, time.perf_counter() - started
+
         loop = asyncio.get_running_loop()
-        return loop.run_in_executor(self.render_pool, self.app.generate, call.input)
+        return loop.run_in_executor(self.render_pool, render)
 
     async def _finish_render(
-        self, call: _Call, future: asyncio.Future[AvatarOutput]
+        self, call: _Call, future: asyncio.Future[tuple[AvatarOutput, float]]
     ) -> tuple[npt.NDArray[np.uint8], npt.NDArray[np.int16] | None] | None:
         """Wait for a call to render; its frames and audio, or ``None`` when the model failed."""
         s = call.session
         try:
-            output = await future
+            output, elapsed = await future
             checked = _checked_output(output, self.pacing.chunk_frames)
         except _LOST_MODEL:
             raise
@@ -387,7 +397,7 @@ class _AvatarLoop:
         finally:
             if s.rendering is call:
                 s.rendering = None
-        call.elapsed = time.perf_counter() - call.elapsed
+        call.elapsed = elapsed
         return checked
 
     async def _match(
@@ -418,8 +428,6 @@ class _AvatarLoop:
     async def _land(self, call: _Call, frames: npt.NDArray[np.uint8]) -> None:
         """Pair a call's frames with their speech, put it on the clock, emit and report it."""
         s = call.session
-        if s is self.session:
-            s.planner.rendered(time.perf_counter() - call.handed)
         reply = call.reply
         if reply is not None:
             reply.rendering -= call.speech_samples
