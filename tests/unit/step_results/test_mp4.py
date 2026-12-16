@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +18,8 @@ from reactor_runtime.core import (
     TrackInfo,
     TrackKind,
 )
-from reactor_runtime.step_results import VideoUsage, write_mp4
-from reactor_runtime.step_results.mp4 import _video_options
+from reactor_runtime.step_results import VideoUsage, mp4, write_mp4
+from reactor_runtime.step_results.mp4 import _available_cpus, _part_count, _video_options
 
 _CONFIG = StepResultsConfig(enabled=True)
 
@@ -252,6 +253,119 @@ def test_only_an_h265_track_shorter_than_three_frames_turns_b_frames_off(
 
     assert ("bframes=0" in h265["x265-params"].split(":")) is bframes_off
     assert "x264-params" not in h264
+
+
+def _ramp(count: int) -> np.ndarray:
+    """*count* flat gray frames, each one shade lighter than the last."""
+    shades = np.linspace(16, 235, count).astype(np.uint8)
+    return np.broadcast_to(shades[:, None, None, None], (count, 48, 64, 3)).copy()
+
+
+@pytest.fixture
+def cpus(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
+    """Set how many CPUs the encoder sees, so a track's part count is fixed."""
+
+    def set_cpus(count: int) -> None:
+        monkeypatch.setattr(mp4, "_available_cpus", lambda: count)
+
+    return set_cpus
+
+
+@pytest.mark.parametrize(("count", "parts"), [(128, 4), (125, 4), (65, 2)])
+def test_a_long_h264_track_is_encoded_in_parts_that_play_as_one(
+    tmp_path: Path, cpus: Callable[[int], None], count: int, parts: int
+) -> None:
+    cpus(64)
+    path = tmp_path / "output.mp4"
+    frames = _ramp(count)
+    samples = np.zeros((1, 48_000 * 6), dtype=np.int16)
+    (entry,) = write_mp4(
+        path, _bundle(_video("main_video", frames), _audio("main_audio", samples)), 24, _CONFIG
+    )
+
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        packets = [packet for packet in container.demux(stream) if packet.size]
+        container.seek(0)
+        pictures = list(container.decode(stream))
+    # Every frame plays once, in order, at its shade and one frame after the last.
+    assert len(pictures) == count
+    shades = np.array([picture.to_ndarray(format="gray").mean() for picture in pictures])
+    assert np.abs(shades - frames[:, 0, 0, 0]).max() < 4
+    assert [round(picture.time * 24) for picture in pictures] == list(range(count))
+    # Each part opens on a keyframe; a part has 31 frames or more.
+    assert sum(packet.is_keyframe for packet in packets) == parts
+    dts = [packet.dts for packet in packets]
+    assert dts == sorted(dts)
+    assert len(set(dts)) == len(dts)
+    assert (entry.frames, entry.width, entry.height, entry.fps) == (count, 64, 48, 24.0)
+    _, audio = _decoded(path)
+    assert audio["samples"] >= 48_000 * 6
+
+
+def test_a_track_in_parts_keeps_a_fractional_frame_rate(
+    tmp_path: Path, cpus: Callable[[int], None]
+) -> None:
+    cpus(64)
+    path = tmp_path / "output.mp4"
+    (entry,) = write_mp4(path, _bundle(_video("main_video", _ramp(96))), 30000 / 1001, _CONFIG)
+
+    (video,) = _decoded(path)
+    assert video["frames"] == 96
+    assert float(video["rate"]) == pytest.approx(29.97, abs=0.01)
+    assert entry.duration_s == pytest.approx(96 * 1001 / 30000)
+
+
+def test_a_process_with_one_cpu_encodes_a_long_track_in_one_piece(
+    tmp_path: Path, cpus: Callable[[int], None]
+) -> None:
+    cpus(1)
+    path = tmp_path / "output.mp4"
+    write_mp4(path, _bundle(_video("main_video", _ramp(128))), 24, _CONFIG)
+
+    with av.open(str(path)) as container:
+        packets = [packet for packet in container.demux(video=0) if packet.size]
+    assert sum(packet.is_keyframe for packet in packets) == 1
+    assert len(packets) == 128
+
+
+@pytest.mark.parametrize(
+    ("codec", "frames", "parts"),
+    [
+        ("h264", 1, 1),
+        ("h264", 61, 1),
+        ("h264", 62, 2),
+        ("h264", 124, 4),
+        ("h264", 600, 4),
+        ("h265", 600, 1),
+    ],
+)
+def test_only_a_long_h264_track_is_encoded_in_parts(codec: str, frames: int, parts: int) -> None:
+    assert _part_count(StepResultsConfig(enabled=True, video_codec=codec), frames) == parts
+
+
+@pytest.mark.parametrize(
+    ("cpu_max", "affinity", "cpus"),
+    [
+        ("6400000 100000\n", 128, 64),
+        ("6400000 100000\n", 2, 2),
+        ("150000 100000\n", 8, 1),
+        ("max 100000\n", 8, 8),
+        (None, 8, 8),
+    ],
+)
+def test_the_cpus_are_the_fewer_of_the_cpu_limit_and_those_it_may_run_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cpu_max: str | None,
+    affinity: int,
+    cpus: int,
+) -> None:
+    limit = tmp_path / "cpu.max"
+    if cpu_max is not None:
+        limit.write_text(cpu_max)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(affinity)), raising=False)
+    assert _available_cpus(limit) == cpus
 
 
 def test_the_file_is_laid_out_to_play_while_it_downloads(tmp_path: Path) -> None:
