@@ -18,7 +18,7 @@ from reactor_runtime.core import (
     TrackKind,
 )
 from reactor_runtime.step_results import VideoUsage, write_mp4
-from reactor_runtime.step_results.mp4 import _video_options
+from reactor_runtime.step_results.mp4 import _available_cpus, _part_count, _video_options
 
 _CONFIG = StepResultsConfig(enabled=True)
 
@@ -252,6 +252,81 @@ def test_only_an_h265_track_shorter_than_three_frames_turns_b_frames_off(
 
     assert ("bframes=0" in h265["x265-params"].split(":")) is bframes_off
     assert "x264-params" not in h264
+
+
+def _ramp(count: int) -> np.ndarray:
+    """*count* flat gray frames, each one shade lighter than the last."""
+    shades = np.linspace(16, 235, count).astype(np.uint8)
+    return np.broadcast_to(shades[:, None, None, None], (count, 48, 64, 3)).copy()
+
+
+def test_a_long_h264_track_is_encoded_in_parts_that_play_as_one(tmp_path: Path) -> None:
+    path = tmp_path / "output.mp4"
+    frames = _ramp(128)
+    samples = np.zeros((1, 48_000 * 6), dtype=np.int16)
+    (entry,) = write_mp4(
+        path, _bundle(_video("main_video", frames), _audio("main_audio", samples)), 24, _CONFIG
+    )
+
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        packets = [packet for packet in container.demux(stream) if packet.size]
+        container.seek(0)
+        shades = [picture.to_ndarray(format="gray").mean() for picture in container.decode(stream)]
+    # Every frame plays once, in order, at its shade.
+    assert len(shades) == 128
+    assert np.abs(np.array(shades) - frames[:, 0, 0, 0]).max() < 4
+    # Four parts of 32 frames, each opening on a keyframe.
+    assert sum(packet.is_keyframe for packet in packets) == 4
+    dts = [packet.dts for packet in packets]
+    assert dts == sorted(dts)
+    assert len(set(dts)) == len(dts)
+    assert (entry.frames, entry.width, entry.height, entry.fps) == (128, 64, 48, 24.0)
+    _, audio = _decoded(path)
+    assert audio["samples"] >= 48_000 * 6
+
+
+def test_a_track_in_parts_keeps_a_fractional_frame_rate(tmp_path: Path) -> None:
+    path = tmp_path / "output.mp4"
+    (entry,) = write_mp4(path, _bundle(_video("main_video", _ramp(96))), 30000 / 1001, _CONFIG)
+
+    (video,) = _decoded(path)
+    assert video["frames"] == 96
+    assert float(video["rate"]) == pytest.approx(29.97, abs=0.01)
+    assert entry.duration_s == pytest.approx(96 * 1001 / 30000)
+
+
+@pytest.mark.parametrize(
+    ("codec", "frames", "parts"),
+    [
+        ("h264", 1, 1),
+        ("h264", 63, 1),
+        ("h264", 64, 2),
+        ("h264", 124, 3),
+        ("h264", 600, 4),
+        ("h265", 600, 1),
+    ],
+)
+def test_only_a_long_h264_track_is_encoded_in_parts(codec: str, frames: int, parts: int) -> None:
+    assert _part_count(StepResultsConfig(enabled=True, video_codec=codec), frames) == parts
+
+
+@pytest.mark.parametrize(("cpu_max", "cpus"), [("6400000 100000\n", 64), ("150000 100000\n", 1)])
+def test_the_container_cpu_limit_sets_the_cpus(tmp_path: Path, cpu_max: str, cpus: int) -> None:
+    limit = tmp_path / "cpu.max"
+    limit.write_text(cpu_max)
+    assert _available_cpus(limit) == cpus
+
+
+@pytest.mark.parametrize("cpu_max", ["max 100000\n", None])
+def test_without_a_cpu_limit_the_cpus_are_those_it_may_run_on(
+    tmp_path: Path, cpu_max: str | None
+) -> None:
+    limit = tmp_path / "cpu.max"
+    if cpu_max is not None:
+        limit.write_text(cpu_max)
+    expected = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    assert _available_cpus(limit) == expected
 
 
 def test_the_file_is_laid_out_to_play_while_it_downloads(tmp_path: Path) -> None:
