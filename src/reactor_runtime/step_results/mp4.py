@@ -49,8 +49,9 @@ _X265_REORDER_FRAMES = 3
 # 124-frame 768x1344 track took 0.85 s in one piece and 0.52 s in four parts
 # of eight threads each, at the same quality against the frames. Each part
 # opens on a keyframe, so a track in four parts is about 9% larger. A part
-# shorter than this many frames would spend most of its size on that keyframe.
-_PART_MIN_FRAMES = 32
+# shorter than this many frames would spend most of its size on that keyframe;
+# at 31, a 124-frame track (a 5 s clip at 24 fps) splits in four.
+_PART_MIN_FRAMES = 31
 _MOST_PARTS = 4
 _MOST_THREADS_PER_PART = 8
 _CPU_MAX = Path("/sys/fs/cgroup/cpu.max")
@@ -68,9 +69,10 @@ def write_mp4(
     ``int16`` mono samples, played at the track's rate. The file is moved to
     a progressive layout, so it plays while it downloads.
 
-    An H.264 track of 64 frames or more is encoded in up to four parts at the
-    same time and joined into one stream; each part opens on a keyframe, so
-    the track holds one keyframe per part.
+    An H.264 track of 62 frames or more is encoded in up to four parts at the
+    same time, never more parts than the CPUs the process may use, and joined
+    into one stream; each part opens on a keyframe, so the track holds one
+    keyframe per part.
 
     A file that fails part-way is removed, so *path* holds either a whole file
     or nothing.
@@ -191,16 +193,19 @@ def _encode_parts(
     """Encode *frames* in parts at the same time, or return ``None`` for one piece.
 
     Only an H.264 track of at least two parts of :data:`_PART_MIN_FRAMES` is
-    split, into at most :data:`_MOST_PARTS`. Each part is a whole MP4 encoded
+    split, into at most :data:`_MOST_PARTS` and never more parts than the CPUs
+    the process may use, so a one-CPU process encodes in one piece. Each part
+    is a whole MP4 encoded
     by its own libx264 encoder on its own thread, with the CPUs the process may
     use shared between them. The parts' streams have the same parameters and
     headers, so their packets join into one stream: each part opens on a
     keyframe, and its timestamps are moved to where its first frame plays.
     """
-    count = _part_count(config, len(frames))
+    cpus = _available_cpus()
+    count = min(_part_count(config, len(frames)), cpus)
     if count < 2:
         return None
-    threads = max(1, min(_MOST_THREADS_PER_PART, _available_cpus() // count))
+    threads = max(1, min(_MOST_THREADS_PER_PART, cpus // count))
     bounds = [len(frames) * index // count for index in range(count + 1)]
     with ThreadPoolExecutor(max_workers=count) as pool:
         buffers = list(
@@ -257,17 +262,18 @@ def _part_count(config: StepResultsConfig, frame_count: int) -> int:
 def _available_cpus(cpu_max: Path = _CPU_MAX) -> int:
     """Return how many CPUs the process may use.
 
-    A container's CPU limit (cgroup v2 ``cpu.max``) counts first: a process
-    in a limited container still sees every CPU of its host. Without a limit,
-    it is the CPUs the process may run on.
+    It is the CPUs the process may run on, lowered to the container's CPU
+    limit (cgroup v2 ``cpu.max``) when there is one: a process in a limited
+    container still sees every CPU of its host, and a container can set both
+    limits.
     """
+    on_host = hasattr(os, "sched_getaffinity")
+    cpus = len(os.sched_getaffinity(0)) if on_host else (os.cpu_count() or 1)
     with contextlib.suppress(OSError, ValueError):
         quota, period = cpu_max.read_text().split()[:2]
         if quota != "max":
-            return max(1, int(quota) // int(period))
-    if hasattr(os, "sched_getaffinity"):
-        return len(os.sched_getaffinity(0))
-    return os.cpu_count() or 1
+            cpus = min(cpus, max(1, int(quota) // int(period)))
+    return cpus
 
 
 def _add_video(
