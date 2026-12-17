@@ -47,9 +47,25 @@ def is_runtime_class(cls: type) -> bool:
     return module == "reactor_runtime" or module.startswith("reactor_runtime.")
 
 
+RUNTIME_GENERATED_ATTR = "__reactor_runtime_generated__"
+"""Marks a value the runtime itself sets on a model's class, such as a generated handler.
+
+A private name that holds a value with this attribute set to ``True`` is the
+runtime's, not the model's, so :func:`refuse_replaced_private_names` lets it
+take the place of the runtime's own.
+"""
+
+
 def private_names(cls: type) -> set[str]:
-    """Return the private names *cls* defines or annotates in its own body, dunders excluded."""
-    names = set(vars(cls)) | set(own_annotations(cls, evaluated=False))
+    """Return the private names *cls* defines or annotates in its own body, dunders excluded.
+
+    A name whose value the runtime generated (see :data:`RUNTIME_GENERATED_ATTR`)
+    is left out.
+    """
+    own = vars(cls)
+    names = {name for name in own if not getattr(own[name], RUNTIME_GENERATED_ATTR, False)} | set(
+        own_annotations(cls, evaluated=False)
+    )
     return {
         name
         for name in names

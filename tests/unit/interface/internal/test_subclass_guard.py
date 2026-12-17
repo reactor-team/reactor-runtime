@@ -5,6 +5,7 @@ import pytest
 
 from reactor_runtime import ReactorApp
 from reactor_runtime.interface.internal.subclass_guard import (
+    RUNTIME_GENERATED_ATTR,
     is_runtime_class,
     private_names,
     refuse_replaced_private_names,
@@ -111,3 +112,18 @@ def test_every_private_attribute_the_runtime_sets_is_declared_on_its_class() -> 
         *(private_names(base) for base in type(app).__mro__ if is_runtime_class(base))
     )
     assert actual - declared == set()
+
+
+def test_a_value_the_runtime_generated_may_take_a_private_name() -> None:
+    def _fail(self: Any, envelope: Any, failure: Any) -> None:
+        pass
+
+    setattr(_fail, RUNTIME_GENERATED_ATTR, True)
+
+    class Generated(ReactorApp):
+        pass
+
+    Generated._fail = _fail
+
+    refuse_replaced_private_names(Generated)
+    assert "_fail" not in private_names(Generated)
