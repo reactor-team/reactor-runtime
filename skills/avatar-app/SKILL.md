@@ -55,7 +55,8 @@ class Talker(ReactorAvatarApp):
   one call. Later speech calls start at one measured render time plus a
   margin. After warm-up the margin is 0.1 s plus the spread of recent render
   times, capped at one chunk. With steady render times, about 0.1 s of the
-  previous video remains when the next chunk arrives.
+  previous video remains when the next chunk arrives, so between 0.1 s and
+  one chunk plus 0.1 s stays queued while a reply plays.
 - **Reset per session** in a `@session_started` hook. The class runs it before
   the session's first call and never while a call renders.
 - **Never write `run()`**, and never a private name the class already uses: a

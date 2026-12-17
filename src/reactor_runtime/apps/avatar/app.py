@@ -110,7 +110,8 @@ class ReactorAvatarApp(ReactorApp):
     is 0.1 s plus how much longer the slowest of the last 16 calls took than
     the smoothed render time, capped at one chunk. The first 8 timed calls
     use a full chunk. At steady render times about 0.1 s of the previous
-    video remains when the next chunk arrives.
+    video remains when the next chunk arrives, so between 0.1 s and one chunk
+    plus 0.1 s stays queued while a reply plays.
 
     Experimental: this class and its contract may change in a minor release.
 
