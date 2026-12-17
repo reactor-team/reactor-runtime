@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 from collections.abc import Iterator
 
 import pytest
@@ -23,16 +24,42 @@ from endurance.report import DEFAULT_OUTPUT_DIR
 DESCRIPTION = (
     "Each cycle starts a session of a fake talking avatar under a fresh id. A v1 client "
     "that publishes nothing joins, receives the avatar's frames until 60 come back, and "
-    "once a second pushes a short reply as a stream to agent_audio, cutting every third "
-    "with clear_buffer and leaving that stream open. The session is then stopped, and "
-    "the runtime is read once it is ready again: the avatar must hold no reply or call."
+    "once a second pushes a short reply as a stream to agent_audio; every third is longer "
+    "and is cut with clear_buffer while its first frames play, leaving that stream open. "
+    "The avatar's on_interrupt() flushes "
+    "{flush}. The session is then stopped, and the runtime is read once it is ready "
+    "again: the avatar must hold no reply, call or interrupted reply."
 )
+
+_FLUSHES = {
+    "all": "the whole output, as the class's default does",
+    "audio": "only the sound, so the frames already rendered play out silent",
+    "none": "nothing, so the frames already rendered play out with their speech",
+}
+
+
+def _flushes_some_tracks() -> bool:
+    """Whether this runtime's output.flush() can flush only some tracks."""
+    from reactor_runtime.interface.internal.reactor_core import OutputStream
+
+    return "tracks" in inspect.signature(OutputStream.flush).parameters
+
+
+@pytest.fixture(params=list(_FLUSHES))
+def flush(request: pytest.FixtureRequest) -> str:
+    """What the avatar's on_interrupt() flushes in this run."""
+    if request.param != "all" and not _flushes_some_tracks():
+        pytest.skip("this runtime leaves the frames of an interrupt to no model")
+    return request.param
 
 
 @pytest.fixture
-def runtime(request: pytest.FixtureRequest) -> Iterator[RuntimeProcess]:
+def runtime(
+    request: pytest.FixtureRequest, flush: str, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[RuntimeProcess]:
     """A runtime serving the fake avatar, its log kept beside the reports."""
     DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ENDURANCE_AVATAR_FLUSH", flush)
     proc = RuntimeProcess(
         DEFAULT_OUTPUT_DIR / f"{request.node.name}-runtime.log",
         model_dir=SUITE_DIR / "model-avatar",
@@ -44,7 +71,7 @@ def runtime(request: pytest.FixtureRequest) -> Iterator[RuntimeProcess]:
         proc.stop()
 
 
-async def test_avatar_session_churn(runtime: RuntimeProcess) -> None:
+async def test_avatar_session_churn(runtime: RuntimeProcess, flush: str) -> None:
     """Release every reply and call a session held once it has stopped, every time."""
     frame = gray_frame()
 
@@ -72,5 +99,8 @@ async def test_avatar_session_churn(runtime: RuntimeProcess) -> None:
         )
 
     await run_cycles(
-        runtime, test_name="avatar-session-churn", description=DESCRIPTION, cycle=cycle
+        runtime,
+        test_name="avatar-session-churn" if flush == "all" else f"avatar-session-churn-{flush}",
+        description=DESCRIPTION.format(flush=_FLUSHES[flush]),
+        cycle=cycle,
     )

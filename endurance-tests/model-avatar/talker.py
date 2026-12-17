@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
 
-from reactor_runtime.apps.avatar import AvatarInput, AvatarOutput, ReactorAvatarApp
+from reactor_runtime.apps.avatar import (
+    AvatarInput,
+    AvatarInterrupt,
+    AvatarOutput,
+    ReactorAvatarApp,
+)
+
+FLUSH = os.environ.get("ENDURANCE_AVATAR_FLUSH", "all")
+"""What on_interrupt() flushes: ``all`` (the class's default), ``audio`` or ``none``."""
 
 
 class Talker(ReactorAvatarApp):
@@ -24,3 +33,10 @@ class Talker(ReactorAvatarApp):
         shade = 200 if input.kind == "speech" else 60
         frames = np.full((self.chunk_frames or 0, 32, 32, 3), shade, dtype=np.uint8)
         return AvatarOutput(frames=frames)
+
+    def on_interrupt(self, interrupt: AvatarInterrupt) -> None:
+        """Flush what ``ENDURANCE_AVATAR_FLUSH`` names, so each way an interrupt ends is churned."""
+        if FLUSH == "audio":
+            self.output.flush(tracks=["main_audio"])
+        elif FLUSH != "none":
+            super().on_interrupt(interrupt)

@@ -70,9 +70,11 @@ class Face(ReactorAvatarApp):
         return AvatarOutput(frames=frames)
 
     def on_interrupt(self, interrupt: AvatarInterrupt) -> None:
-        self.interrupts.append(interrupt)
-        if self.hold is not None:
-            self.hold.set()
+        super().on_interrupt(interrupt)
+        if interrupt.call is not None:
+            self.interrupts.append(interrupt)
+            if self.hold is not None:
+                self.hold.set()
 
 
 class Harness[AppT: ReactorAvatarApp]:

@@ -13,7 +13,7 @@ the caller passes, so a test drives it by hand.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -109,6 +109,12 @@ class Reply:
         self._chunks.clear()
         self.pending = 0
 
+    def stop_at(self, now: float) -> None:
+        """End the reply's speech at *now*: its blocks after it no longer carry speech."""
+        self.blocks = [
+            Block(b.start, min(b.seconds, now - b.start)) for b in self.blocks if b.start < now
+        ]
+
     def position(self, now: float) -> float:
         """Seconds of the reply that have played by *now*."""
         return sum(min(max(now - b.start, 0.0), b.seconds) for b in self.blocks)
@@ -183,18 +189,22 @@ class Replies:
             if not r.cleared and not r.finished_reported and r.received
         ]
 
-    def forget_stale(self, now: float) -> None:
+    def forget_stale(self, now: float, keep: Iterable[Reply] = ()) -> None:
         """Forget replies that ended longer than ``keep_s`` ago and need nothing more.
 
         A reply needs nothing more once it was reported finished or cleared,
-        or when its stream ended without any speech.
+        or when its stream ended without any speech. The replies in *keep* are
+        kept whatever their state: their frames still play, or their report
+        is still due.
         """
+        kept = {id(r) for r in keep}
         stale = [
             key
             for key, r in self._replies.items()
             if (r.cleared or r.finished_reported or not r.received)
             and r.ended_at is not None
             and now - r.ended_at > self._keep_s
+            and id(r) not in kept
         ]
         for key in stale:
             del self._replies[key]

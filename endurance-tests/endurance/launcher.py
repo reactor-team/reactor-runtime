@@ -257,7 +257,7 @@ def _input_streams(runner: Runner) -> int:
 
 
 def _avatar_replies(runner: Runner) -> int:
-    """Count the replies and calls a talking avatar holds for its session, if the model is one."""
+    """Count the replies, calls and cut replies a talking avatar holds, if the model is one."""
     model = runner._bridge._model if runner._bridge is not None else None
     avatar = getattr(model, "_avatar", None)
     return avatar.held if avatar is not None else 0

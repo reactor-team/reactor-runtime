@@ -87,8 +87,8 @@ last frame and renders nothing more until the session ends.
 A model that renders in a pipeline, finishing a call's frames during a later
 call, returns them with `audio`: the `input.audio` of the call they show, the
 earliest still due, unchanged. Its first call returns no frames and an empty
-`audio`. The class plays each frame with the speech it shows, and drops the
-frames of speech an interrupt cut:
+`audio`. The class plays each frame with the speech it shows, and an
+interrupt decides what becomes of the frames still due (see Interrupts):
 
 ```python
 def generate(self, input: AvatarInput) -> AvatarOutput:
@@ -129,15 +129,45 @@ order they arrived.
 
 ## Interrupts
 
-`clear_buffer` drops the speech not yet played, holds the frame on screen and
-reports every reply it cut once: the one playing at its position, a queued one
-at 0. An empty `generate()` result is only for a call the model stopped early;
-any other fails the session with `avatar_failed`.
+`clear_buffer` drops the speech not yet handed to the model, drops every reply
+with no frame in playout yet, and reports every reply it cut once: the one
+playing at its position, a queued one at 0.
 
-A model that can stop a render early writes `on_interrupt()`: the class calls
-it, from the model's loop, with the call that was rendering. The call's result
-is dropped whatever it returns, so a model that cannot stop early writes
-nothing.
+What happens to the frames already rendered of the reply playing, queued for
+playout or still with the model, is the model's: the class calls
+`reactor_runtime.apps.avatar.ReactorAvatarApp.on_interrupt` with a
+`reactor_runtime.apps.avatar.AvatarInterrupt` (`call` names the call rendering
+the cut speech, or is `None`), and follows what it flushes with
+`reactor_runtime.OutputStream.flush` (`self.output.flush`). Only flushes made
+inside that call count:
+
+```python
+class Talker(ReactorAvatarApp):
+    # Write nothing for the default: flush(hold=True). The frames are dropped
+    # and the frame on screen holds until the next call's frames land.
+
+    def on_interrupt(self, interrupt: AvatarInterrupt) -> None:
+        # The sound stops at once; the picture plays the frames out silent,
+        # and the next reply plays after them.
+        self.output.flush(tracks=["main_audio"])
+```
+
+- No flush at all plays the frames out with their speech: the face finishes
+  the words it was saying, the next reply plays after them, and the cut
+  reply's `playback_finished` waits until they have played and reports the
+  speech they showed. That keeps the voice going after `clear_buffer`, so
+  check the protocol the avatar serves allows it. A later interrupt cuts
+  those frames as its own flushes say.
+- A flush of `main_video` flushes `main_audio` with it.
+- A model whose frames continue from the last one it rendered shows the
+  default as a jump; one of the other two avoids it.
+- A model that can stop a render early does it here for `interrupt.call`,
+  and calls `super().on_interrupt(interrupt)` to keep the default flush;
+  the default also sends the interrupt to the model server in a split.
+- A raise is logged and the output is flushed, as the default does.
+
+An empty `generate()` result is only for a call the model stopped early; any
+other fails the session with `avatar_failed`.
 
 ## Stepped sessions
 

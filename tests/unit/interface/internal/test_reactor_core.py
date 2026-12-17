@@ -334,6 +334,27 @@ def test_a_flush_naming_no_declared_track_is_refused(tracks: list[str], message:
     assert not [call for call in calls if call[0] == "flush"]
 
 
+def test_the_flushes_made_while_recording_are_recorded_and_recording_ends() -> None:
+    core = OutputOnlyCore()
+    _capture_ops(core)
+
+    record: list[frozenset[str] | None] = []
+
+    def flush_then_fail() -> None:
+        with core.output._recording_flushes() as recorded:
+            core.output.flush()
+            core.output.flush(tracks=["main"])
+            record.extend(recorded)
+            raise RuntimeError("the block failed")
+
+    with pytest.raises(RuntimeError):
+        flush_then_fail()
+    core.output.flush()
+
+    assert record == [None, frozenset({"main"})]
+    assert core.output._flush_record is None
+
+
 def test_flush_before_bind_is_a_noop() -> None:
     OutputOnlyCore().output.flush()  # must not raise
 

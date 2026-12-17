@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from reactor_runtime.apps.avatar.utterances import Block, Replies, Reply
 
@@ -97,3 +98,29 @@ def test_stale_replies_are_forgotten_once_they_need_nothing_more() -> None:
 
     replies.forget_stale(now=6.0)
     assert [r.id for r in replies] == ["open"]
+
+
+def test_stopping_a_reply_cuts_its_speech_at_that_time() -> None:
+    reply = Reply("r")
+    reply.blocks = [Block(0.0, 0.4), Block(0.4, 0.4), Block(0.8, 0.4)]
+
+    reply.stop_at(0.6)
+
+    # Before: kept whole; straddling: cut at the time; at or after: gone.
+    assert [(b.start, round(b.seconds, 6)) for b in reply.blocks] == [(0.0, 0.4), (0.4, 0.2)]
+    assert reply.position(5.0) == pytest.approx(0.6)
+
+
+def test_a_reply_kept_by_the_caller_is_not_forgotten() -> None:
+    replies = Replies(keep_s=0.0)
+    kept, other = (
+        replies.receive("kept", np.ones(10, np.int16)),
+        replies.receive("other", np.ones(10, np.int16)),
+    )
+    for reply in (kept, other):
+        reply.cleared = True
+        replies.end(reply.id, now=0.0)
+
+    replies.forget_stale(1.0, keep=[kept])
+
+    assert [r.id for r in replies] == ["kept"]

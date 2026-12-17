@@ -127,8 +127,9 @@ class Planner:
         self.render_s = pacing.chunk_seconds / 2
         # The most recent render times, which the speech margin is measured over.
         self.recent: deque[float] = deque(maxlen=RENDER_WINDOW)
-        # When the last call that carries speech ends on the playout clock.
-        self.speech_until = now
+        # When the last frames a new reply must not cut end on the playout clock:
+        # a reply's speech, or the frames of a cut reply that play out.
+        self.kept_until = now
 
     @property
     def speech_margin(self) -> float:
@@ -177,32 +178,42 @@ class Planner:
     def _opens_over_silence(self, reply: Reply, now: float) -> bool:
         """Whether the first frames of *reply* can replace queued silence."""
         # A pipelined model can need another call to return the speech it took.
-        return not reply.blocks and self.speech_until <= now
+        return not reply.blocks and self.kept_until <= now
 
     def rendered(self, elapsed: float) -> None:
         """Count a call that took *elapsed* seconds to render."""
         self.render_s = 0.8 * self.render_s + 0.2 * elapsed
         self.recent.append(elapsed)
 
-    def place(self, now: float, frames: int, speech: bool, opens_reply: bool) -> tuple[float, bool]:
+    def place(self, now: float, frames: int, kept: bool, opens_reply: bool) -> tuple[float, bool]:
         """Put a rendered call of *frames* frames on the playout clock.
 
         A call that opens a reply, landing while only silent frames are
         queued, drops them so the speech plays now rather than after them.
+        Frames placed *kept* are never dropped that way: a reply's speech, and
+        the frames of a reply an interrupt cut that play out.
 
         Returns:
             When the call's first frame plays, and whether queued frames were
             dropped for it, which the caller flushes.
         """
-        cut = opens_reply and self.speech_until <= now < self.playout.end
+        cut = opens_reply and self.kept_until <= now < self.playout.end
         if cut:
             self.playout.cut(now)
         start = self.playout.schedule(now, frames / self.pacing.fps)
-        if speech:
-            self.speech_until = self.playout.end
+        if kept:
+            self.kept_until = self.playout.end
         return start, cut
 
-    def interrupted(self, now: float) -> None:
-        """Cut the playout clock at an interrupt."""
-        self.playout.cut(now)
-        self.speech_until = now
+    def interrupted(self, now: float, *, keep_video: bool = False) -> None:
+        """Cut the playout clock at an interrupt, unless the video plays on.
+
+        With *keep_video* the queued frames play out silent, and the next
+        reply queues behind them rather than cutting them: a model whose
+        frames continue from the last one it rendered would otherwise jump.
+        """
+        if keep_video:
+            self.kept_until = self.playout.end
+        else:
+            self.playout.cut(now)
+            self.kept_until = now

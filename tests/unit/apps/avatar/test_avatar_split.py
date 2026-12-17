@@ -74,10 +74,13 @@ async def test_calls_interrupts_and_session_starts_go_to_the_model_server(
         await harness.start()
         await harness.until(lambda: bool(harness.chunks))
         harness.app.on_interrupt(AvatarInterrupt(call=3))
+        harness.app.on_interrupt(AvatarInterrupt(call=None))
 
         assert client.resets == ["s"]
         assert client.steps[0].call == 0
+        # An interrupt with no call rendering has nothing for the model server to stop.
         assert client.signals == [AvatarInterrupt(call=3)]
+        assert harness.flushes[-2:] == [True, True]
     finally:
         await harness.stop()
 
