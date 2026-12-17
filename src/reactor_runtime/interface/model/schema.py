@@ -212,6 +212,9 @@ def command_field_schema(command_field: CommandField) -> dict[str, Any]:
     if info.default is not NO_DEFAULT:
         schema["default"] = _coerce_default(info.default)
     merge_constraints(schema, info)
+    # Unconditional on a command field, in both polarities: a consumer reads the
+    # preference off the document rather than inferring it from an absent key.
+    schema["x-reactor-moderate"] = info.moderate
     return schema
 
 

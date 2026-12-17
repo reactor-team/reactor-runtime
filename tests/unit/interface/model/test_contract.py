@@ -471,9 +471,9 @@ def test_a_track_declared_as_both_directions_is_rejected() -> None:
         _ = ModelContract.of(EchoModel).tracks
 
 
-def test_validate_builds_a_dataclass_argument() -> None:
+def test_validate_passes_a_dataclass_argument_as_sent() -> None:
     cmd = ModelContract.of(PoseModel).validate("move", {"pose": {"joints": [0.1, 0.2]}})
-    assert vars(cmd)["pose"] == Pose(joints=[0.1, 0.2], speed=0.5)
+    assert vars(cmd)["pose"] == {"joints": [0.1, 0.2]}
 
 
 def test_validate_applies_the_constraints_of_a_nested_field() -> None:

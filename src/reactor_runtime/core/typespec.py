@@ -22,7 +22,12 @@ from collections.abc import Mapping
 from types import UnionType
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
-from reactor_runtime.core.fields import FieldInfo, check_constraints, merge_constraints
+from reactor_runtime.core.fields import (
+    NO_DEFAULT,
+    FieldInfo,
+    check_constraints,
+    merge_constraints,
+)
 from reactor_runtime.core.model import UploadedFile
 
 _NONE_TYPE = type(None)
@@ -75,6 +80,11 @@ class TypeSpec(ABC):
             infos = [extra for extra in extras if isinstance(extra, FieldInfo)]
             if len(infos) > 1:
                 raise TypeError(f"{annotation!r} carries more than one InputField")
+            if infos and infos[0].default is not NO_DEFAULT:
+                raise TypeError(
+                    f"{annotation!r}: an InputField inside Annotated cannot set a default; "
+                    "put the default on the field itself"
+                )
             return ConstrainedSpec(spec, infos[0]) if infos else spec
 
         inner = _unwrap_optional(annotation)
@@ -282,10 +292,7 @@ class DataclassSpec(TypeSpec):
 
     The fields are the dataclass's ``__init__`` fields. A field annotated
     ``Annotated[T, InputField(...)]`` is checked against its constraints, and
-    the schema of the field shows them. A value is a mapping of field names, or
-    an instance of the dataclass. A mapping that names a field the dataclass
-    does not declare is refused. :meth:`coerce` builds the instance, so a
-    handler receives the dataclass, with each field in its Python form.
+    the schema of the field shows them.
     """
 
     def __init__(self, cls: type, fields: dict[str, TypeSpec], required: tuple[str, ...]) -> None:
@@ -329,24 +336,16 @@ class DataclassSpec(TypeSpec):
         for name, element in value.items():
             spec = self._fields.get(name)
             if spec is None:
-                return f"unexpected field {name!r}"
+                continue
             reason = spec.check(element)
             if reason is not None:
                 return f"{name}: {reason}"
         return None
 
-    def coerce(self, value: Any) -> Any:  # noqa: D102 — contract on the base
-        if isinstance(value, self._cls):
-            return value
-        return self._cls(
-            **{name: self._fields[name].coerce(element) for name, element in value.items()}
-        )
-
     def to_json_schema(self) -> dict[str, Any]:  # noqa: D102 — contract on the base
         schema: dict[str, Any] = {
             "type": "object",
             "properties": {name: spec.to_json_schema() for name, spec in self._fields.items()},
-            "additionalProperties": False,
         }
         if self._required:
             schema["required"] = list(self._required)

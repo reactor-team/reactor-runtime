@@ -113,7 +113,7 @@ def InputField(  # noqa: N802 — a capitalised factory reads as a type in field
         choices: Exhaustive set of allowed values.
         moderate: Whether to mark the field for content moderation. ``False``
             by default, so a field is marked only when you ask for it. Either
-            way the rendered schema states the answer: the field carries
+            way the schema of a command field states the answer: it carries
             ``x-reactor-moderate: true`` or ``x-reactor-moderate: false``. The
             mark is a preference and nothing more — it starts no check, and the
             runtime moderates nothing itself. Whether a check runs against a
@@ -323,7 +323,9 @@ def merge_constraints(schema: dict[str, Any], info: FieldInfo) -> None:
     """Merge the constraints of a :class:`FieldInfo` into a JSON Schema fragment.
 
     ``min_length`` and ``max_length`` render as ``minItems`` and ``maxItems``
-    on an array and as ``minLength`` and ``maxLength`` on any other type. The
+    on an array and as ``minLength`` and ``maxLength`` on any other type.
+    ``x-reactor-moderate`` is added only when ``moderate`` is set; a command
+    field renders it in both polarities (see ``command_field_schema``). The
     keys of :meth:`FieldInfo.schema_extras` are added last.
 
     Args:
@@ -347,9 +349,8 @@ def merge_constraints(schema: dict[str, Any], info: FieldInfo) -> None:
         schema["maxItems" if array else "maxLength"] = info.max_length
     if info.choices is not None:
         schema["enum"] = info.choices
-    # Unconditional, in both polarities: a consumer reads the preference off the
-    # document rather than inferring it from an absent key.
-    schema["x-reactor-moderate"] = info.moderate
+    if info.moderate:
+        schema["x-reactor-moderate"] = True
     for key, value in info.schema_extras().items():
         if not key.startswith("x-reactor-"):
             raise ValueError(

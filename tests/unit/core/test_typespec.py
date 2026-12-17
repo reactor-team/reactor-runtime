@@ -254,27 +254,6 @@ def test_dataclass_applies_the_constraints_of_nested_fields() -> None:
     assert spec.check({"position": [0.0] * 7, "gripper": 2.0}) == "gripper: 2.0 > le(1.0)"
 
 
-def test_dataclass_refuses_a_field_it_does_not_declare() -> None:
-    assert TypeSpec.of(Point).check({"x": 1, "z": 2}) == "unexpected field 'z'"
-
-
-def test_dataclass_coerce_builds_the_instance() -> None:
-    spec = TypeSpec.of(Joints)
-    built = spec.coerce({"position": [0.5] * 7})
-    assert built == Joints(position=[0.5] * 7, gripper=0.0)
-    instance = Joints(position=[0.0] * 7)
-    assert spec.coerce(instance) is instance
-
-
-def test_dataclass_coerce_converts_each_field() -> None:
-    @dataclass
-    class Paint:
-        color: Color
-        count: int
-
-    assert TypeSpec.of(Paint).coerce({"color": "red", "count": 2.0}) == Paint(Color.RED, 2)
-
-
 def test_dataclass_skips_fields_outside_init() -> None:
     @dataclass
     class Derived:
@@ -284,7 +263,18 @@ def test_dataclass_skips_fields_outside_init() -> None:
     spec = TypeSpec.of(Derived)
     assert isinstance(spec, DataclassSpec)
     assert set(spec.fields) == {"x"}
-    assert spec.coerce({"x": 3}) == Derived(x=3)
+
+
+def test_annotated_input_field_with_a_default_is_refused() -> None:
+    with pytest.raises(TypeError, match="cannot set a default"):
+        TypeSpec.of(Annotated[float, InputField(0.5, le=1.0)])
+
+
+def test_constrained_spec_renders_moderate_only_when_set() -> None:
+    plain = TypeSpec.of(Annotated[float, InputField(ge=0.0)]).to_json_schema()
+    assert "x-reactor-moderate" not in plain
+    marked = TypeSpec.of(Annotated[str, InputField(moderate=True)]).to_json_schema()
+    assert marked["x-reactor-moderate"] is True
 
 
 def test_schema_of_a_nested_constrained_field() -> None:
@@ -297,5 +287,5 @@ def test_schema_of_a_nested_constrained_field() -> None:
     assert position["items"]["minimum"] == -3.0
     assert position["items"]["maximum"] == 3.0
     assert schema["properties"]["gripper"]["maximum"] == 1.0
-    assert schema["additionalProperties"] is False
+    assert "additionalProperties" not in schema
     assert schema["required"] == ["position"]

@@ -1,10 +1,10 @@
 import asyncio
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 
-from reactor_runtime.core import TypeSpec, UploadedFile
+from reactor_runtime.core import InputField, TypeSpec, UploadedFile
 from reactor_runtime.runner.upload_resolution import declares_upload, resolve_uploads
 from reactor_runtime.upload_store import UnknownUploadError
 
@@ -39,6 +39,12 @@ class Album:
 
 
 @dataclass
+class Moderated:
+    file: Annotated[UploadedFile, InputField(moderate=True)]
+    caption: str = ""
+
+
+@dataclass
 class Plain:
     text: str
 
@@ -56,6 +62,10 @@ class Plain:
         (dict[str, list[UploadedFile]], True),
         (Holder, True),
         (Album, True),
+        (Annotated[UploadedFile, InputField(moderate=True)], True),
+        (Annotated[list[UploadedFile], InputField(min_length=1)], True),
+        (Moderated, True),
+        (Annotated[str, InputField(min_length=1)], False),
         (list[Album], True),
         (str, False),
         (list[str], False),
@@ -181,3 +191,25 @@ async def test_one_unknown_entry_fails_the_whole_list() -> None:
 
     with pytest.raises(UnknownUploadError):
         await resolve_uploads(TypeSpec.of(list[UploadedFile]), value, fetch)
+
+
+async def test_a_constrained_reference_resolves_through_its_constraints() -> None:
+    spec = TypeSpec.of(Annotated[UploadedFile, InputField(moderate=True)])
+
+    assert await resolve_uploads(spec, ref("up_1"), fetch) == FILES["up_1"]
+
+
+async def test_a_constrained_list_resolves_every_entry() -> None:
+    spec = TypeSpec.of(Annotated[list[UploadedFile], InputField(min_length=1)])
+
+    resolved = await resolve_uploads(spec, [ref("up_2"), ref("up_1")], fetch)
+
+    assert resolved == [FILES["up_2"], FILES["up_1"]]
+
+
+async def test_a_dataclass_resolves_a_constrained_upload_field() -> None:
+    value = {"file": ref("up_3"), "caption": "a dog"}
+
+    resolved = await resolve_uploads(TypeSpec.of(Moderated), value, fetch)
+
+    assert resolved == {"file": FILES["up_3"], "caption": "a dog"}
