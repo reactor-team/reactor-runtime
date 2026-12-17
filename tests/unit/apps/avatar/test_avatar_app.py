@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import threading
+import time
 from collections.abc import AsyncIterator
 
 import numpy as np
@@ -14,6 +15,7 @@ from tests.unit.apps.avatar.avatar_harness import CLIENT, PORTRAIT, Face, Harnes
 
 from reactor_runtime.apps.avatar import AvatarControls, AvatarInput, AvatarOutput
 from reactor_runtime.apps.avatar.contract import SPEECH_RATE
+from reactor_runtime.apps.avatar.planner import RENDER_WINDOW
 from reactor_runtime.core.fields import InputField
 from reactor_runtime.interface.model.contract import ModelContract
 
@@ -121,6 +123,47 @@ async def test_the_preroll_call_excludes_client_wait_and_does_not_pace_the_plann
         assert harness.reports[0].elapsed < 0.1
     finally:
         hold.set()
+        await harness.stop()
+
+
+class Steady(Face):
+    """Takes 20 ms for every 0.3 s call, and notes the video queued as each speech call starts."""
+
+    chunk_frames = 15
+
+    def load(self, config_path: object) -> None:
+        super().load(None)  # type: ignore[arg-type]
+        self.leads: list[float] = []
+
+    def generate(self, input: AvatarInput) -> AvatarOutput:
+        session = self._avatar.session
+        if input.kind == "speech" and session is not None:
+            self.leads.append(session.planner.playout.lead(self._avatar.clock()))
+        time.sleep(0.02)
+        return super().generate(input)
+
+
+async def test_a_model_with_steady_render_times_keeps_little_video_queued() -> None:
+    harness = Harness(Steady())
+    try:
+        await harness.start()
+        session = harness.app._avatar.session
+        assert session is not None
+        session.planner.recent.extend([0.02] * RENDER_WINDOW)
+        session.planner.render_s = 0.02
+
+        await harness.until(lambda: bool(harness.chunks))
+        harness.speak("reply", 2.0)
+        await harness.until(lambda: bool(harness.sent("playback_finished")))
+
+        # The first call can start with more silence queued than the normal deadline.
+        assert harness.app.leads[0] > session.planner.render_s + session.planner.speech_margin
+        later = harness.app.leads[1:]
+        assert later
+        chunk = Steady.chunk_frames / Steady.fps
+        assert max(later) < chunk
+        assert min(later) > 0
+    finally:
         await harness.stop()
 
 

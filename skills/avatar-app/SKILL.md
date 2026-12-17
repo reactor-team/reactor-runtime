@@ -49,10 +49,14 @@ class Talker(ReactorAvatarApp):
   much speech to hand over and when enough of a reply has arrived.
 - **Optional settings:** `sample_rate` (24 kHz), `lookahead`, and
   `default_portrait` (relative to the model's module). The docstring of
-  `reactor_runtime.apps.avatar.ReactorAvatarApp` states each limit. How far
-  ahead of playback the class renders is not a setting: it starts the next
-  chunk of a reply once the queued video drops to one measured render time
-  plus one chunk.
+  `reactor_runtime.apps.avatar.ReactorAvatarApp` states each limit. When only
+  silent frames are queued, ready speech calls run immediately until the
+  reply's first frames replace them. A pipelined model may need more than
+  one call. Later speech calls start at one measured render time plus a
+  margin. After warm-up the margin is 0.1 s plus the spread of recent render
+  times, capped at one chunk. With steady render times, about 0.1 s of the
+  previous video remains when the next chunk arrives, so between 0.1 s and
+  one chunk plus 0.1 s stays queued while a reply plays.
 - **Reset per session** in a `@session_started` hook. The class runs it before
   the session's first call and never while a call renders.
 - **Never write `run()`**, and never a private name the class already uses: a

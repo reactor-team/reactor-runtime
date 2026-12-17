@@ -102,6 +102,17 @@ class ReactorAvatarApp(ReactorApp):
     thread, so commands land while it renders. A session's first call renders
     when the session starts, so its first frame is ready when a client joins.
 
+    A speech call is ready once a chunk of speech or the reply's end arrives.
+    When only silent frames are queued, ready speech calls run immediately
+    until the reply's first frames replace them. A pipelined model may need
+    several calls to produce those frames. Later speech calls start when the
+    queued video drops to one measured render time plus a margin. The margin
+    is 0.1 s plus how much longer the slowest of the last 16 calls took than
+    the smoothed render time, capped at one chunk. The first 8 timed calls
+    use a full chunk. At steady render times about 0.1 s of the previous
+    video remains when the next chunk arrives, so between 0.1 s and one chunk
+    plus 0.1 s stays queued while a reply plays.
+
     Experimental: this class and its contract may change in a minor release.
 
     Class attributes:

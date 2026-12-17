@@ -51,6 +51,23 @@ def chunk_audio(harness: Harness[Pipelined]) -> list[tuple[int, np.ndarray]]:
     ]
 
 
+async def test_opening_speech_can_replace_silence_without_advancing_playout() -> None:
+    harness = Harness(Pipelined())
+    # Freeze the clock. Two silent chunks fill the queue, and the first
+    # speech call returns one more. Only the second call can replace them.
+    harness.app._avatar.clock = lambda: 0.0
+    try:
+        await harness.start()
+        await harness.until(lambda: len(harness.chunks) >= 2)
+        harness.speak("reply", 0.3)
+        await harness.until(lambda: bool(harness.sent("playback_started")))
+
+        assert (harness.audio() == 1000).any()
+        assert harness.flushes == [True]
+    finally:
+        await harness.stop()
+
+
 async def test_frames_returned_later_play_with_the_speech_they_show(
     pipelined: Harness[Pipelined],
 ) -> None:
