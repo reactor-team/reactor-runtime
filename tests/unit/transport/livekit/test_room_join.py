@@ -911,9 +911,50 @@ async def test_settle_returns_at_once_for_a_room_connection_still_open() -> None
     await session.leave()
 
 
-@pytest.fixture
-def fake_video_tracks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make each published video track a plain marker, so no native source is needed."""
+class FakeAudioSource:
+    """Stands in for ``rtc.AudioSource``, which needs LiveKit's native runtime."""
+
+    def __init__(self, sample_rate: int, num_channels: int, queue_size_ms: int = 0) -> None:
+        self.sample_rate = sample_rate
+
+    async def capture_frame(self, frame: Any) -> None:
+        pass
+
+    def clear_queue(self) -> None:
+        pass
+
+
+class FakeVideoSource:
+    """Stands in for ``rtc.VideoSource``, which needs LiveKit's native runtime."""
+
+    def __init__(self, width: int, height: int) -> None:
+        self.size = (width, height)
+
+    def capture_frame(self, frame: Any) -> None:
+        pass
+
+
+class FakeSourcesConnection(room_module.RoomConnection):
+    """A room connection whose video sources are fakes."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, video_source=cast(Any, FakeVideoSource), **kwargs)
+
+
+@pytest.fixture(autouse=True)
+def fake_media(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every source and track a fake, so no test starts LiveKit's native runtime.
+
+    The runtime outlives the test that starts it, and the sources left in it
+    abort the process when it is disposed at exit.
+    """
+    monkeypatch.setattr(room_module.rtc, "AudioSource", FakeAudioSource)
+    monkeypatch.setattr(room_module, "RoomConnection", FakeSourcesConnection)
+    monkeypatch.setattr(
+        room_module.rtc.LocalAudioTrack,
+        "create_audio_track",
+        staticmethod(lambda name, source: ("audio-track", name)),
+    )
     monkeypatch.setattr(
         room_module.rtc.LocalVideoTrack,
         "create_video_track",
@@ -936,7 +977,6 @@ async def _open_room(room: FakeRoom, control: FakeControl) -> RoomSession:
     return session
 
 
-@pytest.mark.usefixtures("fake_video_tracks")
 async def test_a_video_track_is_published_on_request_and_the_connection_stays_open() -> None:
     room, control = FakeRoom(), FakeControl(_VIDEO_OUT)
     session = await _open_room(room, control)
@@ -951,7 +991,6 @@ async def test_a_video_track_is_published_on_request_and_the_connection_stays_op
     await session.leave()
 
 
-@pytest.mark.usefixtures("fake_video_tracks")
 async def test_a_video_track_that_cannot_be_published_closes_the_room_connection() -> None:
     publish = Gate(open_=False)
     room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
@@ -971,7 +1010,6 @@ async def test_a_video_track_that_cannot_be_published_closes_the_room_connection
     assert session.settled
 
 
-@pytest.mark.usefixtures("fake_video_tracks")
 async def test_a_video_publish_past_its_bound_closes_the_room_connection_and_runs_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1007,7 +1045,7 @@ async def test_a_video_publish_past_its_bound_closes_the_room_connection_and_run
     assert lost == []
 
 
-@pytest.mark.usefixtures("fake_video_tracks", "short_leave")
+@pytest.mark.usefixtures("short_leave")
 async def test_a_room_connection_closed_during_a_video_publish_leaves_once_it_ends(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1038,7 +1076,6 @@ async def test_a_room_connection_closed_during_a_video_publish_leaves_once_it_en
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-@pytest.mark.usefixtures("fake_video_tracks")
 async def test_a_leave_put_off_for_a_publish_waits_no_longer_than_its_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1059,7 +1096,6 @@ async def test_a_leave_put_off_for_a_publish_waits_no_longer_than_its_bound(
     assert session.settled
 
 
-@pytest.mark.usefixtures("fake_video_tracks")
 async def test_a_closed_room_connection_publishes_no_video_track() -> None:
     room, control = FakeRoom(), FakeControl(_VIDEO_OUT)
     session = await _open_room(room, control)
@@ -1070,7 +1106,6 @@ async def test_a_closed_room_connection_publishes_no_video_track() -> None:
     assert room.local_participant.published == []
 
 
-@pytest.mark.usefixtures("fake_video_tracks")
 async def test_a_room_already_lost_publishes_no_video_track() -> None:
     room, control = FakeRoom(), FakeControl(_VIDEO_OUT)
     session = await _open_room(room, control)
@@ -1083,7 +1118,6 @@ async def test_a_room_already_lost_publishes_no_video_track() -> None:
     await session.leave()
 
 
-@pytest.mark.usefixtures("fake_video_tracks")
 async def test_the_room_connection_publishes_its_video_track_on_the_models_first_frame() -> None:
     room, control = FakeRoom(), FakeControl(_VIDEO_OUT)
     await _open_room(room, control)
@@ -1101,7 +1135,6 @@ async def test_the_room_connection_publishes_its_video_track_on_the_models_first
         await connection.close()
 
 
-@pytest.mark.usefixtures("fake_video_tracks")
 async def test_a_close_waits_for_a_publish_ending_promptly_and_returns_settled() -> None:
     publish = Gate(open_=False)
     room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
@@ -1135,7 +1168,6 @@ class HeldParticipant:
         pass
 
 
-@pytest.mark.usefixtures("fake_video_tracks")
 async def test_no_video_is_published_while_the_teardown_sends_its_last_notices() -> None:
     room, control = FakeRoom(), FakeControl(_VIDEO_OUT)
     session = await _open_room(room, control)
@@ -1154,7 +1186,6 @@ async def test_no_video_is_published_while_the_teardown_sends_its_last_notices()
     assert session.reason == "the session ended"
 
 
-@pytest.mark.usefixtures("fake_video_tracks")
 async def test_a_publish_failing_while_the_teardown_sends_its_notices_keeps_its_reason() -> None:
     publish = Gate(open_=False)
     room, control = FakeRoom(publish=publish), FakeControl(_VIDEO_OUT)
