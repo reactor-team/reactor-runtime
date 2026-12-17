@@ -2,19 +2,30 @@
 
 A policy names the shape of the state its robot sends with each capture as a
 :class:`Proprio` subclass, and declares it with a ``proprio`` annotation on
-its :class:`~reactor_runtime.apps.robot.ReactorRobotApp`. The ``observe``
-command of that class then takes the type as its ``state``: the contract checks
-each state before the policy sees it, and the model's schema shows the fields,
-their constraints and their robot metadata in the ``observe`` request body.
+its :class:`~reactor_runtime.apps.robot.ReactorRobotApp`. Each field of the
+type then becomes a parameter of that class's ``observe`` command, next to
+``capture_time_us``: the contract checks each field before the policy sees it,
+and the model's schema shows the fields, their constraints and their robot
+metadata in the ``observe`` request body.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import math
+import types
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, ClassVar, dataclass_transform, get_type_hints
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    Union,
+    dataclass_transform,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 from reactor_runtime.core.fields import (
     NO_DEFAULT,
@@ -26,6 +37,9 @@ from reactor_runtime.core.fields import (
 from reactor_runtime.core.typespec import TypeSpec
 
 _MISSING = object()
+
+RESERVED_FIELDS = frozenset({"capture_time_us"})
+"""Field names a :class:`Proprio` cannot declare: the ``observe`` command's own parameters."""
 
 
 @dataclass(frozen=True)
@@ -96,7 +110,8 @@ def RobotField(  # noqa: N802 — a capitalised factory reads as a type in field
         description: Human-readable description, surfaced in the schema.
         ge: Minimum allowed value, inclusive. On a list, each item's minimum.
         le: Maximum allowed value, inclusive. On a list, each item's maximum.
-        length: The exact number of items of a list value.
+        length: The exact number of items of a list value. Only a list field
+            takes it; the class refuses it on any other field.
         unit: The unit of the value, such as ``"rad"``.
         frame: The coordinate frame of the value, such as ``"base"``.
         rotation: How a rotation is written, such as ``"quat_wxyz"``.
@@ -157,7 +172,7 @@ def _as_items(items: Sequence[str] | None) -> tuple[str, ...] | None:
     return names
 
 
-def _split(info: FieldInfo) -> tuple[FieldInfo | None, FieldInfo | None]:
+def _split(info: FieldInfo) -> tuple[FieldInfo, FieldInfo | None]:
     """Split a list field's constraints into the list's own and its items'.
 
     ``ge`` and ``le`` bound each item of a list; the length and the rest stay
@@ -181,6 +196,13 @@ class Proprio:
     every field of its parents and may add more; a field it declares again
     replaces the parent's.
 
+    Each field becomes a parameter of the policy's ``observe`` command, so a
+    robot sends the state of one capture as::
+
+        {"type": "observe", "data": {"capture_time_us": 1000,
+                                     "joint_position": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7],
+                                     "gripper": 0.4}}
+
     A policy declares the type with a ``proprio`` annotation::
 
         class DroidProprio(Proprio):
@@ -192,15 +214,17 @@ class Proprio:
             proprio: DroidProprio
 
     A field declared without a default is required in every state the robot
-    sends. A state with a field the type does not declare is refused.
+    sends.
 
     Raises:
         TypeError: A field's type is not one the contract supports, a field
-            name starts with an underscore, or a default is mutable or breaks
-            its own constraints.
+            name starts with an underscore or is ``capture_time_us``, a
+            ``length`` is set on a field that is not a list, or a default is
+            mutable or breaks its own constraints.
     """
 
-    __proprio_window__: ClassVar[type | None] = None
+    __proprio_fields__: ClassVar[dict[str, tuple[Any, FieldInfo]]] = {}
+    """Each field's ``observe`` parameter: its type and its :class:`FieldInfo`, in field order."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -209,70 +233,78 @@ class Proprio:
             hints = get_type_hints(cls, include_extras=True)
         except Exception:
             hints = {}
+        owner = cls.__qualname__
         declared: dict[str, Any] = {}
+        # A field declared again keeps its parent's place, as a dataclass keeps it.
+        fields = dict(cls.__proprio_fields__)
         for name in list(annotations):
             annotation = hints.get(name, annotations[name])
             if name.startswith("_"):
                 raise TypeError(
-                    f"{cls.__qualname__}: field '{name}' starts with an underscore; every "
+                    f"{owner}: field '{name}' starts with an underscore; every "
                     "field of a Proprio is a value the robot sends"
+                )
+            if name in RESERVED_FIELDS:
+                raise TypeError(
+                    f"{owner}: field '{name}' is a parameter of the observe command; "
+                    "a Proprio cannot declare it"
                 )
             raw = cls.__dict__.get(name, _MISSING)
             if isinstance(raw, FieldInfo):
-                declared[name] = _annotate(annotation, raw)
+                try:
+                    base, own = _place(annotation, raw)
+                except TypeError as exc:
+                    raise TypeError(f"{owner}: field '{name}': {exc}") from None
+                declared[name] = Annotated[base, dataclasses.replace(own, default=NO_DEFAULT)]
+                fields[name] = (base, own)
                 if raw.default is NO_DEFAULT:
                     delattr(cls, name)
                 else:
-                    raise_if_default_invalid(cls.__qualname__, name, raw.default, raw)
+                    raise_if_default_invalid(owner, name, raw.default, raw)
                     setattr(cls, name, raw.default)
             else:
                 if raw is not _MISSING:
-                    raise_if_default_not_static(cls.__qualname__, name, raw)
+                    raise_if_default_not_static(owner, name, raw)
                 declared[name] = annotation
+                fields[name] = (
+                    annotation,
+                    FieldInfo(default=NO_DEFAULT if raw is _MISSING else raw),
+                )
         cls.__annotations__ = declared
         dataclasses.dataclass(cls, frozen=True, kw_only=True)
         try:
             TypeSpec.of(cls)
         except TypeError as exc:
-            raise TypeError(f"{cls.__qualname__}: {exc}") from None
-        cls.__proprio_window__ = None
-
-    @classmethod
-    def window(cls) -> type:
-        """Return the frozen dataclass that holds this state over a history window.
-
-        It has the same fields, each a list of the field's value at each
-        instant of the window, oldest first, and ``None`` at an instant whose
-        state lacks the field. A policy with ``history`` above 1 reads it as
-        ``obs.proprio``.
-        """
-        window = cls.__dict__.get("__proprio_window__")
-        if window is None:
-            window = dataclasses.make_dataclass(
-                f"{cls.__name__}Window",
-                [(field.name, list[Any]) for field in dataclasses.fields(cls)],
-                frozen=True,
-                kw_only=True,
-            )
-            window.__module__ = cls.__module__
-            cls.__proprio_window__ = window
-        return window
+            raise TypeError(f"{owner}: {exc}") from None
+        cls.__proprio_fields__ = fields
 
 
-def _annotate(annotation: Any, info: FieldInfo) -> Any:
-    """Return *annotation* with *info*'s constraints placed where they apply."""
+def _place(annotation: Any, info: FieldInfo) -> tuple[Any, FieldInfo]:
+    """Return the field's type and its own constraints, with each constraint where it applies.
+
+    On a list, or an optional list, ``ge`` and ``le`` move onto the item type;
+    the length and the rest stay with the field.
+
+    Raises:
+        TypeError: *info* sets a length and the field is not a list.
+    """
+    inner = _optional_inner(annotation)
+    target = annotation if inner is None else inner
+    is_list = get_origin(target) is list
+    if not is_list and (info.min_length is not None or info.max_length is not None):
+        raise TypeError(f"length applies to a list, not to {annotation!r}")
     own, item = _split(info)
-    base = annotation
-    if item is not None and getattr(annotation, "__origin__", None) is list:
-        (item_type,) = annotation.__args__
-        base = list[Annotated[item_type, item]]
-    elif item is not None:
-        own = info
-    return Annotated[base, own]
+    if item is None or not is_list:
+        return annotation, info
+    (item_type,) = get_args(target)
+    placed: Any = list[Annotated[item_type, item]]
+    return (placed if inner is None else placed | None), own
 
 
-def as_mapping(state: Any) -> dict[str, Any]:
-    """Return a :class:`Proprio` instance, or a mapping, as a plain dict of its fields."""
-    if dataclasses.is_dataclass(state) and not isinstance(state, type):
-        return {field.name: getattr(state, field.name) for field in dataclasses.fields(state)}
-    return dict(state)
+def _optional_inner(annotation: Any) -> Any | None:
+    """Return the ``T`` of ``T | None``, or ``None`` when *annotation* is not optional."""
+    if get_origin(annotation) in (Union, types.UnionType):
+        args = [arg for arg in get_args(annotation) if arg is not type(None)]
+        if len(args) == 1 and len(get_args(annotation)) == 2:
+            return args[0]
+    return None
