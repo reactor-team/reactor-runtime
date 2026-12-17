@@ -91,8 +91,8 @@ class MediaPacer:
         # Signalled by the pacing thread after each dequeue so a blocking
         # submit (chunk.wait) can sleep until room opens instead of polling.
         self._room = threading.Condition()
-        # Bumped by flush(); a submit in flight notices and abandons the
-        # rest of its chunk, so flushed content cannot trickle back in.
+        # Bumped by a flush of every track; a submit in flight notices and
+        # abandons the rest of its chunk, so flushed content cannot trickle back in.
         self._epoch = 0
 
         self._interval = 1.0 / fps if fps > 0 else 1.0 / 30.0
@@ -166,6 +166,14 @@ class MediaPacer:
                 if self._closed:
                     aborted = True
                     break
+                # The flushes the model asked for since emitting the chunk cut
+                # the frame before it waits for room, and again after each wait,
+                # under the lock this pacer's flush takes: one landing while the
+                # chunk is on its way cuts it too.
+                kept = frame if chunk.cut is None else chunk.cut(frame)
+                if kept is None:
+                    aborted = True
+                    break
                 if chunk.wait:
                     while (
                         not self._stop.is_set()
@@ -173,7 +181,10 @@ class MediaPacer:
                         and self._queue.qsize() >= capacity
                     ):
                         self._room.wait(timeout=0.1)
-                    if self._stop.is_set() or self._epoch != epoch:
+                        kept = frame if chunk.cut is None else chunk.cut(frame)
+                        if kept is None:
+                            break
+                    if kept is None or self._stop.is_set() or self._epoch != epoch:
                         aborted = True
                         break
                 else:
@@ -184,7 +195,7 @@ class MediaPacer:
                         break
                     if self._queue.qsize() >= capacity:
                         break
-                self._queue.put_nowait((frame, time.perf_counter()))
+                self._queue.put_nowait((kept, time.perf_counter()))
             enqueued += 1
         if enqueued < chunk.n_frames and not chunk.wait and not aborted:
             dropped = chunk.n_frames - enqueued
@@ -213,7 +224,7 @@ class MediaPacer:
             self._depth = depth
             self._room.notify_all()
 
-    def flush(self, *, hold: bool = False) -> None:
+    def flush(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         """Drop queued frames, then cut playout to black or hold the last frame.
 
         The queue is drained and any producer blocked in a backpressure submit
@@ -225,18 +236,43 @@ class MediaPacer:
         repeats it: the frame the pacer last handed over may still have been
         on its way to the wire, and a flush further down drops it.
 
+        With *tracks*, only those tracks leave the queued frames; every other
+        track plays on at its pace. A producer blocked in a backpressure
+        submit is woken, and its chunk's cut (:attr:`MediaChunk.cut`) takes
+        the named tracks out of the rest of its frames. Nothing is sent in their
+        place: no black frame, so a named video track keeps its last frame on
+        screen, and *hold* has no effect. A gap-fill no longer repeats a named
+        track.
+
         A flush that must land between two ticks, so no frame taken before it
         is handed over after it, runs inside :meth:`between_ticks`.
         """
         with self._room:
-            self._epoch += 1
-            while True:
-                try:
-                    self._queue.get_nowait()
-                except queue.Empty:
-                    break
-            self._boundary_black_pending = not hold
-            self._last_frame = None
+            if tracks is not None:
+                kept: list[tuple[MediaBundle, float]] = []
+                while True:
+                    try:
+                        bundle, queued_at = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    bundle = bundle.without(tracks)
+                    if bundle.tracks:
+                        kept.append((bundle, queued_at))
+                for item in kept:
+                    self._queue.put_nowait(item)
+                # The gap-fill must not repeat a flushed track after the flush.
+                if self._last_frame is not None:
+                    last = self._last_frame.without(tracks)
+                    self._last_frame = last if last.tracks else None
+            else:
+                self._epoch += 1
+                while True:
+                    try:
+                        self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                self._boundary_black_pending = not hold
+                self._last_frame = None
             self._room.notify_all()
 
     def between_ticks(self) -> threading.Lock:

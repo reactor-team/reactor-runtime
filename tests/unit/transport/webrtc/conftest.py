@@ -29,6 +29,7 @@ class FakePeer:
         self.resumed: list[str] = []
         self.paused: list[str] = []
         self.flushes = 0
+        self.flushed_tracks: list[frozenset[str] | None] = []
         self.closed = False
         self.protocol_version = ProtocolVersion.V1
         self.last_config: WebRtcConfig | None = None
@@ -66,8 +67,9 @@ class FakePeer:
     def send_media(self, bundle: MediaBundle) -> None:
         self.sent_media.append(bundle)
 
-    def flush_media(self) -> None:
+    def flush_media(self, *, tracks: frozenset[str] | None = None) -> None:
         self.flushes += 1
+        self.flushed_tracks.append(tracks)
 
     def resume_track(self, name: str) -> None:
         self.resumed.append(name)

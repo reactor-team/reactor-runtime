@@ -148,19 +148,19 @@ def _deliver(conn: Connection, operation: str, act: Callable[[Connection], None]
 
 def _flush_holding(conn: Connection) -> None:
     """Flush *conn* keeping its picture, or plainly when its transport cannot hold."""
-    if _takes_hold(conn.flush_media):
+    if _takes(conn.flush_media, "hold"):
         conn.flush_media(hold=True)
     else:
         conn.flush_media()
 
 
-def _takes_hold(flush_media: Callable[..., None]) -> bool:
-    """Whether a connection's ``flush_media`` accepts the ``hold`` keyword."""
+def _takes(flush_media: Callable[..., None], keyword: str) -> bool:
+    """Whether a connection's ``flush_media`` accepts *keyword*."""
     try:
         params = inspect.signature(flush_media).parameters
     except (TypeError, ValueError):
         return False
-    return "hold" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+    return keyword in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
 
 
 def _observe(conn: MessageObserver, act: Callable[[MessageObserver], None]) -> None:
@@ -721,16 +721,26 @@ class ConnectionManager:
                     video.append(cid)
         return video
 
-    def flush_media(self, *, hold: bool = False) -> None:
+    def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         """Drop every connection's queued media, then cut playout to black or hold it.
 
         A plain flush calls ``flush_media()`` with no argument, so a connection
         written before the hold flush existed still takes it. A hold flush
         gives such a connection a plain flush instead: it loses the picture,
-        but still drops what it queued.
+        but still drops what it queued. A flush of some *tracks* gives a
+        connection whose ``flush_media`` takes no ``tracks`` a hold flush of
+        every track, so a flushed track never plays past the cut there and the
+        picture is kept, as a flush of some tracks sends nothing in their
+        place.
         """
         for conn in self._by_id.values():
-            if hold:
+            if tracks is not None and _takes(conn.flush_media, "tracks"):
+                _deliver(
+                    conn,
+                    "flush_media",
+                    lambda c: c.flush_media(hold=hold, tracks=tracks),
+                )
+            elif hold or tracks is not None:
                 _deliver(conn, "flush_media", _flush_holding)
             else:
                 _deliver(conn, "flush_media", lambda c: c.flush_media())

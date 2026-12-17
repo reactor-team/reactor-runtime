@@ -226,7 +226,7 @@ class ParticipantConnection:
     def send_media(self, chunk: MediaChunk) -> None:
         """Do nothing: the session's media reaches the room through the room connection."""
 
-    def flush_media(self, *, hold: bool = False) -> None:
+    def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         """Do nothing: no media is queued here."""
 
     def set_media_rate(self, fps: float) -> None:

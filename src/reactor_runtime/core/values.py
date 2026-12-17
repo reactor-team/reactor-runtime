@@ -9,7 +9,7 @@ the import graph.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import Any, NewType
@@ -373,6 +373,24 @@ class MediaBundle:
         """Return the tracks matching *kind*."""
         return [track for track in self.tracks.values() if track.info.kind == kind]
 
+    def without(self, names: Collection[str]) -> MediaBundle:
+        """Return a bundle without the tracks named in *names*, or this one when it has none.
+
+        A track is matched by its key in :attr:`tracks` or by its own name, as a
+        producer may key a bundle by either.
+        """
+        if not names or not any(
+            key in names or data.info.name in names for key, data in self.tracks.items()
+        ):
+            return self
+        return MediaBundle(
+            tracks={
+                key: data
+                for key, data in self.tracks.items()
+                if key not in names and data.info.name not in names
+            }
+        )
+
     @property
     def frame_count(self) -> int:
         """How many frames the bundle carries.
@@ -526,6 +544,13 @@ class MediaChunk:
             when the emitter does not count them. A consumer that has seen
             more flushes than that drops the chunk: a flush the model asked
             for after emitting it cut it, even while it was still on its way.
+        cut: What the flushes the model asked for since emitting the chunk
+            leave of one of its frames: the frame, the frame without the
+            tracks they named, or ``None`` when one of them flushed every
+            track. A consumer that queues frames applies it to each frame
+            under the lock its flush takes, right before queueing it, so a
+            flush that lands while the chunk is on its way cuts it too.
+            ``None`` when the chunk is handed over as it is.
     """
 
     bundle: MediaBundle
@@ -535,6 +560,9 @@ class MediaChunk:
     session: int | None = None
     emitted_at: float | None = None
     flushes: int | None = None
+    cut: Callable[[MediaBundle], MediaBundle | None] | None = field(
+        default=None, compare=False, repr=False
+    )
 
     def frames(self) -> list[MediaBundle]:
         """Split the chunk into one single-frame bundle per carried frame."""

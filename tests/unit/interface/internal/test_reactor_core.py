@@ -205,7 +205,7 @@ def _capture_ops(core: ReactorCore) -> tuple[list[MediaChunk], list[tuple[str, f
         addressed=lambda conn, msg, req: None,
         media=chunks.append,
         media_ops=MediaOps(
-            flush=lambda hold: calls.append(("flush", int(hold))),
+            flush=lambda hold, tracks: calls.append(("flush", int(hold))),
             set_rate=lambda fps: calls.append(("rate", fps)),
             set_depth=lambda depth: calls.append(("depth", depth)),
         ),
@@ -300,6 +300,38 @@ def test_a_hold_flush_reaches_the_bound_ops_as_a_hold() -> None:
     _, calls = _capture_ops(core)
     core.output.flush(hold=True)
     assert ("flush", 1) in calls
+
+
+def test_a_flush_of_some_tracks_reaches_the_bound_ops_with_their_names() -> None:
+    core = OutputOnlyCore()
+    flushed: list[tuple[bool, frozenset[str] | None]] = []
+    core.bind_output(
+        broadcast=lambda msg: None,
+        addressed=lambda conn, msg, req: None,
+        media=lambda chunk: None,
+        media_ops=MediaOps(
+            flush=lambda hold, tracks: flushed.append((hold, tracks)),
+            set_rate=lambda fps: None,
+            set_depth=lambda depth: None,
+        ),
+    )
+
+    core.output.flush(hold=True, tracks=["main"])
+
+    assert flushed == [(True, frozenset({"main"}))]
+
+
+@pytest.mark.parametrize(
+    ("tracks", "message"),
+    [([], "names no track"), (["nowhere"], "no output declares"), ("main", "not the string")],
+)
+def test_a_flush_naming_no_declared_track_is_refused(tracks: list[str], message: str) -> None:
+    core = OutputOnlyCore()
+    _, calls = _capture_ops(core)
+
+    with pytest.raises(ValueError, match=message):
+        core.output.flush(tracks=tracks)
+    assert not [call for call in calls if call[0] == "flush"]
 
 
 def test_flush_before_bind_is_a_noop() -> None:

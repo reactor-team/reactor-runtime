@@ -68,7 +68,7 @@ class RoomPacer:
         # Signalled after each dequeue, so a backpressure submit sleeps until
         # room opens; also the lock every queue change and the flags share.
         self._room = threading.Condition()
-        # Bumped by flush(); a submit in flight abandons the rest of its chunk.
+        # Bumped by a flush of every track; a submit in flight abandons the rest of its chunk.
         self._epoch = 0
         self._interval = 1.0 / fps if fps > 0 else 1.0 / _DEFAULT_FPS
         self._thread: threading.Thread | None = None
@@ -107,6 +107,14 @@ class RoomPacer:
                 if self._closed or self._epoch != epoch:
                     aborted = True
                     break
+                # The flushes the model asked for since emitting the chunk cut
+                # the frame before it waits for room, and again after each wait,
+                # under the lock this pacer's flush takes: one landing while the
+                # chunk is on its way cuts it too.
+                kept = frame if chunk.cut is None else chunk.cut(frame)
+                if kept is None:
+                    aborted = True
+                    break
                 if chunk.wait:
                     while (
                         not self._stop.is_set()
@@ -114,12 +122,15 @@ class RoomPacer:
                         and self._queue.qsize() >= capacity
                     ):
                         self._room.wait(timeout=0.1)
-                    if self._stop.is_set() or self._epoch != epoch:
+                        kept = frame if chunk.cut is None else chunk.cut(frame)
+                        if kept is None:
+                            break
+                    if kept is None or self._stop.is_set() or self._epoch != epoch:
                         aborted = True
                         break
                 elif self._queue.qsize() >= capacity:
                     break
-                self._queue.put_nowait(frame)
+                self._queue.put_nowait(kept)
             enqueued += 1
         if enqueued < chunk.n_frames and not chunk.wait and not aborted:
             dropped = chunk.n_frames - enqueued
@@ -142,22 +153,42 @@ class RoomPacer:
             self._depth = depth
             self._room.notify_all()
 
-    def flush(self, *, hold: bool = False) -> None:
+    def flush(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         """Drop queued frames, then cut to black or hold the last frame.
 
         Any producer blocked in a backpressure submit abandons the rest of its
         chunk, so none of the flushed content plays afterwards. Without
         *hold* the next tick sends one black frame on each video track the
         room connection has taken a frame on, at that track's last size.
+
+        With *tracks*, only those tracks leave the queued frames; every other
+        track plays on at its pace. A producer blocked in a backpressure
+        submit is woken, and its chunk's cut (:attr:`MediaChunk.cut`) takes
+        the named tracks out of the rest of its frames. Nothing is sent in their
+        place: no black frame, so a named video track keeps its last frame on
+        screen, and *hold* has no effect.
         """
         with self._room:
-            self._epoch += 1
-            while True:
-                try:
-                    self._queue.get_nowait()
-                except queue.Empty:
-                    break
-            self._black_pending = not hold
+            if tracks is not None:
+                kept: list[MediaBundle] = []
+                while True:
+                    try:
+                        bundle = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    bundle = bundle.without(tracks)
+                    if bundle.tracks:
+                        kept.append(bundle)
+                for bundle in kept:
+                    self._queue.put_nowait(bundle)
+            else:
+                self._epoch += 1
+                while True:
+                    try:
+                        self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                self._black_pending = not hold
             self._room.notify_all()
 
     def start(self) -> None:

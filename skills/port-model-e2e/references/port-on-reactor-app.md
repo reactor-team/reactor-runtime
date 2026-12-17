@@ -372,8 +372,11 @@ Each names the public symbol whose docstring states it.
   `reactor_runtime.LocalFile`, kept byte for byte; a step with no frames can
   supply its `output.mp4` that way. A `LocalFile` returned here is copied after
   `process_output()` returns, so the file must outlive the method.
-- **`self.output.flush(hold=True)`** drops queued frames and keeps the last one
-  on screen instead of cutting to black; `flush()` cuts.
+- **`reactor_runtime.OutputStream.flush`**: `self.output.flush(hold=True)` drops
+  queued frames and keeps the last one on screen instead of cutting to black;
+  `flush()` cuts. With `tracks`, only the named output tracks are dropped and
+  the rest play on: `self.output.flush(tracks=["main_audio"])` stops the sound
+  and keeps the picture already queued.
 - **The system client.** A session started with a starting input or a step
   count has one `reactor_runtime.ClientInfo` with `system=True`; it fires
   `@connected` like any client, and nothing sent to it is delivered. Count

@@ -204,6 +204,26 @@ async def test_a_flush_clears_the_audio_waiting_for_the_room() -> None:
     await conn.close()
 
 
+async def test_a_flush_of_another_track_leaves_the_audio_waiting_for_the_room() -> None:
+    conn, _, audio = make_connection()
+    for value in range(3):
+        conn._send_frame(bundle(value))
+    await _settle()
+
+    conn.flush_media(hold=True, tracks=frozenset({"main_video"}))
+    await _settle()
+
+    assert conn._audio["main_audio"].pending.qsize() == 3
+    assert audio.cleared == 0
+
+    conn.flush_media(hold=True, tracks=frozenset({"main_audio"}))
+    await _settle()
+
+    assert conn._audio["main_audio"].pending.empty()
+    assert audio.cleared == 1
+    await conn.close()
+
+
 async def test_closing_drops_the_audio_waiting_for_the_room() -> None:
     conn, _, audio = make_connection()
     # No pump running: the frames wait, as they would for a room that is behind.

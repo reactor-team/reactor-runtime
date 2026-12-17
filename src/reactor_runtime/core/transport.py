@@ -104,10 +104,13 @@ class Connection(Protocol):
         play out at. The connection owns pacing it to a steady wire cadence; the
         runner never sees a single frame. A chunk that asks for backpressure
         (``chunk.wait``) may make this call block until the wire has drained
-        room for it.
+        room for it. A connection that queues the frames applies the chunk's
+        ``cut`` to each one right before queueing it, under the lock its
+        :meth:`flush_media` takes, so a flush that lands while the chunk is on
+        its way still cuts it.
         """
 
-    def flush_media(self, *, hold: bool = False) -> None:
+    def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         """Drop this connection's queued media, then cut playout to black or hold it.
 
         Drops what the connection holds for its wire as well as what its pacer
@@ -115,6 +118,13 @@ class Connection(Protocol):
         it. With *hold*, no black frame is sent and the last frame stays on
         screen until new media arrives. A plain flush is called with no
         argument.
+
+        With *tracks*, only the named tracks are dropped, matched by a bundle's
+        key or a track's own name: what is queued on every other track plays
+        on at its pace, nothing is sent in place of the named tracks, and
+        *hold* has no effect. A connection that cannot drop single tracks
+        leaves the keyword out, and is then given a flush of every track
+        instead.
         """
 
     def set_media_rate(self, fps: float) -> None:

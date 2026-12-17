@@ -167,3 +167,14 @@ def test_health_aggregate_omits_healthy_part_details() -> None:
     )
     assert rolled.status is HealthStatus.UNHEALTHY
     assert rolled.detail == "model thread down"
+
+
+def test_a_bundle_without_some_tracks_keeps_the_others() -> None:
+    video = TrackData(info=TrackInfo(name="v", kind=TrackKind.VIDEO), data=np.zeros((2, 2, 3)))
+    audio = TrackData(info=TrackInfo(name="a", kind=TrackKind.AUDIO), data=np.zeros((1, 4)))
+    bundle = MediaBundle(tracks={"main": video, "sound": audio})
+
+    assert set(bundle.without({"sound"}).tracks) == {"main"}
+    assert set(bundle.without({"a"}).tracks) == {"main"}  # by the track's own name
+    assert bundle.without({"other"}) is bundle
+    assert bundle.without(set()) is bundle

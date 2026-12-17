@@ -108,6 +108,7 @@ from reactor_runtime.transport.router import (
     SessionTransitionError,
     UnknownSessionError,
 )
+from reactor_runtime.transport.webrtc.pacer import MediaPacer
 from reactor_runtime.upload_store import UnknownUploadError
 from reactor_wire.v1 import common_pb2, control_pb2, data_pb2, model_pb2
 
@@ -230,7 +231,7 @@ class FakeConnection:
 
     def send_media(self, chunk: MediaChunk) -> None: ...
 
-    def flush_media(self, *, hold: bool = False) -> None:
+    def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
         self.flushed = True
 
     def set_media_rate(self, fps: float) -> None:
@@ -520,7 +521,7 @@ def test_a_hold_flush_reaches_every_connection_as_a_hold() -> None:
     held: list[ConnId] = []
 
     class Holding(FakeConnection):
-        def flush_media(self, *, hold: bool = False) -> None:
+        def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
             if hold:
                 held.append(self.id)
 
@@ -4188,6 +4189,126 @@ async def test_a_chunk_emitted_before_a_flush_reaches_no_connection_once_it_land
 
     assert played == [after]
     assert recorded == [before, after]
+
+
+def _av_chunk(frames: int = 1, flushes: int = 0) -> MediaChunk:
+    """*frames* frames of video on ``main``, with 10 ms of audio each on ``sound``."""
+    video = TrackData(
+        info=TrackInfo(name="main", kind=TrackKind.VIDEO),
+        data=np.zeros((frames, 2, 2, 3), np.uint8),
+    )
+    audio = TrackData(
+        info=TrackInfo(name="sound", kind=TrackKind.AUDIO),
+        data=np.ones((1, 480 * frames), np.int16),
+    )
+    bundle = MediaBundle(tracks={"main": video, "sound": audio})
+    return MediaChunk(bundle=bundle, fps=30.0, n_frames=frames, flushes=flushes)
+
+
+def _cut_frames(chunk: MediaChunk) -> list[MediaBundle | None]:
+    """What the chunk's cut leaves of each of its frames, as a pacer queues them."""
+    assert chunk.cut is not None
+    return [chunk.cut(frame) for frame in chunk.frames()]
+
+
+async def test_a_chunk_emitted_before_a_flush_of_some_tracks_plays_without_them(
+    started_runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    played: list[MediaChunk] = []
+
+    class Playing(FakeConnection):
+        def send_media(self, chunk: MediaChunk) -> None:
+            played.append(chunk)
+
+    started_runner.start_session({})
+    started_runner.connection_opened(Playing(1))
+    monkeypatch.setattr(started_runner._recorder, "on_chunk", lambda c: None)
+
+    started_runner._flush_media(True, frozenset({"sound"}))
+    started_runner._emit_media(_av_chunk(frames=4))
+
+    (sent,) = played
+    cut = _cut_frames(sent)
+    assert all(frame is not None and set(frame.tracks) == {"main"} for frame in cut)
+
+
+async def test_audio_whose_batched_video_was_flushed_keeps_the_pace_of_its_frames(
+    started_runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    played: list[MediaChunk] = []
+
+    class Playing(FakeConnection):
+        def send_media(self, chunk: MediaChunk) -> None:
+            played.append(chunk)
+
+    started_runner.start_session({})
+    started_runner.connection_opened(Playing(1))
+    monkeypatch.setattr(started_runner._recorder, "on_chunk", lambda c: None)
+
+    started_runner._flush_media(True, frozenset({"main"}))
+    started_runner._emit_media(_av_chunk(frames=4))
+
+    # The chunk is cut frame by frame, after it is split: each frame keeps its
+    # own slice of the audio.
+    (sent,) = played
+    cut = _cut_frames(sent)
+    assert [frame.tracks["sound"].data.shape[1] for frame in cut if frame is not None] == [480] * 4
+
+
+async def test_a_flush_of_every_track_after_a_chunk_was_emitted_cuts_all_of_it(
+    started_runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    played: list[MediaChunk] = []
+
+    class Playing(FakeConnection):
+        def send_media(self, chunk: MediaChunk) -> None:
+            played.append(chunk)
+
+    started_runner.start_session({})
+    started_runner.connection_opened(Playing(1))
+    monkeypatch.setattr(started_runner._recorder, "on_chunk", lambda c: None)
+    started_runner._emit_media(_av_chunk(frames=2))
+
+    started_runner._flush_media(True)
+
+    (sent,) = played
+    assert _cut_frames(sent) == [None, None]
+
+
+@pytest.mark.parametrize("tracks", [frozenset({"sound"}), None])
+async def test_a_flush_landing_between_the_runner_and_a_pacer_still_cuts_the_chunk(
+    started_runner: Runner, monkeypatch: pytest.MonkeyPatch, tracks: frozenset[str] | None
+) -> None:
+    reached, release = threading.Event(), threading.Event()
+    pacer = MediaPacer({"main": TrackInfo(name="main", kind=TrackKind.VIDEO)}, lambda b: None)
+
+    class Pacing(FakeConnection):
+        def send_media(self, chunk: MediaChunk) -> None:
+            # The chunk has left the runner; the flush lands before the pacer takes it.
+            reached.set()
+            release.wait(2.0)
+            pacer.submit(chunk)
+
+        def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
+            pacer.flush(hold=hold, tracks=tracks)
+
+    started_runner.start_session({})
+    started_runner.connection_opened(Pacing(1))
+    monkeypatch.setattr(started_runner._recorder, "on_chunk", lambda c: None)
+    emitting = threading.Thread(target=started_runner._emit_media, args=(_av_chunk(frames=3),))
+    emitting.start()
+    assert reached.wait(2.0)
+
+    started_runner._flush_media(True, tracks)
+    release.set()
+    emitting.join(2.0)
+
+    queued = [bundle for bundle, _ in list(pacer._queue.queue)]
+    if tracks is None:
+        assert queued == []
+    else:
+        assert len(queued) == 3
+        assert all(set(bundle.tracks) == {"main"} for bundle in queued)
 
 
 async def test_every_output_track_the_model_declares_starts_at_zero(

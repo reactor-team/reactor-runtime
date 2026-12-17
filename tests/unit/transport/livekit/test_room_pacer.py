@@ -19,7 +19,20 @@ AUDIO = TrackInfo(
 )
 
 
-def av_chunk(values: list[int], *, fps: float = 25.0, wait: bool = False) -> MediaChunk:
+class Cut:
+    """Stands in for the runner's cut of a chunk: drops the tracks flushed so far."""
+
+    def __init__(self) -> None:
+        self.flushed: set[str] = set()
+
+    def __call__(self, frame: MediaBundle) -> MediaBundle | None:
+        kept = frame.without(self.flushed)
+        return kept if kept.tracks else None
+
+
+def av_chunk(
+    values: list[int], *, fps: float = 25.0, wait: bool = False, cut: Cut | None = None
+) -> MediaChunk:
     """A batch of frames whose pixels and 40 ms audio slices both encode the frame's value."""
     n = len(values)
     video = np.stack([np.full((4, 4, 3), v, dtype=np.uint8) for v in values])
@@ -30,7 +43,7 @@ def av_chunk(values: list[int], *, fps: float = 25.0, wait: bool = False) -> Med
             "main_audio": TrackData(info=AUDIO, data=audio),
         }
     )
-    return MediaChunk(bundle=bundle, fps=fps, n_frames=n, wait=wait)
+    return MediaChunk(bundle=bundle, fps=fps, n_frames=n, wait=wait, cut=cut)
 
 
 class Sink:
@@ -169,6 +182,87 @@ def test_a_hold_flush_drops_the_queue_and_sends_nothing() -> None:
     pacer._emit_one_tick()
 
     assert sink.pixels() == [5, 6]
+
+
+def test_a_flush_of_the_audio_keeps_the_queued_video_playing() -> None:
+    pacer, sink = make_pacer()
+    pacer.submit(av_chunk([4, 4, 4]))
+    pacer._emit_one_tick()
+
+    pacer.flush(hold=True, tracks=frozenset({"main_audio"}))
+    pacer._emit_one_tick()
+    pacer._emit_one_tick()
+
+    assert sink.pixels() == [4, 4, 4]
+    assert [set(b.tracks) for b in sink.seen] == [
+        {"main_video", "main_audio"},
+        {"main_video"},
+        {"main_video"},
+    ]
+
+
+def test_a_producer_blocked_by_a_flush_of_the_audio_goes_on_without_it() -> None:
+    pacer, sink = make_pacer(depth=1)
+    pacer.submit(av_chunk([1]))
+    pacer._stop.clear()  # a running pacer, so a backpressure submit waits
+    enqueued: list[int] = []
+    cut = Cut()
+    producer = threading.Thread(
+        target=lambda: enqueued.append(pacer.submit(av_chunk([2, 2], wait=True, cut=cut)))
+    )
+    producer.start()
+    time.sleep(0.05)
+
+    cut.flushed.add("main_audio")  # the runner records a flush before flushing a connection
+    pacer.flush(hold=True, tracks=frozenset({"main_audio"}))
+    for _ in range(3):
+        pacer._emit_one_tick()
+        time.sleep(0.02)
+    producer.join(timeout=1.0)
+    pacer._stop.set()
+
+    assert not producer.is_alive()
+    assert enqueued == [2]
+    assert sink.pixels() == [1, 2, 2]
+    assert all("main_audio" not in b.tracks for b in sink.seen)
+
+
+def test_a_flush_of_the_video_sends_nothing_in_its_place_while_the_audio_plays_on() -> None:
+    pacer, sink = make_pacer()
+    pacer.submit(av_chunk([3, 3, 3]))
+    pacer._emit_one_tick()
+
+    pacer.flush(tracks=frozenset({"main_video"}))
+    pacer._emit_one_tick()
+    pacer._emit_one_tick()
+
+    assert [set(b.tracks) for b in sink.seen] == [
+        {"main_video", "main_audio"},
+        {"main_audio"},
+        {"main_audio"},
+    ]
+
+
+def test_a_producer_whose_tracks_were_all_flushed_stops_waiting_for_room() -> None:
+    pacer, _ = make_pacer(depth=1)
+    pacer.submit(av_chunk([1]))
+    pacer._stop.clear()  # a running pacer, so a backpressure submit waits
+    enqueued: list[int] = []
+    cut = Cut()
+    producer = threading.Thread(
+        target=lambda: enqueued.append(pacer.submit(av_chunk([2], wait=True, cut=cut)))
+    )
+    producer.start()
+    time.sleep(0.05)
+
+    cut.flushed.update({"main_video", "main_audio"})
+    pacer.flush(tracks=frozenset({"main_video", "main_audio"}))
+    producer.join(timeout=1.0)
+    pacer._stop.set()
+
+    assert not producer.is_alive()
+    assert enqueued == [0]
+    assert pacer._queue.qsize() == 0
 
 
 def test_a_flush_before_any_frame_sends_no_black() -> None:
