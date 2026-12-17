@@ -109,6 +109,21 @@ can carry that track's step frames in. Otherwise the answer leaves it out and
 every track is ``RAW``, as it is on a connection whose offer did not declare
 it. An audio track is always ``RAW``.
 
+Inbound silence
+---------------
+The engine hands a received audio track one frame per 10 ms of playout, but
+none for a block whose samples are all zero: the playout clock runs for every
+receiver, and one whose client sends no audio would otherwise feed the model a
+steady stream of zeros. A client's digital silence is all zeros too, so it
+would reach the model as no samples, and a model that keeps time by the samples
+it reads would find the client's pauses shorter than they were. From a track's
+first frame on, the peer makes that silence up: one 10 ms frame of zeros for
+each 10 ms that passed with no frame, so the model reads as many samples as the
+client sent, in real time. A track no frame has reached yet gets none. A track
+whose client stops sending goes on in silence until the connection ends; the
+runner takes a live track's frames only from the connection that holds its
+claim, so a client that released the track adds nothing to the next holder's.
+
 Threading
 ---------
 * The asyncio loop thread runs negotiation, ``add_ice``, stats, and close, and
@@ -123,7 +138,7 @@ Threading
   loop other connections are running on.
 * A frame-drain thread pushes outbound video and buffers outbound audio; a
   second thread feeds that audio to each of the peer's audio tracks in steady
-  10 ms frames.
+  10 ms frames, and on the same tick makes up the inbound silence that is due.
 * libwebrtc's own signaling and network threads fire the observer callbacks;
   each one marshals its work onto the asyncio loop before touching peer state, so
   the callbacks the connection registered only ever run on that one loop.
@@ -138,7 +153,7 @@ import queue
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -164,6 +179,7 @@ from reactor_runtime.transport.webrtc.config import WebRtcConfig
 from reactor_runtime.transport.webrtc.frame_stages import FrameStageWindow
 from reactor_runtime.transport.webrtc.frames import (
     AudioRateConverter,
+    InboundSilence,
     bgra_to_rgb,
     inbound_audio_to_mono,
     rgb_to_bgra,
@@ -242,6 +258,12 @@ _AUDIO_SILENCE_WARN_RATIO = 0.05
 # uncovered and hands the client back the gap it cannot see. Three seconds
 # clears them with margin and still bounds what an idle track costs.
 _AUDIO_GRACE_TICKS = 300  # 3 s
+
+# How long a 10 ms period of an inbound audio track waits for its frame before
+# it is made up as silence (see the module's Inbound silence note). The engine
+# hands frames over on its own 10 ms clock, so a frame this late is not coming.
+# Made-up silence reaches the model this long after the client sent it.
+_INBOUND_SILENCE_HOLDBACK_S = 0.05
 
 # How long a teardown waits, across both channels, for frames a chunked channel
 # still queues to leave before it closes. A notice broadcast just ahead of the
@@ -471,6 +493,26 @@ def _is_terminal_state(state: rw.PeerConnectionState) -> bool:
     )
 
 
+@dataclass
+class _InboundAudio:
+    """One received audio track: what reaches the model for it, and its made-up silence.
+
+    The engine's thread delivers the track's frames and the audio thread makes
+    up its silence, so both go through ``lock``, which also keeps the frames
+    in order on their way to the loop.
+    """
+
+    converter: AudioRateConverter | None
+    silence: InboundSilence = field(
+        default_factory=lambda: InboundSilence(_INBOUND_SILENCE_HOLDBACK_S)
+    )
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    # The size and rate of the last frame the engine delivered, which a frame
+    # of made-up silence takes.
+    frames: int = 0
+    sample_rate: int = 0
+
+
 class WebRTCPeer:
     """The libwebrtc media engine behind one WebRTC connection.
 
@@ -521,6 +563,8 @@ class WebRTCPeer:
         # binding stops delivering frames once a track is dropped, so a receiver
         # that is only referenced from its own frame callback would go silent.
         self._in_tracks: dict[str, rw.Track] = {}
+        # Each received audio track's state, by track name (see _InboundAudio).
+        self._in_audio: dict[str, _InboundAudio] = {}
         # The engine's hand-off totals at the previous fold, per inbound video
         # track and for the data channel (see fold_handoffs).
         self._frame_handoffs_seen: dict[str, rw.HandoffStats] = {}
@@ -1039,7 +1083,9 @@ class WebRTCPeer:
         The decoder reports the rate it decoded at, which need not be the rate
         the track declares, so the samples are brought to the declared rate
         before the model sees them. A track the model does not declare keeps
-        the decoded rate.
+        the decoded rate. Ahead of each frame go the frames of silence owed
+        for the 10 ms periods that passed with none (see the module's Inbound
+        silence note).
         """
         declared = next(
             (
@@ -1049,19 +1095,53 @@ class WebRTCPeer:
             ),
             None,
         )
-        converter = AudioRateConverter(declared) if declared is not None else None
+        track = _InboundAudio(AudioRateConverter(declared) if declared is not None else None)
+        self._in_audio[name] = track
 
         def sink(pcm: bytes, sample_rate: int, channels: int, frames: int) -> None:
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or sample_rate <= 0 or frames <= 0:
                 return
             samples = inbound_audio_to_mono(pcm, channels)
-            if converter is not None:
-                samples = converter.convert(samples, sample_rate)
-                if not samples.size:
-                    return
-            self._fire(self._cb_media, name, InputFrame(data=samples))
+            with track.lock:
+                owed = track.silence.received(time.monotonic(), frames / sample_rate)
+                track.frames, track.sample_rate = frames, sample_rate
+                self._deliver_silence(name, track, owed)
+                self._deliver_audio(name, track, samples, sample_rate)
 
         return sink
+
+    def _deliver_audio(
+        self, name: str, track: _InboundAudio, samples: npt.NDArray[np.int16], sample_rate: int
+    ) -> None:
+        """Hand the model one frame of a received audio track, at the track's rate.
+
+        Called with ``track.lock`` held.
+        """
+        if track.converter is not None:
+            samples = track.converter.convert(samples, sample_rate)
+            if not samples.size:
+                return
+        self._fire(self._cb_media, name, InputFrame(data=samples))
+
+    def _deliver_silence(self, name: str, track: _InboundAudio, owed: int) -> None:
+        """Hand the model *owed* frames of silence for a received audio track.
+
+        Each is the size of the last frame the engine delivered for the track.
+        Called with ``track.lock`` held.
+        """
+        for _ in range(owed):
+            silence = np.zeros((1, track.frames), dtype=np.int16)
+            self._deliver_audio(name, track, silence, track.sample_rate)
+
+    def _make_up_inbound_silence(self) -> None:
+        """Hand the model the silence now due on every received audio track.
+
+        Iterates a snapshot: the engine adds tracks from its own thread.
+        """
+        now = time.monotonic()
+        for name, track in list(self._in_audio.items()):
+            with track.lock:
+                self._deliver_silence(name, track, track.silence.due(now))
 
     def _on_data_channel(self, channel: rw.DataChannel) -> None:
         """Adopt a channel the client opened and watch for it to become open.
@@ -1244,6 +1324,7 @@ class WebRTCPeer:
         self._control_channel = None
         self._out_tracks.clear()
         self._in_tracks.clear()
+        self._in_audio.clear()
         self._frame_handoffs_seen.clear()
         self._message_handoffs_seen = None
 
@@ -1424,10 +1505,14 @@ class WebRTCPeer:
         cadence rather than N drifting ones. A stall long enough to miss whole
         ticks is repaid in frames, up to ``_AUDIO_MAX_CATCHUP_FRAMES``, so the
         sample counts stay on the clock.
+
+        Each tick also makes up the inbound silence that is due, which is
+        counted from the clock and so needs no repaying.
         """
         next_tick = time.monotonic() + _AUDIO_FRAME_SECONDS
         while not self._stop_event.is_set():
             self._push_audio_tick()
+            self._make_up_inbound_silence()
             next_tick += _AUDIO_FRAME_SECONDS
             now = time.monotonic()
             if now > next_tick:

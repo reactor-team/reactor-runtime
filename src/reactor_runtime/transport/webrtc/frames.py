@@ -129,3 +129,51 @@ class AudioRateConverter:
         if not out:
             return np.empty((1, 0), dtype=np.int16)
         return np.concatenate(out).astype(np.int16).reshape(1, -1)
+
+
+class InboundSilence:
+    """Count the silent frames an inbound audio track is owed.
+
+    The engine hands a received audio track one frame per period of playout
+    (10 ms), but none for a period whose samples are all zero, so a client's
+    digital silence arrives as no frames at all. From its first frame on, a
+    track is owed one silent frame for each period that passed with no frame:
+    those before a frame, when it arrives, and while none arrives, each period
+    once it is *holdback* old, so a frame that is only late is not counted as
+    silence. Before its first frame a track is owed nothing: a client that
+    sends no audio gives no frames either. Used from one thread at a time.
+
+    Args:
+        holdback: How long a period waits for a late frame before it counts as
+            silence, in seconds.
+    """
+
+    def __init__(self, holdback: float) -> None:
+        self._holdback = holdback
+        # When the newest frame, received or owed, was due, and the period
+        # the last received frame covered. None before the first frame.
+        self._last: float | None = None
+        self._period = 0.0
+
+    def received(self, now: float, period: float) -> int:
+        """Note a frame of *period* seconds received at *now*.
+
+        Returns:
+            How many silent frames are owed for the periods before it.
+        """
+        owed = 0
+        if self._last is not None:
+            owed = max(0, round((now - self._last) / self._period) - 1)
+        self._last = now
+        self._period = period
+        return owed
+
+    def due(self, now: float) -> int:
+        """Return how many silent frames are owed at *now*, and count them as delivered."""
+        if self._last is None:
+            return 0
+        owed = int((now - self._holdback - self._last) / self._period)
+        if owed <= 0:
+            return 0
+        self._last += owed * self._period
+        return owed

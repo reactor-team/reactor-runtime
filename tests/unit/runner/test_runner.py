@@ -4960,6 +4960,7 @@ async def test_runtime_stats_count_the_input_frames_a_full_buffer_drops(
     try:
         runner._runtime_stats_interval = 0.01
         runner.start_session({})
+        _hold_track(runner, FakeConnection(1002), "mic")
         ten_ms = InputFrame(data=np.zeros((1, 480), dtype=np.int16))
         # The default bound holds 128 frames; nothing reads them.
         for _ in range(130):
@@ -5294,13 +5295,49 @@ async def test_inbound_media_is_pushed_for_the_live_session(
     frame = InputFrame(data=np.zeros((1, 480), dtype=np.int16))
 
     started_runner.start_session({})
+    _hold_track(started_runner, FakeConnection(1), "mic")
     started_runner.media_received(ConnId(1), "mic", frame)
     started_runner.stop_session()
     await _until_ready(started_runner)
     started_runner.start_session({})
+    _hold_track(started_runner, FakeConnection(1), "mic")
     started_runner.media_received(ConnId(1), "mic", frame)
 
     assert pushed == [1, 2]
+
+
+def _hold_track(runner: Runner, conn: FakeConnection, track: str) -> None:
+    """Open *conn* on *runner* and give it the claim on input *track*."""
+    runner.connection_opened(conn)
+    runner.publish_requested(conn.id, track, "ctrl_hold")
+
+
+async def test_live_media_reaches_the_model_only_from_the_connection_holding_its_track(
+    started_runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert started_runner._bridge is not None
+    pushed: list[ConnId | None] = []
+
+    def push(track: str, frame: InputFrame, source: ConnId | None = None, session: int = 0) -> int:
+        pushed.append(source)
+        return 0
+
+    monkeypatch.setattr(started_runner._bridge, "push_media", push)
+    frame = InputFrame(data=np.zeros((1, 480), dtype=np.int16))
+    started_runner.start_session({})
+    holder, other = FakeConnection(1), FakeConnection(2)
+    started_runner.connection_opened(other)
+
+    # Before any claim, then from the holder, then from another connection,
+    # then from the holder after it released the track.
+    started_runner.media_received(holder.id, "mic", frame)
+    _hold_track(started_runner, holder, "mic")
+    started_runner.media_received(holder.id, "mic", frame)
+    started_runner.media_received(other.id, "mic", frame)
+    started_runner.unpublish_track(holder.id, "mic")
+    started_runner.media_received(holder.id, "mic", frame)
+
+    assert pushed == [holder.id]
 
 
 class TransportSystemConnection(FakeConnection):

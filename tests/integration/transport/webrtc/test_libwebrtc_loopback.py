@@ -247,8 +247,15 @@ async def _trickle_until(client: _Client, peer: WebRTCPeer, stop: asyncio.Event)
     connects. The peer's own candidates travel the other way embedded in the
     answer, so only this direction trickles.
     """
+    await _trickle_candidates_until(client.ice, peer, stop)
+
+
+async def _trickle_candidates_until(
+    ice: list[rw.IceCandidate], peer: WebRTCPeer, stop: asyncio.Event
+) -> None:
+    """Forward the candidates a client gathers into *ice* to the peer, until *stop*."""
     while not stop.is_set():
-        pending, client.ice[:] = client.ice[:], []
+        pending, ice[:] = ice[:], []
         for candidate in pending:
             await peer.add_ice(
                 IceCandidate(
@@ -1217,6 +1224,101 @@ async def test_a_flush_of_the_audio_silences_it_while_the_video_plays_on() -> No
         trickle_task.cancel()
         await peer.close()
         client.pc = None  # type: ignore[assignment]
+
+
+async def test_a_clients_silence_reaches_the_model_in_full() -> None:
+    """A client's all-zero samples reach the model as samples, in real time.
+
+    The engine hands a received audio track nothing for a 10 ms block whose
+    samples are all zero, so the peer makes up that silence: every sample the
+    client sends between two tones reaches the model. A track the client has
+    not sent on yet gets nothing made up, as a viewer that sends no audio.
+    """
+    rate = 24_000
+    size = rate // 100
+    factory = _get_factory(WebRtcConfig())
+    observer = rw.PeerConnectionObserver()
+    client_ice: list[rw.IceCandidate] = []
+    observer.on_ice_candidate = client_ice.append
+    observer.on_track = lambda *_: None
+    pc = factory.create_peer_connection(rw.RtcConfiguration(), observer)
+    send = pc.add_transceiver(rw.MediaKind.Audio, rw.TransceiverDirection.SendOnly)
+    mic = factory.create_audio_track_with_options(
+        "client-mic", source=rw.AudioTrackSource.LocalPush
+    )
+    await send.set_track(mic)
+    pc.create_data_channel("data")
+    pc.create_data_channel("control")
+    offer = await pc.create_offer()
+    await pc.set_local_description(offer)
+    tracks = TrackMap(
+        tracks=(
+            MappedTrack(
+                mid=send.mid() or "0",
+                info=TrackInfo(
+                    name="in_audio", kind=TrackKind.AUDIO, direction=TrackDirection.IN, rate=rate
+                ),
+            ),
+        )
+    )
+    connected = asyncio.Event()
+    received: list[np.ndarray] = []
+
+    peer, answer = await libwebrtc_peer_factory(
+        ConnId(1),
+        SdpOffer(sdp=offer.sdp),
+        tracks,
+        WebRtcConfig(ice_gathering_timeout_ms=4000),
+        ProtocolVersion.V1,
+    )
+    peer.on_message(lambda *_: None)
+    peer.on_media(lambda _name, frame: received.append(frame.data.reshape(-1)))
+    peer.on_ping(lambda: None)
+    peer.on_connected(connected.set)
+    peer.on_disconnect(lambda: None)
+
+    stop_trickle = asyncio.Event()
+    trickle_task = asyncio.create_task(_trickle_candidates_until(client_ice, peer, stop_trickle))
+    try:
+        await pc.set_remote_description(rw.SessionDescription("answer", answer.sdp))
+        for candidate in _ice_from_answer(answer.sdp):
+            await pc.add_ice_candidate(candidate)
+        assert await _reached(connected), "peer connection never reached connected"
+
+        await asyncio.sleep(0.5)
+        assert not received, "the model got audio from a client that sent none"
+
+        # 1 s of a 440 Hz tone, 2 s of all-zero samples, 1 s of tone, in real
+        # time, 10 ms per push. Half a second of zeros follows, as a client
+        # goes on sending: a sender that stops leaves the receiver to conceal
+        # the missing audio with a fading copy of the tone.
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        for index in range(450):
+            if 100 <= index < 300 or index >= 400:
+                pcm = np.zeros(size, dtype=np.int16)
+            else:
+                t = np.arange(index * size, (index + 1) * size) / rate
+                pcm = (8_000 * np.sin(2 * np.pi * 440.0 * t)).astype(np.int16)
+            mic.push_pcm(pcm.tobytes(), rate, 1)
+            await asyncio.sleep(max(0.0, started + (index + 1) * 0.01 - loop.time()))
+        await asyncio.sleep(0.3)
+
+        samples = np.concatenate(received)
+        sounding = np.flatnonzero(samples)
+        assert sounding.size, "the model got none of the tone"
+        between = sounding[-1] - sounding[0] + 1
+        # 4 s were sent from the first sample of tone to the last; the codec
+        # moves the edges by a few milliseconds.
+        assert abs(between - 4 * rate) <= rate // 10, (
+            f"the model got {between} samples from the first tone to the last, for {4 * rate} sent"
+        )
+        quiet = np.diff(sounding).max() - 1
+        assert quiet >= 1.8 * rate, f"the longest silence the model got is {quiet} samples"
+    finally:
+        stop_trickle.set()
+        trickle_task.cancel()
+        await peer.close()
 
 
 def _first_video_codec(sdp: str) -> str:

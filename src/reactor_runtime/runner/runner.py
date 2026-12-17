@@ -805,8 +805,17 @@ class Runner(ServiceComponent, ConnectionSink):
         A stepped session drops the frames of a live input track: its steps
         read only the frames their requests carry, so each step is a function
         of its request.
+
+        A live input track takes frames only from the connection that holds
+        its claim (``publish_requested``, ``claim_input_track``); every other
+        connection's frames are dropped. A receiver can deliver frames its
+        client did not send, such as the silence a WebRTC peer makes up for a
+        client that has stopped sending, and they must not join the frames of
+        the client that holds the track.
         """
         if self._session_start.generation is Generation.STEPPED:
+            return
+        if self._connections.publisher(track) != conn_id:
             return
         if self._bridge is not None:
             dropped = self._bridge.push_media(

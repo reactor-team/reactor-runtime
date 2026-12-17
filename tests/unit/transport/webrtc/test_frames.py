@@ -9,6 +9,7 @@ import pytest
 
 from reactor_runtime.transport.webrtc.frames import (
     AudioRateConverter,
+    InboundSilence,
     bgra_to_rgb,
     inbound_audio_to_mono,
     rgb_to_bgra,
@@ -148,3 +149,50 @@ def test_empty_samples_come_back_as_they_are_and_start_no_resampler() -> None:
 
     assert converter.convert(empty, 24_000) is empty
     assert converter._resampler is None
+
+
+def test_a_track_is_owed_no_silence_before_its_first_frame() -> None:
+    silence = InboundSilence(holdback=0.05)
+
+    assert silence.due(100.0) == 0
+    assert silence.received(100.0, 0.01) == 0
+
+
+def test_a_frame_after_a_gap_is_owed_the_periods_before_it() -> None:
+    silence = InboundSilence(holdback=0.05)
+    silence.received(0.0, 0.01)
+
+    assert silence.received(0.01, 0.01) == 0
+    # 30 ms later: the two periods between the frames passed with none.
+    assert silence.received(0.04, 0.01) == 2
+    # A frame a few milliseconds off its period is the next one, not a gap.
+    assert silence.received(0.0535, 0.01) == 0
+
+
+def test_silence_is_owed_once_a_period_is_older_than_the_holdback() -> None:
+    silence = InboundSilence(holdback=0.05)
+    silence.received(0.0, 0.01)
+
+    assert silence.due(0.055) == 0
+    assert silence.due(0.0605) == 1
+    assert silence.due(0.1005) == 4
+    # A period counted as silence is not counted again.
+    assert silence.due(0.1005) == 0
+
+
+def test_a_frame_after_owed_silence_is_owed_only_the_periods_not_yet_counted() -> None:
+    silence = InboundSilence(holdback=0.05)
+    silence.received(0.0, 0.01)
+
+    owed = silence.due(1.0) + silence.received(1.0, 0.01)
+
+    # One second at 10 ms a period, less the period of the first frame.
+    assert owed == 99
+
+
+def test_a_late_frame_for_a_period_already_counted_is_owed_nothing() -> None:
+    silence = InboundSilence(holdback=0.05)
+    silence.received(0.0, 0.01)
+    assert silence.due(0.0605) == 1
+
+    assert silence.received(0.012, 0.01) == 0
