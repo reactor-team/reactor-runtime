@@ -393,6 +393,24 @@ def test_a_flush_of_one_video_track_sends_nothing_in_its_place() -> None:
     assert [set(b.tracks) for b in sink.seen] == [{"main", "side"}, {"main"}, {"main"}]
 
 
+def test_a_gap_fill_does_not_repeat_a_track_a_flush_named() -> None:
+    sink = Sink()
+    pacer = MediaPacer({"main": video_info("main"), "side": video_info("side")}, sink)
+    frames = {
+        name: TrackData(
+            info=video_info(name), data=np.zeros((4, 4, 3), dtype=np.uint8), metadata=b"pose"
+        )
+        for name in ("main", "side")
+    }
+    pacer.submit(chunk(MediaBundle(tracks=frames)))
+    pacer._emit_one_tick()
+
+    pacer.flush(tracks=frozenset({"side"}))
+    pacer._emit_one_tick()  # queue empty: the gap-fill repeats the last frame
+
+    assert set(sink.seen[-1].tracks) == {"main"}
+
+
 def test_a_producer_whose_tracks_were_all_flushed_stops_waiting_for_room() -> None:
     pacer, _ = make_pacer(queue_depth=1)
     pacer.submit(chunk(video_bundle(np.full((4, 4, 3), 1, dtype=np.uint8))))

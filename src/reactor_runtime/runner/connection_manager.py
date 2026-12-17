@@ -740,8 +740,10 @@ class ConnectionManager:
         written before the hold flush existed still takes it. A hold flush
         gives such a connection a plain flush instead: it loses the picture,
         but still drops what it queued. A flush of some *tracks* gives a
-        connection whose ``flush_media`` takes no ``tracks`` a flush of all of
-        them, so a flushed track never plays past the cut there.
+        connection whose ``flush_media`` takes no ``tracks`` a hold flush of
+        every track, so a flushed track never plays past the cut there and the
+        picture is kept, as a flush of some tracks sends nothing in their
+        place.
         """
         for conn in self._by_id.values():
             if tracks is not None and _takes(conn.flush_media, "tracks"):
@@ -750,7 +752,7 @@ class ConnectionManager:
                     "flush_media",
                     lambda c: c.flush_media(hold=hold, tracks=tracks),
                 )
-            elif hold:
+            elif hold or tracks is not None:
                 _deliver(conn, "flush_media", _flush_holding)
             else:
                 _deliver(conn, "flush_media", lambda c: c.flush_media())

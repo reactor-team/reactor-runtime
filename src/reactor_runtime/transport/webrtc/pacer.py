@@ -242,7 +242,8 @@ class MediaPacer:
         frames of a producer blocked in a backpressure submit lose them too;
         every other track plays on at its pace. Nothing is sent in their
         place: no black frame, so a named video track keeps its last frame on
-        screen, and *hold* has no effect.
+        screen, and *hold* has no effect. A gap-fill no longer repeats a named
+        track.
 
         A flush that must land between two ticks, so no frame taken before it
         is handed over after it, runs inside :meth:`between_ticks`.
@@ -263,6 +264,10 @@ class MediaPacer:
                         kept.append((bundle, queued_at))
                 for item in kept:
                     self._queue.put_nowait(item)
+                # The gap-fill must not repeat a flushed track after the flush.
+                if self._last_frame is not None:
+                    last = self._last_frame.without(tracks)
+                    self._last_frame = last if last.tracks else None
             else:
                 self._epoch += 1
                 while True:

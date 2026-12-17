@@ -683,7 +683,8 @@ def test_a_flush_of_some_tracks_reaches_every_connection_with_them() -> None:
 
 @pytest.mark.parametrize("hold", [False, True])
 def test_a_connection_without_the_tracks_argument_flushes_every_track(hold: bool) -> None:
-    # A flushed track must not play past the cut, so the whole queue goes.
+    # A flushed track must not play past the cut, so the whole queue goes; the
+    # picture is kept either way, as a flush of some tracks sends no black.
     flushed: list[bool] = []
 
     class Unaware(FakeConnection):
@@ -697,7 +698,7 @@ def test_a_connection_without_the_tracks_argument_flushes_every_track(hold: bool
 
     cm.flush_media(hold=hold, tracks=frozenset({"main_audio"}))
 
-    assert flushed == [hold]
+    assert flushed == [True]
 
 
 def test_a_trimmed_chunk_reaches_the_connections_and_none_stops_the_fan_out() -> None:
