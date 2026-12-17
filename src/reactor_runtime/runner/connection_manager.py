@@ -692,11 +692,7 @@ class ConnectionManager:
             conn.send_message(frame)
 
     def broadcast_media(
-        self,
-        chunk: MediaChunk,
-        *,
-        abort: Callable[[], bool] | None = None,
-        trim: Callable[[MediaChunk], MediaChunk | None] | None = None,
+        self, chunk: MediaChunk, *, abort: Callable[[], bool] | None = None
     ) -> list[ConnId]:
         """Send a media chunk to every connection whose wire carries media.
 
@@ -710,11 +706,6 @@ class ConnectionManager:
                 the rest of the fan-out. The runner points it at its flush
                 generation so a chunk flushed mid-broadcast reaches no
                 further connection.
-            trim: Applied to the chunk before each connection; it returns the
-                chunk to send, or ``None`` to send nothing more. The runner
-                points it at the tracks flushed since the chunk was emitted,
-                so a flush of some tracks that lands mid-broadcast takes them
-                out of the rest of the fan-out.
 
         Returns:
             The connections that carry video and took the chunk.
@@ -723,12 +714,9 @@ class ConnectionManager:
         for cid, conn in list(self._by_id.items()):
             if abort is not None and abort():
                 break
-            sent = chunk if trim is None else trim(chunk)
-            if sent is None:
-                break
             caps = conn.capabilities
             if caps.carries_video or caps.carries_audio:
-                took = _deliver(conn, "broadcast_media", lambda c, s=sent: c.send_media(s))
+                took = _deliver(conn, "broadcast_media", lambda c: c.send_media(chunk))
                 if took and caps.carries_video:
                     video.append(cid)
         return video

@@ -70,11 +70,6 @@ class RoomPacer:
         self._room = threading.Condition()
         # Bumped by a flush of every track; a submit in flight abandons the rest of its chunk.
         self._epoch = 0
-        # Bumped by every flush, with the count at the last flush of each track
-        # a flush named: a submit in flight leaves those tracks out of the rest
-        # of its chunk.
-        self._flushes = 0
-        self._track_flush_at: dict[str, int] = {}
         self._interval = 1.0 / fps if fps > 0 else 1.0 / _DEFAULT_FPS
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -104,7 +99,6 @@ class RoomPacer:
         if chunk.fps > 0:
             self._interval = 1.0 / chunk.fps
         epoch = self._epoch
-        flushes = self._flushes
         enqueued = 0
         aborted = False
         for frame in chunk.frames():
@@ -113,26 +107,30 @@ class RoomPacer:
                 if self._closed or self._epoch != epoch:
                     aborted = True
                     break
-                # The tracks a flush named since the submit began leave the
-                # frame before it waits for room: a frame left with none waits
-                # for nothing.
-                kept = self._without_flushed(frame, flushes)
+                # The flushes the model asked for since emitting the chunk cut
+                # the frame before it waits for room, and again after each wait,
+                # under the lock this pacer's flush takes: one landing while the
+                # chunk is on its way cuts it too.
+                kept = frame if chunk.cut is None else chunk.cut(frame)
+                if kept is None:
+                    aborted = True
+                    break
                 if chunk.wait:
                     while (
-                        kept.tracks
-                        and not self._stop.is_set()
+                        not self._stop.is_set()
                         and self._epoch == epoch
                         and self._queue.qsize() >= capacity
                     ):
                         self._room.wait(timeout=0.1)
-                        kept = self._without_flushed(frame, flushes)
-                    if self._stop.is_set() or self._epoch != epoch:
+                        kept = frame if chunk.cut is None else chunk.cut(frame)
+                        if kept is None:
+                            break
+                    if kept is None or self._stop.is_set() or self._epoch != epoch:
                         aborted = True
                         break
-                elif kept.tracks and self._queue.qsize() >= capacity:
+                elif self._queue.qsize() >= capacity:
                     break
-                if kept.tracks:
-                    self._queue.put_nowait(kept)
+                self._queue.put_nowait(kept)
             enqueued += 1
         if enqueued < chunk.n_frames and not chunk.wait and not aborted:
             dropped = chunk.n_frames - enqueued
@@ -163,17 +161,15 @@ class RoomPacer:
         *hold* the next tick sends one black frame on each video track the
         room connection has taken a frame on, at that track's last size.
 
-        With *tracks*, only those tracks leave the queued frames, and the
-        frames of a producer blocked in a backpressure submit lose them too;
-        every other track plays on at its pace. Nothing is sent in their
+        With *tracks*, only those tracks leave the queued frames; every other
+        track plays on at its pace. A producer blocked in a backpressure
+        submit is woken, and its chunk's cut (:attr:`MediaChunk.cut`) takes
+        the named tracks out of the rest of its frames. Nothing is sent in their
         place: no black frame, so a named video track keeps its last frame on
         screen, and *hold* has no effect.
         """
         with self._room:
-            self._flushes += 1
             if tracks is not None:
-                for name in tracks:
-                    self._track_flush_at[name] = self._flushes
                 kept: list[MediaBundle] = []
                 while True:
                     try:
@@ -284,12 +280,6 @@ class RoomPacer:
             logger.exception("Room pacer frame sink raised; continuing")
             return False
         return True
-
-    def _without_flushed(self, frame: MediaBundle, flushes: int) -> MediaBundle:
-        """*frame* without the tracks flushed since the flush count *flushes*."""
-        if self._flushes == flushes:
-            return frame
-        return frame.without({name for name, at in self._track_flush_at.items() if at > flushes})
 
     def _black_bundle(self) -> MediaBundle:
         """One black frame on each video track a frame was sent on, at its last frame's size."""

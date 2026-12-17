@@ -701,22 +701,6 @@ def test_a_connection_without_the_tracks_argument_flushes_every_track(hold: bool
     assert flushed == [True]
 
 
-def test_a_trimmed_chunk_reaches_the_connections_and_none_stops_the_fan_out() -> None:
-    cm, _ = waiting_manager()
-    a, b = FakeConnection(1), FakeConnection(2)
-    cm.register(a)
-    cm.register(b)
-    trimmed = MediaChunk(bundle=MediaBundle(), fps=24.0, n_frames=1)
-    answers: list[MediaChunk | None] = [trimmed, None]
-
-    cm.broadcast_media(
-        MediaChunk(bundle=MediaBundle(), fps=30.0, n_frames=1), trim=lambda c: answers.pop(0)
-    )
-
-    assert a.media == [trimmed]
-    assert b.media == []
-
-
 def test_set_media_rate_reaches_every_connection() -> None:
     cm, _ = waiting_manager()
     a, b = FakeConnection(1), FakeConnection(2)

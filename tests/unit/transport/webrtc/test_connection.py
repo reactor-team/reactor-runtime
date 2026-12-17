@@ -253,10 +253,18 @@ async def test_a_flush_of_some_tracks_reaches_the_pacer_and_the_peer(
     out_av_tracks: TrackMap,
 ) -> None:
     conn = await _connect(fake_peer, factory_for(fake_peer), out_av_tracks)
+    flushed: list[frozenset[str] | None] = []
+    original = conn._pacer.flush
+
+    def recording_flush(*, hold: bool = False, tracks: frozenset[str] | None = None) -> None:
+        flushed.append(tracks)
+        original(hold=hold, tracks=tracks)
+
+    setattr(conn._pacer, "flush", recording_flush)  # noqa: B010  # a recording stand-in
 
     conn.flush_media(hold=True, tracks=frozenset({"main_audio"}))
 
-    assert set(conn._pacer._track_flush_at) == {"main_audio"}
+    assert flushed == [frozenset({"main_audio"})]
     assert fake_peer.flushed_tracks == [frozenset({"main_audio"})]
     await conn.close()
 

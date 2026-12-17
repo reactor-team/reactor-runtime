@@ -94,11 +94,6 @@ class MediaPacer:
         # Bumped by a flush of every track; a submit in flight notices and
         # abandons the rest of its chunk, so flushed content cannot trickle back in.
         self._epoch = 0
-        # Bumped by every flush, with the count at the last flush of each track
-        # a flush named: a submit in flight leaves those tracks out of the rest
-        # of its chunk.
-        self._flushes = 0
-        self._track_flush_at: dict[str, int] = {}
 
         self._interval = 1.0 / fps if fps > 0 else 1.0 / 30.0
 
@@ -157,7 +152,6 @@ class MediaPacer:
             self._interval = 1.0 / chunk.fps
         self._add_emit_stage(chunk)
         epoch = self._epoch
-        flushes = self._flushes
         enqueued = 0
         aborted = False
         for frame in chunk.frames():
@@ -172,20 +166,25 @@ class MediaPacer:
                 if self._closed:
                     aborted = True
                     break
-                # The tracks a flush named since the submit began leave the
-                # frame before it waits for room: a frame left with none waits
-                # for nothing.
-                kept = self._without_flushed(frame, flushes)
+                # The flushes the model asked for since emitting the chunk cut
+                # the frame before it waits for room, and again after each wait,
+                # under the lock this pacer's flush takes: one landing while the
+                # chunk is on its way cuts it too.
+                kept = frame if chunk.cut is None else chunk.cut(frame)
+                if kept is None:
+                    aborted = True
+                    break
                 if chunk.wait:
                     while (
-                        kept.tracks
-                        and not self._stop.is_set()
+                        not self._stop.is_set()
                         and self._epoch == epoch
                         and self._queue.qsize() >= capacity
                     ):
                         self._room.wait(timeout=0.1)
-                        kept = self._without_flushed(frame, flushes)
-                    if self._stop.is_set() or self._epoch != epoch:
+                        kept = frame if chunk.cut is None else chunk.cut(frame)
+                        if kept is None:
+                            break
+                    if kept is None or self._stop.is_set() or self._epoch != epoch:
                         aborted = True
                         break
                 else:
@@ -194,10 +193,9 @@ class MediaPacer:
                     if self._epoch != epoch:
                         aborted = True
                         break
-                    if kept.tracks and self._queue.qsize() >= capacity:
+                    if self._queue.qsize() >= capacity:
                         break
-                if kept.tracks:
-                    self._queue.put_nowait((kept, time.perf_counter()))
+                self._queue.put_nowait((kept, time.perf_counter()))
             enqueued += 1
         if enqueued < chunk.n_frames and not chunk.wait and not aborted:
             dropped = chunk.n_frames - enqueued
@@ -238,9 +236,10 @@ class MediaPacer:
         repeats it: the frame the pacer last handed over may still have been
         on its way to the wire, and a flush further down drops it.
 
-        With *tracks*, only those tracks leave the queued frames, and the
-        frames of a producer blocked in a backpressure submit lose them too;
-        every other track plays on at its pace. Nothing is sent in their
+        With *tracks*, only those tracks leave the queued frames; every other
+        track plays on at its pace. A producer blocked in a backpressure
+        submit is woken, and its chunk's cut (:attr:`MediaChunk.cut`) takes
+        the named tracks out of the rest of its frames. Nothing is sent in their
         place: no black frame, so a named video track keeps its last frame on
         screen, and *hold* has no effect. A gap-fill no longer repeats a named
         track.
@@ -249,10 +248,7 @@ class MediaPacer:
         is handed over after it, runs inside :meth:`between_ticks`.
         """
         with self._room:
-            self._flushes += 1
             if tracks is not None:
-                for name in tracks:
-                    self._track_flush_at[name] = self._flushes
                 kept: list[tuple[MediaBundle, float]] = []
                 while True:
                     try:
@@ -453,12 +449,6 @@ class MediaPacer:
                 if track.info.kind is TrackKind.VIDEO
             }
         )
-
-    def _without_flushed(self, frame: MediaBundle, flushes: int) -> MediaBundle:
-        """*frame* without the tracks flushed since the flush count *flushes*."""
-        if self._flushes == flushes:
-            return frame
-        return frame.without({name for name, at in self._track_flush_at.items() if at > flushes})
 
     def _black_bundle(self) -> MediaBundle:
         """Build a black frame for each outbound video track."""

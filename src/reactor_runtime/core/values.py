@@ -9,7 +9,7 @@ the import graph.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from typing import Any, NewType
@@ -415,14 +415,12 @@ class MediaBundle:
         return counts.pop()
 
 
-def split_batch(bundle: MediaBundle, n_frames: int | None = None) -> list[MediaBundle]:
+def split_batch(bundle: MediaBundle) -> list[MediaBundle]:
     """Split a multi-frame bundle into one bundle per frame.
 
     A batched video track is ``(N, H, W, 3)``; an unbatched one is ``(H, W, 3)``
     and is repeated into every frame. Audio is divided proportionally across the
-    frames. All batched video tracks must agree on ``N``. A bundle with no
-    batched video track is split into *n_frames* frames when given, as one
-    whose batched video was taken out keeps the pace of the frames it carried.
+    frames. All batched video tracks must agree on ``N``.
 
     A track's metadata follows its payload: a list carries one entry per frame
     and is distributed across them, while a single value is repeated onto every
@@ -430,8 +428,6 @@ def split_batch(bundle: MediaBundle, n_frames: int | None = None) -> list[MediaB
 
     Args:
         bundle: The bundle to split.
-        n_frames: How many frames a bundle with no batched video track
-            carries; ``None`` or ``1`` leaves such a bundle whole.
 
     Returns:
         One single-frame bundle per batched frame, or ``[bundle]`` unchanged when
@@ -442,12 +438,14 @@ def split_batch(bundle: MediaBundle, n_frames: int | None = None) -> list[MediaB
             track's metadata list does not cover every frame.
     """
     video_tracks = bundle.get_tracks_by_kind(TrackKind.VIDEO)
+    if not video_tracks:
+        return [bundle]
+
     batched = [(track, track.data.shape[0]) for track in video_tracks if track.data.ndim == 4]
     if not batched:
-        if n_frames is None or n_frames <= 1:
-            return [bundle]
-    else:
-        n_frames = batched[0][1]
+        return [bundle]
+
+    n_frames = batched[0][1]
     for track in bundle.get_tracks():
         if isinstance(track.metadata, list) and len(track.metadata) != n_frames:
             raise ValueError(
@@ -546,6 +544,13 @@ class MediaChunk:
             when the emitter does not count them. A consumer that has seen
             more flushes than that drops the chunk: a flush the model asked
             for after emitting it cut it, even while it was still on its way.
+        cut: What the flushes the model asked for since emitting the chunk
+            leave of one of its frames: the frame, the frame without the
+            tracks they named, or ``None`` when one of them flushed every
+            track. A consumer that queues frames applies it to each frame
+            under the lock its flush takes, right before queueing it, so a
+            flush that lands while the chunk is on its way cuts it too.
+            ``None`` when the chunk is handed over as it is.
     """
 
     bundle: MediaBundle
@@ -555,10 +560,13 @@ class MediaChunk:
     session: int | None = None
     emitted_at: float | None = None
     flushes: int | None = None
+    cut: Callable[[MediaBundle], MediaBundle | None] | None = field(
+        default=None, compare=False, repr=False
+    )
 
     def frames(self) -> list[MediaBundle]:
         """Split the chunk into one single-frame bundle per carried frame."""
-        return split_batch(self.bundle, self.n_frames)
+        return split_batch(self.bundle)
 
 
 @dataclass(frozen=True, eq=False)

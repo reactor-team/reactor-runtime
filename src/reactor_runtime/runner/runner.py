@@ -50,6 +50,7 @@ from reactor_runtime.core import (
     InputFrame,
     LiveKitBlockError,
     LiveKitConfig,
+    MediaBundle,
     MediaChunk,
     MessageObserver,
     ReplyRoute,
@@ -363,9 +364,9 @@ class Runner(ServiceComponent, ConnectionSink):
         self._media_generation = 0
         # The generation of the last flush of every track, and of the last
         # flush of each track a flush named: a chunk emitted before a flush of
-        # some tracks goes on without them. The emit worker reads the mapping
-        # while the model thread flushes, so a flush replaces it whole rather
-        # than editing it.
+        # some tracks goes on without them. Pacers read the mapping while the
+        # model thread flushes, so a flush replaces it whole rather than
+        # editing it.
         self._full_flush_at = 0
         self._track_flush_at: Mapping[str, int] = MappingProxyType({})
         # One codec per wire version, built on first use. Inbound decode is
@@ -2006,9 +2007,8 @@ class Runner(ServiceComponent, ConnectionSink):
         # reach this point after the flush, and must not play.
         generation = self._media_generation if chunk.flushes is None else chunk.flushes
         sent = self._connections.broadcast_media(
-            chunk,
+            dataclasses.replace(chunk, cut=functools.partial(self._cut, generation)),
             abort=lambda: self._full_flush_at > generation,
-            trim=lambda c: self._without_flushed(c, generation),
         )
         # Media from an earlier session (its session-end hook, say) reached
         # nobody for this session's steps.
@@ -2036,19 +2036,21 @@ class Runner(ServiceComponent, ConnectionSink):
         self._media_generation = generation
         self._connections.flush_media(hold=hold, tracks=tracks)
 
-    def _without_flushed(self, chunk: MediaChunk, generation: int) -> MediaChunk | None:
-        """*chunk* without the tracks flushed since *generation*, or ``None`` when none is left.
+    def _cut(self, generation: int, frame: MediaBundle) -> MediaBundle | None:
+        """What the flushes since *generation* leave of *frame*: ``None`` when nothing.
 
-        The chunk keeps its frame count, so audio whose batched video was
-        flushed is still paced across the frames it carried.
+        A connection's pacer calls it under its own lock right before queueing
+        the frame. A flush is recorded here before any connection is flushed,
+        so a frame is either queued before the pacer's flush, which drops it,
+        or cut here.
         """
+        if self._full_flush_at > generation:
+            return None
         flushed = {name for name, at in self._track_flush_at.items() if at > generation}
         if not flushed:
-            return chunk
-        bundle = chunk.bundle.without(flushed)
-        if not bundle.tracks:
-            return None
-        return dataclasses.replace(chunk, bundle=bundle)
+            return frame
+        kept = frame.without(flushed)
+        return kept if kept.tracks else None
 
     def _set_media_rate(self, fps: float) -> None:
         """Re-pace every connection now and remember the rate for new ones."""

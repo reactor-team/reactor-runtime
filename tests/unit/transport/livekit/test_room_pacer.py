@@ -19,7 +19,20 @@ AUDIO = TrackInfo(
 )
 
 
-def av_chunk(values: list[int], *, fps: float = 25.0, wait: bool = False) -> MediaChunk:
+class Cut:
+    """Stands in for the runner's cut of a chunk: drops the tracks flushed so far."""
+
+    def __init__(self) -> None:
+        self.flushed: set[str] = set()
+
+    def __call__(self, frame: MediaBundle) -> MediaBundle | None:
+        kept = frame.without(self.flushed)
+        return kept if kept.tracks else None
+
+
+def av_chunk(
+    values: list[int], *, fps: float = 25.0, wait: bool = False, cut: Cut | None = None
+) -> MediaChunk:
     """A batch of frames whose pixels and 40 ms audio slices both encode the frame's value."""
     n = len(values)
     video = np.stack([np.full((4, 4, 3), v, dtype=np.uint8) for v in values])
@@ -30,7 +43,7 @@ def av_chunk(values: list[int], *, fps: float = 25.0, wait: bool = False) -> Med
             "main_audio": TrackData(info=AUDIO, data=audio),
         }
     )
-    return MediaChunk(bundle=bundle, fps=fps, n_frames=n, wait=wait)
+    return MediaChunk(bundle=bundle, fps=fps, n_frames=n, wait=wait, cut=cut)
 
 
 class Sink:
@@ -193,12 +206,14 @@ def test_a_producer_blocked_by_a_flush_of_the_audio_goes_on_without_it() -> None
     pacer.submit(av_chunk([1]))
     pacer._stop.clear()  # a running pacer, so a backpressure submit waits
     enqueued: list[int] = []
+    cut = Cut()
     producer = threading.Thread(
-        target=lambda: enqueued.append(pacer.submit(av_chunk([2, 2], wait=True)))
+        target=lambda: enqueued.append(pacer.submit(av_chunk([2, 2], wait=True, cut=cut)))
     )
     producer.start()
     time.sleep(0.05)
 
+    cut.flushed.add("main_audio")  # the runner records a flush before flushing a connection
     pacer.flush(hold=True, tracks=frozenset({"main_audio"}))
     for _ in range(3):
         pacer._emit_one_tick()
@@ -233,18 +248,20 @@ def test_a_producer_whose_tracks_were_all_flushed_stops_waiting_for_room() -> No
     pacer.submit(av_chunk([1]))
     pacer._stop.clear()  # a running pacer, so a backpressure submit waits
     enqueued: list[int] = []
+    cut = Cut()
     producer = threading.Thread(
-        target=lambda: enqueued.append(pacer.submit(av_chunk([2], wait=True)))
+        target=lambda: enqueued.append(pacer.submit(av_chunk([2], wait=True, cut=cut)))
     )
     producer.start()
     time.sleep(0.05)
 
+    cut.flushed.update({"main_video", "main_audio"})
     pacer.flush(tracks=frozenset({"main_video", "main_audio"}))
     producer.join(timeout=1.0)
     pacer._stop.set()
 
     assert not producer.is_alive()
-    assert enqueued == [1]
+    assert enqueued == [0]
     assert pacer._queue.qsize() == 0
 
 

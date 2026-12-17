@@ -104,7 +104,10 @@ class Connection(Protocol):
         play out at. The connection owns pacing it to a steady wire cadence; the
         runner never sees a single frame. A chunk that asks for backpressure
         (``chunk.wait``) may make this call block until the wire has drained
-        room for it.
+        room for it. A connection that queues the frames applies the chunk's
+        ``cut`` to each one right before queueing it, under the lock its
+        :meth:`flush_media` takes, so a flush that lands while the chunk is on
+        its way still cuts it.
         """
 
     def flush_media(self, *, hold: bool = False, tracks: frozenset[str] | None = None) -> None:

@@ -36,10 +36,25 @@ def video_bundle(
     )
 
 
+class Cut:
+    """Stands in for the runner's cut of a chunk: drops the tracks flushed so far."""
+
+    def __init__(self) -> None:
+        self.flushed: set[str] = set()
+
+    def __call__(self, frame: MediaBundle) -> MediaBundle | None:
+        kept = frame.without(self.flushed)
+        return kept if kept.tracks else None
+
+
 def chunk(
-    bundle: MediaBundle, fps: float = 30.0, n_frames: int = 1, wait: bool = False
+    bundle: MediaBundle,
+    fps: float = 30.0,
+    n_frames: int = 1,
+    wait: bool = False,
+    cut: Cut | None = None,
 ) -> MediaChunk:
-    return MediaChunk(bundle=bundle, fps=fps, n_frames=n_frames, wait=wait)
+    return MediaChunk(bundle=bundle, fps=fps, n_frames=n_frames, wait=wait, cut=cut)
 
 
 def batch(n: int, side: int = 4) -> np.ndarray:
@@ -354,14 +369,16 @@ def test_a_producer_blocked_by_a_flush_of_the_audio_goes_on_without_it() -> None
     pacer.submit(chunk(av_bundle(1)))
     pacer._stop.clear()  # a running pacer, so a backpressure submit waits
     enqueued: list[int] = []
+    cut = Cut()
     producer = threading.Thread(
         target=lambda: enqueued.append(
-            pacer.submit(chunk(av_bundle(2, frames=2), n_frames=2, wait=True))
+            pacer.submit(chunk(av_bundle(2, frames=2), n_frames=2, wait=True, cut=cut))
         )
     )
     producer.start()
     time.sleep(0.05)
 
+    cut.flushed.add("audio")  # the runner records a flush before flushing a connection
     pacer.flush(hold=True, tracks=frozenset({"audio"}))
     for _ in range(3):
         pacer._emit_one_tick()
@@ -419,19 +436,21 @@ def test_a_producer_whose_tracks_were_all_flushed_stops_waiting_for_room() -> No
         tracks={"audio": TrackData(info=audio_info(), data=np.ones((1, 960), np.int16))}
     )
     enqueued: list[int] = []
+    cut = Cut()
     producer = threading.Thread(
-        target=lambda: enqueued.append(pacer.submit(chunk(audio, wait=True)))
+        target=lambda: enqueued.append(pacer.submit(chunk(audio, wait=True, cut=cut)))
     )
     producer.start()
     time.sleep(0.05)
 
+    cut.flushed.add("audio")
     pacer.flush(tracks=frozenset({"audio"}))
     producer.join(timeout=1.0)
     pacer._stop.set()
 
     # Released at once, with nothing queued and the queued video untouched.
     assert not producer.is_alive()
-    assert enqueued == [1]
+    assert enqueued == [0]
     assert pacer._queue.qsize() == 1
 
 
