@@ -15,7 +15,7 @@ from reactor_runtime.apps.avatar.planner import (
     Planner,
     Playout,
 )
-from reactor_runtime.apps.avatar.utterances import Replies
+from reactor_runtime.apps.avatar.utterances import Block, Replies
 
 PACING = Pacing(fps=25, chunk_frames=10)
 
@@ -157,6 +157,31 @@ def test_a_reply_opening_over_silent_frames_renders_at_once() -> None:
     # The silent frames are dropped when the call lands, so waiting for them
     # to drain would only delay the reply.
     assert kind(planner.next(replies, 0.0)) == "speech"
+
+
+def test_pipelined_speech_skips_silence_until_its_first_frames_land() -> None:
+    planner = Planner(PACING, now=0.0)
+    for _ in range(RENDER_WINDOW):
+        planner.rendered(0.1)
+    planner.place(0.0, 10, speech=False, opens_reply=False)
+    replies = Replies()
+    reply = replies.receive("r", speech(3 * PACING.chunk_samples))
+
+    # The first call takes speech but returns the previous silent chunk.
+    assert kind(planner.next(replies, 0.0)) == "speech"
+    reply.rendering += reply.take(PACING.chunk_samples).size
+    planner.place(0.1, 10, speech=False, opens_reply=False)
+    assert planner.playout.lead(0.1) > planner.render_s + planner.speech_margin
+
+    # The next call returns the first speaking frames, replacing the silence.
+    assert kind(planner.next(replies, 0.1)) == "speech"
+    reply.rendering += reply.take(PACING.chunk_samples).size
+    start, cut = planner.place(0.2, 10, speech=True, opens_reply=True)
+    assert cut
+    assert start == 0.2
+    reply.rendering -= PACING.chunk_samples
+    reply.blocks.append(Block(start, PACING.chunk_seconds))
+    assert planner.next(replies, 0.2) is None
 
 
 def test_the_wait_ends_at_the_speech_deadline_when_a_reply_is_ready() -> None:

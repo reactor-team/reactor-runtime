@@ -5,10 +5,10 @@ emitted finishes playing, counted from the frames it handed over at the
 playout rate. The playback reports and ``avatar_state`` are timed on it.
 
 :class:`Planner` decides what the next ``generate()`` call renders. A reply's
-speech goes first, once a chunk of it is in or its end has arrived. The first
-call of a reply that opens over silent frames renders at once, since those
-frames are dropped when it lands. Every other speech call starts as soon as
-the queued video has dropped to one render time plus a margin, so it lands
+speech goes first, once a chunk of it is in or its end has arrived. While
+only silent frames are queued, ready speech calls run immediately until the
+reply's first frames arrive and replace them. Each later speech call starts
+when the queued video drops to one render time plus a margin, so it lands
 before playback runs out with the margin to spare. The margin covers a call
 that renders slower than usual, so it follows the recent render times:
 :data:`SPEECH_MARGIN_FLOOR_S` plus how much slower than the smoothed render
@@ -175,8 +175,9 @@ class Planner:
         return reply.pending >= self.pacing.chunk_samples or reply.ended
 
     def _opens_over_silence(self, reply: Reply, now: float) -> bool:
-        """Whether *reply*'s first call would land on silent frames only, which it drops."""
-        return not reply.blocks and not reply.rendering and self.speech_until <= now
+        """Whether the first frames of *reply* can replace queued silence."""
+        # A pipelined model can need another call to return the speech it took.
+        return not reply.blocks and self.speech_until <= now
 
     def rendered(self, elapsed: float) -> None:
         """Count a call that took *elapsed* seconds to render."""

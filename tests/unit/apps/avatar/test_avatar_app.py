@@ -134,13 +134,11 @@ class Steady(Face):
     def load(self, config_path: object) -> None:
         super().load(None)  # type: ignore[arg-type]
         self.leads: list[float] = []
-        self.speech_started: list[float] = []
 
     def generate(self, input: AvatarInput) -> AvatarOutput:
         session = self._avatar.session
         if input.kind == "speech" and session is not None:
             self.leads.append(session.planner.playout.lead(self._avatar.clock()))
-            self.speech_started.append(time.monotonic())
         time.sleep(0.02)
         return super().generate(input)
 
@@ -154,14 +152,12 @@ async def test_a_model_with_steady_render_times_keeps_little_video_queued() -> N
         session.planner.recent.extend([0.02] * RENDER_WINDOW)
         session.planner.render_s = 0.02
 
-        await asyncio.sleep(0.2)  # silent frames queued ahead of the reply
-        asked = time.monotonic()
+        await harness.until(lambda: bool(harness.chunks))
         harness.speak("reply", 2.0)
         await harness.until(lambda: bool(harness.sent("playback_finished")))
 
-        # The reply's first call does not wait for the silent frames to drain:
-        # they are dropped when it lands.
-        assert harness.app.speech_started[0] - asked < 0.08
+        # The first call can start with more silence queued than the normal deadline.
+        assert harness.app.leads[0] > session.planner.render_s + session.planner.speech_margin
         later = harness.app.leads[1:]
         assert later
         chunk = Steady.chunk_frames / Steady.fps
