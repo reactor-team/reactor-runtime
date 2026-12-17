@@ -174,7 +174,7 @@ def _build_message(cls: type[ModelMessage]) -> None:
         return
 
     try:
-        hints = get_type_hints(cls)
+        hints = get_type_hints(cls, include_extras=True)
     except Exception:
         hints = {}
 

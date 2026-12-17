@@ -39,9 +39,14 @@ also gets its ``episode_started`` as the command's reply::
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Any
 
+from reactor_runtime.core.fields import FieldInfo
 from reactor_runtime.interface.events.messages import MessageField, ModelMessage
+
+if TYPE_CHECKING:
+    from reactor_runtime.apps.robot.chunk import ActionChunk
 
 
 class ActionsMessage(ModelMessage):
@@ -105,6 +110,49 @@ class ActionsMessage(ModelMessage):
             "null before it reports one."
         ),
     )
+
+
+@dataclass(frozen=True)
+class _ChunkFieldInfo(FieldInfo):
+    """The ``chunk`` of a policy's ``actions`` message, which shows the chunk's column layout."""
+
+    layout: dict[str, Any] | None = None
+
+    def schema_extras(self) -> dict[str, Any]:
+        """Return the layout of the policy's :class:`ActionChunk` as ``x-reactor-*`` keys."""
+        return dict(self.layout or {})
+
+
+_CHUNK_DESCRIPTION = (
+    "The actions, one row per action and one column per actuator value, laid out as the "
+    "policy's action type declares. Row i is meant to play i * dt_ms after the capture."
+)
+
+
+def actions_message(chunk: type[ActionChunk]) -> type[ActionsMessage]:
+    """Return the ``actions`` message of a policy whose chunks are *chunk*.
+
+    The message is :class:`ActionsMessage` with a ``chunk`` field whose schema
+    gives the row count (the ``horizon``, when there is one), the column count,
+    and the layout of *chunk*: ``x-reactor-period-ms``, ``x-reactor-horizon``,
+    ``x-reactor-groups`` and ``x-reactor-columns``. It takes the ``actions``
+    name in the message registry, so the model's schema shows the layout.
+    """
+    columns = chunk.column_count()
+    row = Annotated[list[float], FieldInfo(min_length=columns, max_length=columns)]
+    info = _ChunkFieldInfo(
+        min_length=chunk.horizon,
+        max_length=chunk.horizon,
+        layout=chunk.schema_extras(),
+    )
+    namespace: dict[str, Any] = {
+        "__annotations__": {"chunk": Annotated[list[row], info]},
+        "chunk": MessageField(description=_CHUNK_DESCRIPTION),
+        "name": "actions",
+        "__doc__": ActionsMessage.__doc__,
+        "__module__": ActionsMessage.__module__,
+    }
+    return type(f"{chunk.__name__}Message", (ActionsMessage,), namespace)
 
 
 def actions_data(message: ActionsMessage) -> dict[str, Any]:

@@ -20,6 +20,7 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    Literal,
     Union,
     dataclass_transform,
     get_args,
@@ -63,6 +64,9 @@ class RobotFieldInfo(FieldInfo):
             ``x-reactor-closed``.
         items: The name of each item of a list value, in order, such as
             ``("j1", ..., "j7")``. Rendered as ``x-reactor-items``.
+        mode: For an action, whether the value is a target (``"absolute"``) or
+            a change from the current value (``"delta"``). Rendered as
+            ``x-reactor-mode``.
     """
 
     unit: str | None = None
@@ -71,11 +75,12 @@ class RobotFieldInfo(FieldInfo):
     open: float | None = None
     closed: float | None = None
     items: tuple[str, ...] | None = None
+    mode: str | None = None
 
     def schema_extras(self) -> dict[str, Any]:
         """Return each robot attribute that is set, as an ``x-reactor-*`` key."""
         extras: dict[str, Any] = {}
-        for name in ("unit", "frame", "rotation", "open", "closed"):
+        for name in ("unit", "frame", "rotation", "open", "closed", "mode"):
             value = getattr(self, name)
             if value is not None:
                 extras[f"x-reactor-{name}"] = value
@@ -97,10 +102,12 @@ def RobotField(  # noqa: N802 — a capitalised factory reads as a type in field
     open: float | None = None,
     closed: float | None = None,
     items: Sequence[str] | None = None,
+    mode: Literal["absolute", "delta"] | None = None,
 ) -> Any:
-    """Declare a field of a :class:`Proprio`: its constraints and what its value means.
+    """Declare a robot field: its constraints and what its value means.
 
-    Use as the default of a :class:`Proprio` field. ``ge`` and ``le`` bound a
+    Use as the default of a :class:`Proprio` field or of an
+    :class:`~reactor_runtime.apps.robot.ActionChunk` field. ``ge`` and ``le`` bound a
     number, or each item of a list of numbers. The return type is ``Any`` so
     the call can stand in as the default of a field of any annotated type.
 
@@ -119,6 +126,8 @@ def RobotField(  # noqa: N802 — a capitalised factory reads as a type in field
         closed: The value of a gripper when it is closed.
         items: The name of each item of a list value, in order. When ``length``
             is not given, it is the number of names.
+        mode: For an action, ``"absolute"`` for a target value or ``"delta"``
+            for a change from the current value.
 
     Returns:
         A :class:`RobotFieldInfo` carrying the default, the constraints and the
@@ -127,9 +136,11 @@ def RobotField(  # noqa: N802 — a capitalised factory reads as a type in field
     Raises:
         TypeError: ``items`` is a single string, or a name is not a string.
         ValueError: ``length`` is less than 1, ``items`` names an item twice,
-            ``items`` and ``length`` disagree, or ``open`` or ``closed`` is not
-            finite.
+            ``items`` and ``length`` disagree, ``open`` or ``closed`` is not
+            finite, or ``mode`` is neither ``"absolute"`` nor ``"delta"``.
     """
+    if mode is not None and mode not in ("absolute", "delta"):
+        raise ValueError(f"RobotField: mode must be 'absolute' or 'delta', got {mode!r}")
     names = _as_items(items)
     if names is not None:
         if length is None:
@@ -154,6 +165,7 @@ def RobotField(  # noqa: N802 — a capitalised factory reads as a type in field
         open=open,
         closed=closed,
         items=names,
+        mode=mode,
     )
 
 

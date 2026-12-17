@@ -15,6 +15,7 @@ from typing import Any, ClassVar, get_type_hints
 
 import numpy as np
 
+from reactor_runtime.apps.robot.chunk import ActionChunk
 from reactor_runtime.apps.robot.embodiment import Embodiment, check_embodiment
 from reactor_runtime.apps.robot.episodes import (
     EPISODE_MODES,
@@ -57,6 +58,7 @@ from reactor_runtime.apps.robot.messages import (
     EpisodeStarted,
     FramesRefused,
     actions_data,
+    actions_message,
 )
 from reactor_runtime.apps.robot.observe import (
     ObserveBuffer,
@@ -522,7 +524,24 @@ class ReactorRobotApp(ReactorApp):
             use fewer of them. Defaults to ``None``: no embodiment, and any
             cameras. A value that is neither ``None`` nor an ``Embodiment``,
             or a camera the embodiment does not have, fails when the class is
-            defined.
+            defined. The ``state`` of ``observe`` names it in the schema as
+            ``x-reactor-embodiment``.
+
+    Two annotations declare the data a policy reads and returns, as ``media``
+    declares its cameras:
+
+    - ``proprio: SomeProprio`` names the robot state, a
+      :class:`~reactor_runtime.apps.robot.Proprio` subclass. The class's
+      ``observe`` command takes it as ``state``, so the contract refuses a
+      state that breaks the type with ``invalid_command`` and the schema shows
+      it; ``generate()`` reads it as ``obs.proprio``.
+    - ``actions: SomeActions`` names the chunk, an
+      :class:`~reactor_runtime.apps.robot.ActionChunk` subclass with at least
+      one field and a ``period_ms``. The class's ``actions`` message shows its
+      column layout in the schema, and a step whose ``generate()`` returns
+      other :class:`Actions` fails with a ``TypeError``.
+
+    Either annotation naming another type fails when the class is defined.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -656,6 +675,8 @@ class ReactorRobotApp(ReactorApp):
     executed_timeout_ms: ClassVar[float | None] = None
     embodiment: ClassVar[Embodiment | None] = None
     __robot_proprio__: ClassVar[type[Proprio] | None] = None
+    __robot_actions__: ClassVar[type[ActionChunk] | None] = None
+    __robot_actions_message__: ClassVar[type[ActionsMessage]] = ActionsMessage
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
     __robot_episode_hooks__: ClassVar[Mapping[str, Callable[..., Any]]]
 
@@ -703,6 +724,10 @@ class ReactorRobotApp(ReactorApp):
         """
         cls.__robot_proprio__ = _resolve_proprio(cls)
         _stamp_observe(cls)
+        chunk = _resolve_chunk(cls)
+        if chunk is not None and chunk is not cls.__robot_actions__:
+            cls.__robot_actions_message__ = actions_message(chunk)
+        cls.__robot_actions__ = chunk
         super().__init_subclass__(**kwargs)
         commands = ModelContract.of(cls).commands
         for name, attribute in _BUILTIN_COMMANDS.items():
@@ -918,6 +943,30 @@ class ReactorRobotApp(ReactorApp):
             episode=episode,
             proprio=proprio,
         )
+
+    def _generate(self, input: Any) -> StepOutcome:
+        """Call ``generate()``, and fail a step whose actions are not the class's ``actions`` type.
+
+        A class that declares an ``actions`` type promises its chunks have
+        those columns, so a ``generate()`` that returns other
+        :class:`Actions` fails its step with a ``TypeError``, as one that
+        raises does, and the robot gets ``actions_failed``.
+        """
+        outcome = super()._generate(input)
+        declared = type(self).__robot_actions__
+        result = outcome.result
+        if (
+            declared is not None
+            and outcome.error is None
+            and isinstance(result, Actions)
+            and not isinstance(result, declared)
+        ):
+            error = TypeError(
+                f"generate() returned {type(result).__name__}, but {type(self).__qualname__} "
+                f"declares actions: {declared.__name__}"
+            )
+            return StepOutcome(error=error, elapsed=outcome.elapsed)
+        return outcome
 
     def _typed_proprio(self, state: Mapping[str, Any] | None) -> Proprio | None:
         """Return *state* as the class's ``proprio`` type, or ``None`` without one or a state."""
@@ -2119,7 +2168,7 @@ class ReactorRobotApp(ReactorApp):
             return reason, None
         sent_us = runtime_now_us()
         self._latency.add(capture.capture_time_us, sent_us)
-        message = ActionsMessage(
+        message = type(self).__robot_actions_message__(
             step=capture.step,
             capture_time_us=capture.capture_time_us,
             episode_id=capture.episode,
@@ -2405,6 +2454,34 @@ def _status_key(status: RobotStatus) -> tuple[Any, ...]:
         status.episode_phase,
         status.episode_id,
     )
+
+
+def _resolve_chunk(cls: type) -> type[ActionChunk] | None:
+    """Return the :class:`ActionChunk` subclass the class's ``actions`` annotation names.
+
+    Raises:
+        TypeError: The class annotates ``actions`` with something other than
+            an :class:`ActionChunk` subclass, or with one that declares no
+            field or no ``period_ms``.
+    """
+    try:
+        hint = get_type_hints(cls).get("actions")
+    except Exception:
+        raw = cls.__dict__.get("__annotations__", {}).get("actions")
+        hint = raw if isinstance(raw, type) else None
+    if hint is None:
+        return None
+    if not (isinstance(hint, type) and issubclass(hint, ActionChunk)):
+        raise TypeError(
+            f"{cls.__qualname__}.actions must be annotated with an ActionChunk subclass, "
+            f"got {hint!r}"
+        )
+    if not hint.groups() or hint.period_ms is None:
+        raise TypeError(
+            f"{cls.__qualname__}.actions: {hint.__qualname__} needs at least one field and a "
+            "period_ms"
+        )
+    return hint
 
 
 def _resolve_proprio(cls: type) -> type[Proprio] | None:
