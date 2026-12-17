@@ -1,4 +1,8 @@
-"""The robot a policy is built for: :class:`Embodiment`, and the built-in :data:`DROID`.
+"""The robot a policy is built for: :class:`Embodiment`, and the built-in DROID.
+
+:data:`DROID` names the robot and its cameras. :class:`DroidProprio` and
+:class:`DroidActions` are the shape of its state and of its actions, as types a
+policy uses or subclasses.
 
 A policy names its robot with the ``embodiment`` class attribute of
 :class:`~reactor_runtime.apps.robot.ReactorRobotApp`. The embodiment lists the
@@ -10,6 +14,9 @@ the policy class, not by the embodiment.
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+from reactor_runtime.apps.robot.chunk import ActionChunk, Column, Columns
+from reactor_runtime.apps.robot.proprio import Proprio, RobotField
 
 
 @dataclass(frozen=True)
@@ -54,6 +61,52 @@ def _check_name(what: str, value: object) -> None:
 
 DROID = Embodiment(name="droid", cameras=("wrist", "exterior_1", "exterior_2"))
 """The DROID robot: a wrist camera and two exterior ones."""
+
+
+class DroidProprio(Proprio):
+    """The state of a DROID robot: the seven arm joints and the gripper.
+
+    A policy that reads more subclasses it and adds fields::
+
+        class MyProprio(DroidProprio):
+            joint_velocity: list[float] = RobotField(unit="rad/s", length=7)
+    """
+
+    joint_position: list[float] = RobotField(
+        unit="rad", length=7, description="The position of each arm joint."
+    )
+    gripper: float = RobotField(
+        unit="fraction",
+        ge=0.0,
+        le=1.0,
+        open=0.0,
+        closed=1.0,
+        description="How closed the gripper is, from 0 (open) to 1 (closed).",
+    )
+
+
+class DroidActions(ActionChunk, period_ms=1000 / 15):
+    """A chunk of DROID actions at 15 Hz: absolute joint positions and the gripper.
+
+    A policy sets its own ``horizon``, and may change the period, with a
+    subclass::
+
+        class CosmosActions(DroidActions, horizon=15):
+            pass
+    """
+
+    joint_position: Columns = RobotField(
+        unit="rad", mode="absolute", length=7, description="The target of each arm joint."
+    )
+    gripper: Column = RobotField(
+        unit="fraction",
+        mode="absolute",
+        ge=0.0,
+        le=1.0,
+        open=0.0,
+        closed=1.0,
+        description="How closed the gripper is to be, from 0 (open) to 1 (closed).",
+    )
 
 
 def check_embodiment(owner: str, embodiment: object, cameras: tuple[str, ...]) -> None:

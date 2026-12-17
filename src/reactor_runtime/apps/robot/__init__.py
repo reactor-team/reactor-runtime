@@ -17,7 +17,7 @@ Experimental: these classes and their contract may change in a minor release.
 
 from reactor_runtime.apps.robot.app import ReactorRobotApp
 from reactor_runtime.apps.robot.chunk import ActionChunk, Column, Columns
-from reactor_runtime.apps.robot.embodiment import DROID, Embodiment
+from reactor_runtime.apps.robot.embodiment import DROID, DroidActions, DroidProprio, Embodiment
 from reactor_runtime.apps.robot.episodes import Episode, episode_ended, episode_started
 from reactor_runtime.apps.robot.proprio import Proprio, RobotField, RobotFieldInfo
 from reactor_runtime.apps.robot.roles import InputField, RobotState, Role, event
@@ -29,6 +29,8 @@ __all__ = [
     "Actions",
     "Column",
     "Columns",
+    "DroidActions",
+    "DroidProprio",
     "Embodiment",
     "Episode",
     "InputField",
