@@ -239,6 +239,8 @@ async def test_each_step_keeps_step_json_with_what_it_did() -> None:
         "skew_us": {"scene": 0, "wrist": 0},
         "repeated": [],
         "missing": [],
+        "executed_step": None,
+        "executed_rows": None,
     }
     assert set(steps[0].files) == {"step.json", "episode.json"}
 
