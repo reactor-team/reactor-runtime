@@ -9,7 +9,6 @@ the policy class, not by the embodiment.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 
 
@@ -19,13 +18,13 @@ class Embodiment:
 
     Attributes:
         name: The robot's name, such as ``"droid"``. Not empty.
-        cameras: The names of the cameras the robot may carry, in order. A
-            policy for this robot uses some or all of them. Stored as a
-            tuple; no name twice.
+        cameras: The names of the cameras the robot may carry, in order, as a
+            tuple. A policy for this robot uses some or all of them. No name
+            twice. An empty tuple declares a robot without cameras.
 
     Raises:
         TypeError: ``name`` or a camera name is not a string, or ``cameras`` is
-            a single string.
+            not a tuple.
         ValueError: ``name`` or a camera name is empty, or a camera is named
             twice.
     """
@@ -34,17 +33,15 @@ class Embodiment:
     cameras: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        """Check every field, and keep ``cameras`` as a tuple."""
+        """Check every field."""
         _check_name("name", self.name)
-        cameras: Sequence[str] = self.cameras
-        if isinstance(cameras, str):
-            raise TypeError("Embodiment.cameras is a sequence of camera names, got a single string")
-        names = tuple(cameras)
+        names: object = self.cameras
+        if not isinstance(names, tuple):
+            raise TypeError(f"Embodiment.cameras must be a tuple of camera names, got {names!r}")
         for camera in names:
             _check_name("a camera name", camera)
         if len(set(names)) != len(names):
             raise ValueError(f"Embodiment.cameras names a camera twice: {list(names)}")
-        object.__setattr__(self, "cameras", names)
 
 
 def _check_name(what: str, value: object) -> None:
@@ -72,7 +69,11 @@ def check_embodiment(owner: str, embodiment: object, cameras: tuple[str, ...]) -
         raise TypeError(f"{owner}.embodiment must be an Embodiment or None, got {embodiment!r}")
     for camera in cameras:
         if camera not in embodiment.cameras:
+            if embodiment.cameras:
+                available = f"its cameras are {', '.join(embodiment.cameras)}"
+            else:
+                available = "it declares no cameras"
             raise TypeError(
                 f"{owner} declares a camera named {camera!r}, which the {embodiment.name!r} "
-                f"embodiment does not have; its cameras are {', '.join(embodiment.cameras)}"
+                f"embodiment does not have; {available}"
             )

@@ -62,10 +62,16 @@ def test_an_embodiment_that_is_not_one_fails_when_the_class_is_defined() -> None
             embodiment = "droid"
 
 
-def test_cameras_are_kept_as_a_tuple() -> None:
-    body = Embodiment(name="arm", cameras=["wrist"])  # type: ignore[ty:invalid-argument-type]  # a list is accepted
+def test_a_camera_on_an_embodiment_without_cameras_says_so() -> None:
+    blind = Embodiment(name="blind", cameras=())
 
-    assert body.cameras == ("wrist",)
+    with pytest.raises(
+        TypeError, match=r"camera named 'wrist'.*'blind' embodiment.*it declares no cameras$"
+    ):
+
+        class Policy(ReactorRobotApp):
+            media: WristAndScene
+            embodiment = blind
 
 
 @pytest.mark.parametrize(
@@ -73,7 +79,9 @@ def test_cameras_are_kept_as_a_tuple() -> None:
     [
         ({"name": ""}, ValueError, "name must not be empty"),
         ({"name": 3}, TypeError, "name must be a string"),
-        ({"cameras": "wrist"}, TypeError, "single string"),
+        ({"cameras": "wrist"}, TypeError, "must be a tuple"),
+        ({"cameras": ["wrist"]}, TypeError, "must be a tuple"),
+        ({"cameras": {"wrist"}}, TypeError, "must be a tuple"),
         ({"cameras": ("wrist", "wrist")}, ValueError, "names a camera twice"),
         ({"cameras": ("",)}, ValueError, "camera name must not be empty"),
     ],
