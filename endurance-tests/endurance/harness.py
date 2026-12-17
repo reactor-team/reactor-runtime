@@ -821,11 +821,12 @@ class AvatarClient(V1Client):
     """A :class:`V1Client` for a talking avatar: it publishes nothing and speaks in streams.
 
     Once a second it pings, sends client stats, and pushes a short reply as a
-    stream to ``agent_audio``. Every third reply is longer, and it cuts that
-    one with ``clear_buffer`` a moment after pushing it, once its first frames
-    are playing and its later ones are still queued or rendering, a request
-    that must be answered; it leaves that reply's stream open: the runtime
-    ends it when the client leaves.
+    stream to ``agent_audio``. Every third reply, from the second, is longer,
+    and it cuts that one with ``clear_buffer`` a moment after pushing it, once
+    its first frames are playing and its later ones are still queued or
+    rendering, a request that must be answered; the next reply then arrives
+    behind any frames the interrupt kept. It leaves that reply's stream open:
+    the runtime ends it when the client leaves.
     """
 
     sends_webcam = False
@@ -852,7 +853,7 @@ class AvatarClient(V1Client):
         self._send_control(
             control_pb2.ControlClientMessage(kind=_NOTIFICATION, client_stats=self._client_stats(n))
         )
-        if n % 3 == 2:
+        if n % 3 == 1:
             self._say(f"reply-{n}", end=False, pushes=12)
             self._clear_due = (now + _AVATAR_CLEAR_AFTER_S, f"clear-{n}")
         else:

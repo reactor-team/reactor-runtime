@@ -292,8 +292,8 @@ class ReactorAvatarApp(ReactorApp):
             "frames already rendered is the model's: the sound stops and the last frame holds, "
             "the frames play out silent, or they play out finishing the words they show. "
             "`playback_finished` follows with `interrupted` true for every reply received and not "
-            "yet reported: how far the one playing played, or will have played once its frames "
-            "have, 0 for one queued. Speech of a cut reply still arriving is dropped."
+            "yet reported: how far the one playing played, sent once the frames it keeps have "
+            "played, 0 for one queued. Speech of a cut reply still arriving is dropped."
         ),
     )
     async def clear_buffer(self) -> None:

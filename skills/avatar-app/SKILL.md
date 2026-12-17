@@ -138,7 +138,8 @@ playout or still with the model, is the model's: the class calls
 `reactor_runtime.apps.avatar.ReactorAvatarApp.on_interrupt` with a
 `reactor_runtime.apps.avatar.AvatarInterrupt` (`call` names the call rendering
 the cut speech, or is `None`), and follows what it flushes with
-`self.output.flush`. Only flushes made inside that call count:
+`reactor_runtime.OutputStream.flush` (`self.output.flush`). Only flushes made
+inside that call count:
 
 ```python
 class Talker(ReactorAvatarApp):

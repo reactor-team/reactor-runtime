@@ -73,7 +73,7 @@ def test_the_end_of_a_reply_is_rendered_even_short_of_a_chunk() -> None:
 
 def speaking(planner: Planner, seconds: float) -> None:
     """Queue *seconds* of a reply's speech on the playout clock from 0."""
-    planner.place(0.0, round(seconds * PACING.fps), speech=True, opens_reply=True)
+    planner.place(0.0, round(seconds * PACING.fps), kept=True, opens_reply=True)
 
 
 def test_speech_starts_at_a_render_time_and_a_chunk_until_render_times_are_known() -> None:
@@ -150,7 +150,7 @@ def test_a_reply_opening_over_silent_frames_renders_at_once() -> None:
     planner = Planner(PACING, now=0.0)
     for _ in range(RENDER_WINDOW):
         planner.rendered(0.1)
-    planner.place(0.0, 10, speech=False, opens_reply=False)  # 0.4 s of silent frames
+    planner.place(0.0, 10, kept=False, opens_reply=False)  # 0.4 s of silent frames
     replies = Replies()
     replies.receive("r", speech(PACING.chunk_samples))
 
@@ -163,20 +163,20 @@ def test_pipelined_speech_skips_silence_until_its_first_frames_land() -> None:
     planner = Planner(PACING, now=0.0)
     for _ in range(RENDER_WINDOW):
         planner.rendered(0.1)
-    planner.place(0.0, 10, speech=False, opens_reply=False)
+    planner.place(0.0, 10, kept=False, opens_reply=False)
     replies = Replies()
     reply = replies.receive("r", speech(3 * PACING.chunk_samples))
 
     # The first call takes speech but returns the previous silent chunk.
     assert kind(planner.next(replies, 0.0)) == "speech"
     reply.rendering += reply.take(PACING.chunk_samples).size
-    planner.place(0.1, 10, speech=False, opens_reply=False)
+    planner.place(0.1, 10, kept=False, opens_reply=False)
     assert planner.playout.lead(0.1) > planner.render_s + planner.speech_margin
 
     # The next call returns the first speaking frames, replacing the silence.
     assert kind(planner.next(replies, 0.1)) == "speech"
     reply.rendering += reply.take(PACING.chunk_samples).size
-    start, cut = planner.place(0.2, 10, speech=True, opens_reply=True)
+    start, cut = planner.place(0.2, 10, kept=True, opens_reply=True)
     assert cut
     assert start == 0.2
     reply.rendering -= PACING.chunk_samples
@@ -239,18 +239,18 @@ def test_a_reply_waiting_for_speech_renders_silence_not_listening() -> None:
 
 def test_a_reply_that_opens_over_silent_frames_drops_them() -> None:
     planner = Planner(PACING, now=0.0)
-    planner.place(0.0, 10, speech=False, opens_reply=False)
+    planner.place(0.0, 10, kept=False, opens_reply=False)
 
-    start, cut = planner.place(0.1, 10, speech=True, opens_reply=True)
+    start, cut = planner.place(0.1, 10, kept=True, opens_reply=True)
 
     assert cut
     assert start == 0.1
-    assert planner.speech_until == 0.5
+    assert planner.kept_until == 0.5
 
 
 def test_an_interrupt_cuts_the_clock() -> None:
     planner = Planner(PACING, now=0.0)
-    planner.place(0.0, 10, speech=True, opens_reply=True)
+    planner.place(0.0, 10, kept=True, opens_reply=True)
 
     planner.interrupted(0.2)
 
@@ -260,11 +260,11 @@ def test_an_interrupt_cuts_the_clock() -> None:
 
 def test_video_kept_at_an_interrupt_stays_queued_and_the_next_reply_queues_behind_it() -> None:
     planner = Planner(PACING, now=0.0)
-    planner.place(0.0, 10, speech=True, opens_reply=True)
+    planner.place(0.0, 10, kept=True, opens_reply=True)
 
     planner.interrupted(0.2, keep_video=True)
 
     assert planner.playout.lead(0.2) == pytest.approx(0.2)
-    start, cut = planner.place(0.25, 10, speech=True, opens_reply=True)
+    start, cut = planner.place(0.25, 10, kept=True, opens_reply=True)
     assert not cut
     assert start == pytest.approx(0.4)

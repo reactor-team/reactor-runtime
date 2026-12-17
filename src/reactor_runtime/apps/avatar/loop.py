@@ -452,6 +452,9 @@ class _AvatarLoop:
             return
         n = int(frames.shape[0])
         if not n:
+            if tail and call.epoch != self.epoch:
+                # A cut call whose frames the model kept, stopped early after all.
+                return
             # An empty result is for a call the model stopped after an interrupt,
             # which the epoch check above drops; any other would be planned again.
             await self._fail(s, "generate() returned no frames")
@@ -467,7 +470,9 @@ class _AvatarLoop:
             speech_used = 0
         now = self.clock()
         opens_reply = reply is not None and not reply.blocks and not tail
-        start, cut = s.planner.place(now, n, speech=speech_used > 0, opens_reply=opens_reply)
+        # A cut reply's frames that play out, silent or not, are kept from the next reply.
+        kept = speech_used > 0 or tail
+        start, cut = s.planner.place(now, n, kept=kept, opens_reply=opens_reply)
         if cut:
             # Only silent frames were queued ahead of the reply: drop them so it plays now.
             self.app.output.flush(hold=True)
@@ -533,7 +538,7 @@ class _AvatarLoop:
         frames = track.try_read(track.available, mode=ReadMode.FIFO) if track.available else None
         for frame in frames or []:
             self._receive(s, frame)
-        s.replies.forget_stale(now)
+        s.replies.forget_stale(now, keep=[*s.tails, *(reply for reply, _ in s.held_reports)])
         return len(frames or [])
 
     def _receive(self, s: _Session, frame: InputFrame) -> None:

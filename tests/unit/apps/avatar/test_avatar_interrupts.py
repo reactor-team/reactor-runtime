@@ -6,6 +6,7 @@ import asyncio
 import threading
 
 import numpy as np
+import pytest
 from tests.unit.apps.avatar.avatar_harness import Face, Harness
 from tests.unit.apps.avatar.test_avatar_pipelined import Pipelined
 
@@ -420,14 +421,21 @@ async def test_a_later_interrupt_cuts_the_sound_of_frames_still_playing_out() ->
         await harness.stop()
 
 
-async def test_a_queued_reply_with_frames_in_playout_starts_and_finishes_in_order() -> None:
+@pytest.mark.parametrize("forget_at_once", [False, True])
+async def test_a_queued_reply_with_frames_in_playout_starts_and_finishes_in_order(
+    forget_at_once: bool,
+) -> None:
     harness = Harness(FinishesTheWords())
     await harness.start()
     try:
-        harness.speak("first", 0.3)
-        harness.speak("second", 1.0, value=5)
         session = harness.app._avatar.session
         assert session is not None
+        if forget_at_once:
+            # Ended replies are forgotten as soon as they need nothing more:
+            # the cut replies whose frames still play must be kept anyway.
+            session.replies._keep_s = 0.0
+        harness.speak("first", 0.3)
+        harness.speak("second", 1.0, value=5)
 
         def second_queued() -> bool:
             second = next((r for r in session.replies if r.id == "second"), None)
@@ -507,5 +515,89 @@ async def test_no_report_of_an_ended_session_reaches_the_next_one() -> None:
         # The cut reply's report was held for frames that never played; it went
         # with its session.
         assert len(harness.sent("playback_finished")) == reported
+    finally:
+        await harness.stop()
+
+
+async def test_the_next_reply_queues_behind_a_cut_call_that_lands_silent_late() -> None:
+    harness = Harness(CutsTheSound())
+    await harness.start()
+    try:
+        session = harness.app._avatar.session
+        assert session is not None
+        harness.speak("long", 3.0, end=False)
+        await harness.until(lambda: bool(harness.sent("playback_started")))
+        hold = threading.Event()
+        harness.app.hold = hold
+        harness.app.rendering.clear()
+        await harness.until(harness.app.rendering.is_set)
+        rendering = harness.app.inputs[-1]
+        harness.command("clear_buffer")
+        await harness.settle()
+        flushed = len(harness.flushed_tracks)
+
+        # The frames queued before the interrupt play out; only then does the
+        # cut call land, silent, and a new reply arrive while it plays.
+        clock = harness.app._avatar.clock
+        await harness.until(lambda: session.planner.playout.lead(clock()) == 0.0)
+        harness.app.hold = None
+        hold.set()
+        await harness.until(lambda: rendering.call % 256 in harness.frames())
+        harness.speak("next", 0.1, value=5)
+        await harness.until(lambda: len(harness.sent("playback_finished")) == 2)
+
+        # Nothing cut the late silent frames: no flush after the hook's.
+        assert harness.flushed_tracks[flushed:] == []
+        order = [call for call, _ in chunks(harness)]
+        first_next = next(call for call, audio in chunks(harness) if (audio == 5).any())
+        assert order.index(rendering.call % 256) < order.index(first_next)
+    finally:
+        await harness.stop()
+
+
+class StopsEarly(Face):
+    """Stops the call an interrupt cut, returning no frames, and flushes as told."""
+
+    flushes_sound = True
+
+    def load(self, config_path: object) -> None:
+        super().load(None)  # type: ignore[arg-type]
+        self.stop_next = False
+
+    def generate(self, input: AvatarInput) -> AvatarOutput:
+        out = super().generate(input)
+        if self.stop_next and input.kind == "speech":
+            self.stop_next = False
+            return AvatarOutput(frames=out.frames[:0])
+        return out
+
+    def on_interrupt(self, interrupt: AvatarInterrupt) -> None:
+        self.interrupts.append(interrupt)
+        self.stop_next = interrupt.call is not None
+        if self.flushes_sound:
+            self.output.flush(tracks=["main_audio"])
+        if self.hold is not None:
+            self.hold.set()
+
+
+@pytest.mark.parametrize("flushes_sound", [True, False])
+async def test_a_cut_call_stopped_early_while_its_frames_are_kept_ends_cleanly(
+    flushes_sound: bool,
+) -> None:
+    app = StopsEarly()
+    app.flushes_sound = flushes_sound
+    harness = Harness(app)
+    await harness.start()
+    try:
+        await interrupt_mid_render(harness)
+        harness.speak("next", 0.1, value=5)
+        await harness.until(lambda: len(harness.sent("playback_finished")) == 2)
+
+        # The model kept the frames already queued and stopped the call in
+        # flight: the session goes on, and the cut reply reports what played.
+        assert not harness.sent("avatar_failed")
+        (cut, after) = harness.sent("playback_finished")
+        assert cut["interrupted"] is True
+        assert after == {"playback_position": 0.1, "interrupted": False}
     finally:
         await harness.stop()

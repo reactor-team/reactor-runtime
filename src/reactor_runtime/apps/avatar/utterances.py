@@ -13,7 +13,7 @@ the caller passes, so a test drives it by hand.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -189,18 +189,22 @@ class Replies:
             if not r.cleared and not r.finished_reported and r.received
         ]
 
-    def forget_stale(self, now: float) -> None:
+    def forget_stale(self, now: float, keep: Iterable[Reply] = ()) -> None:
         """Forget replies that ended longer than ``keep_s`` ago and need nothing more.
 
         A reply needs nothing more once it was reported finished or cleared,
-        or when its stream ended without any speech.
+        or when its stream ended without any speech. The replies in *keep* are
+        kept whatever their state: their frames still play, or their report
+        is still due.
         """
+        kept = {id(r) for r in keep}
         stale = [
             key
             for key, r in self._replies.items()
             if (r.cleared or r.finished_reported or not r.received)
             and r.ended_at is not None
             and now - r.ended_at > self._keep_s
+            and id(r) not in kept
         ]
         for key in stale:
             del self._replies[key]
