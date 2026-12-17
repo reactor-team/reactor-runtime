@@ -1,5 +1,5 @@
 import enum
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import pytest
@@ -183,6 +183,37 @@ def test_schema_dataclass_lists_required() -> None:
     assert schema["type"] == "object"
     assert schema["properties"]["x"] == {"type": "integer"}
     assert schema["required"] == ["x"]
+
+
+@dataclass(frozen=True)
+class Described:
+    clip_id: str = field(metadata={"description": "The UUID set at enqueue."})
+    file: UploadedFile | None = field(default=None, metadata={"description": "An upload."})
+    plain: int = 0
+    other: int = field(default=0, metadata={"unit": "frames"})
+    empty: int = field(default=0, metadata={"description": ""})
+
+
+def test_schema_dataclass_describes_fields_from_metadata() -> None:
+    properties = TypeSpec.of(Described).to_json_schema()["properties"]
+    assert properties["clip_id"] == {"type": "string", "description": "The UUID set at enqueue."}
+    assert properties["file"]["description"] == "An upload."
+    assert "description" not in properties["plain"]
+    assert "description" not in properties["other"]
+    assert "description" not in properties["empty"]
+
+
+def test_schema_dataclass_description_leaves_validation_alone() -> None:
+    spec = TypeSpec.of(Described)
+    assert spec.check({"clip_id": "a"}) is None
+    assert spec.check({}) == "missing required field 'clip_id'"
+
+
+def test_schema_dataclass_description_does_not_leak_into_shared_schemas() -> None:
+    first = TypeSpec.of(Described).to_json_schema()["properties"]["file"]
+    upload = TypeSpec.of(UploadedFile).to_json_schema()
+    assert "description" not in upload
+    assert first is not upload
 
 
 def test_coerce_is_identity_for_primitives() -> None:

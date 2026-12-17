@@ -269,12 +269,31 @@ class DictSpec(TypeSpec):
 
 
 class DataclassSpec(TypeSpec):
-    """A structured object, validated field by field against a dataclass."""
+    """A structured object, validated field by field against a dataclass.
 
-    def __init__(self, cls: type, fields: dict[str, TypeSpec], required: tuple[str, ...]) -> None:
+    A field's description comes from its ``metadata`` and is rendered next to
+    the field in the schema, the same way an ``InputField(description=...)``
+    is::
+
+        @dataclass(frozen=True)
+        class ClipInfo:
+            clip_id: str = field(metadata={"description": "The UUID set at enqueue."})
+
+    Only a string under the ``"description"`` key is read; any other metadata
+    is left for the model's own use.
+    """
+
+    def __init__(
+        self,
+        cls: type,
+        fields: dict[str, TypeSpec],
+        required: tuple[str, ...],
+        descriptions: dict[str, str] | None = None,
+    ) -> None:
         self._cls = cls
         self._fields = fields
         self._required = required
+        self._descriptions = descriptions or {}
 
     @property
     def fields(self) -> Mapping[str, TypeSpec]:
@@ -290,6 +309,7 @@ class DataclassSpec(TypeSpec):
             hints = {field.name: field.type for field in dataclasses.fields(dataclass_type)}
         fields: dict[str, TypeSpec] = {}
         required: list[str] = []
+        descriptions: dict[str, str] = {}
         for field in dataclasses.fields(dataclass_type):
             fields[field.name] = TypeSpec.of(hints.get(field.name, field.type))
             if (
@@ -297,7 +317,10 @@ class DataclassSpec(TypeSpec):
                 and field.default_factory is dataclasses.MISSING
             ):
                 required.append(field.name)
-        return cls(dataclass_type, fields, tuple(required))
+            description = field.metadata.get("description")
+            if isinstance(description, str) and description:
+                descriptions[field.name] = description
+        return cls(dataclass_type, fields, tuple(required), descriptions)
 
     def check(self, value: Any) -> str | None:  # noqa: D102 — contract on the base
         if isinstance(value, self._cls):
@@ -317,10 +340,12 @@ class DataclassSpec(TypeSpec):
         return None
 
     def to_json_schema(self) -> dict[str, Any]:  # noqa: D102 — contract on the base
-        schema: dict[str, Any] = {
-            "type": "object",
-            "properties": {name: spec.to_json_schema() for name, spec in self._fields.items()},
-        }
+        properties: dict[str, Any] = {}
+        for name, spec in self._fields.items():
+            properties[name] = spec.to_json_schema()
+            if name in self._descriptions:
+                properties[name]["description"] = self._descriptions[name]
+        schema: dict[str, Any] = {"type": "object", "properties": properties}
         if self._required:
             schema["required"] = list(self._required)
         return schema

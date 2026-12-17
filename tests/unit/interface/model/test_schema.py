@@ -1,5 +1,6 @@
 import enum
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -210,3 +211,34 @@ def test_upload_reference_is_a_shared_component() -> None:
     components = schema()["components"]["schemas"]
     assert "ReactorUploadReference" in components
     assert components["ReactorUploadReference"]["format"] == "reactor-upload-reference"
+
+
+def test_a_dataclass_inside_a_message_renders_its_field_descriptions(
+    register_model: Callable[[type], None],
+) -> None:
+    @dataclass(frozen=True)
+    class ClipInfo:
+        clip_id: str = field(metadata={"description": "The UUID set at enqueue."})
+        frames: int = 0
+
+    class ClipQueued(ModelMessage):
+        """A clip joined the queue."""
+
+        clip: ClipInfo
+
+    class Clips(ReactorApp):
+        out: Out
+
+        @event(name="enqueue")
+        async def enqueue(self, prompt: str = InputField(default="")) -> ClipQueued:
+            return ClipQueued(clip=ClipInfo(clip_id="a"))
+
+    register_model(Clips)
+
+    doc = ModelContract.of(Clips).render_schema().to_openapi()
+    clip = doc["components"]["schemas"]["ClipQueued"]["properties"]["clip"]
+    assert clip["properties"]["clip_id"] == {
+        "type": "string",
+        "description": "The UUID set at enqueue.",
+    }
+    assert "description" not in clip["properties"]["frames"]
