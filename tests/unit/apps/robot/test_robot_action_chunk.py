@@ -33,7 +33,7 @@ from reactor_runtime.interface.model.contract import ModelContract
 CONN = ConnId(7)
 
 
-class ArmActions(ActionChunk, period_ms=50.0, horizon=4):
+class ArmActions(ActionChunk, period_ms=50.0):
     joint_position: Columns = RobotField(unit="rad", mode="absolute", length=3)
     gripper: Column = RobotField(unit="fraction", mode="absolute", ge=0.0, le=1.0)
 
@@ -42,7 +42,7 @@ class NamedJoints(ActionChunk, period_ms=50.0):
     joint_position: Columns = RobotField(items=("shoulder", "elbow"))
 
 
-class ArmWithBase(ArmActions, horizon=2):
+class ArmWithBase(ArmActions):
     base_velocity: Columns = RobotField(unit="m/s", length=2)
 
 
@@ -63,14 +63,29 @@ class TestDeclaration:
         ]
         assert ArmActions.column_count() == 4
 
-    def test_a_subclass_appends_its_fields_and_may_change_the_horizon(self) -> None:
+    def test_a_subclass_appends_its_fields(self) -> None:
         assert [group.name for group in ArmWithBase.groups()] == [
             "joint_position",
             "gripper",
             "base_velocity",
         ]
         assert ArmWithBase.period_ms == 50.0
-        assert ArmWithBase.horizon == 2
+
+    def test_a_field_declared_again_keeps_its_place(self) -> None:
+        class Limited(ArmActions):
+            joint_position: Columns = RobotField(unit="rad", mode="absolute", length=3, ge=-1.0)
+
+        assert [(group.name, group.start, group.stop) for group in Limited.groups()] == [
+            ("joint_position", 0, 3),
+            ("gripper", 3, 4),
+        ]
+        assert Limited.schema_extras()["x-reactor-columns"] == [
+            "joint_position.0",
+            "joint_position.1",
+            "joint_position.2",
+            "gripper",
+        ]
+        assert Limited.groups()[0].info.ge == -1.0
 
     @pytest.mark.parametrize(
         ("body", "match"),
@@ -88,13 +103,9 @@ class TestDeclaration:
         with pytest.raises(TypeError, match=match):
             type("Bad", (ActionChunk,), body, period_ms=10.0)
 
-    @pytest.mark.parametrize(
-        ("kwargs", "match"),
-        [({"period_ms": 0}, "period_ms"), ({"period_ms": 10.0, "horizon": 0}, "horizon")],
-    )
-    def test_a_bad_period_or_horizon_fails(self, kwargs: dict[str, Any], match: str) -> None:
-        with pytest.raises(ValueError, match=match):
-            type("Bad", (ActionChunk,), {}, **kwargs)
+    def test_a_bad_period_fails(self) -> None:
+        with pytest.raises(ValueError, match="period_ms"):
+            type("Bad", (ActionChunk,), {}, period_ms=0)
 
 
 class TestChunk:
@@ -138,11 +149,6 @@ class TestChunk:
                 r"\(rows, 3\)",
             ),
             ({"joint_position": np.zeros((3, 3)), "gripper": np.zeros(4)}, ValueError, "rows"),
-            (
-                {"joint_position": np.zeros((2, 3)), "gripper": np.zeros(2)},
-                ValueError,
-                "horizon is 4",
-            ),
             (
                 {"joint_position": np.zeros((4, 3)), "gripper": np.full(4, 2.0)},
                 ValueError,
@@ -194,12 +200,23 @@ class ArmPolicy(ReactorRobotApp):
     episodes = "implicit"
     media: OneCamera
     actions: ArmActions
-    wrong = False
+    horizon = 4
+    returns = "chunk"
 
     def generate(self, input: Observation, /) -> Actions:
-        if self.wrong:
+        if self.returns == "untyped":
             return Actions([[0.0]], dt_ms=10.0)
+        if self.returns == "subclass":
+            return ArmWithBase(
+                joint_position=np.zeros((4, 3)), gripper=np.zeros(4), base_velocity=np.zeros((4, 2))
+            )
+        if self.returns == "short":
+            return _arm(rows=2)
         return _arm()
+
+
+class LongerPolicy(ArmPolicy):
+    horizon = 8
 
 
 def _schemas() -> dict[str, Any]:
@@ -213,6 +230,7 @@ def _seed_registries(
     register: Callable[..., None],
 ) -> None:
     register_model(ArmPolicy)
+    register_model(LongerPolicy)
     # The policy's actions message registers when the class is defined, at import.
     register(ArmPolicy.__robot_actions_message__)
 
@@ -243,6 +261,19 @@ class TestPolicy:
         assert (gripper["start"], gripper["stop"]) == (3, 4)
         assert (gripper["minimum"], gripper["maximum"]) == (0.0, 1.0)
         assert gripper["x-reactor-mode"] == "absolute"
+
+    def test_a_subclass_with_another_horizon_gets_its_own_message(self) -> None:
+        message = LongerPolicy.__robot_actions_message__
+
+        assert message is not ArmPolicy.__robot_actions_message__
+        assert message.__robot_horizon__ == 8
+
+    def test_a_bad_horizon_fails_when_the_class_is_defined(self) -> None:
+        with pytest.raises(TypeError, match="horizon must be None or an int of at least 1"):
+
+            class Bad(ReactorRobotApp):
+                media: OneCamera
+                horizon = 0
 
     def test_the_policy_message_keeps_the_actions_name(self) -> None:
         message = ArmPolicy.__robot_actions_message__
@@ -311,9 +342,19 @@ class TestDelivery:
         assert message.dt_ms == 50.0
         assert len(message.chunk) == 4
 
-    async def test_other_actions_fail_the_step(self) -> None:
+    @pytest.mark.parametrize(
+        ("returns", "reason"),
+        [
+            ("untyped", "declares actions: ArmActions"),
+            ("subclass", "returned ArmWithBase, but ArmPolicy declares actions: ArmActions"),
+            ("short", "a chunk of 2 rows, but ArmPolicy.horizon is 4"),
+        ],
+    )
+    async def test_actions_that_break_the_declarations_fail_the_step(
+        self, returns: str, reason: str
+    ) -> None:
         app = ArmPolicy()
-        app.wrong = True
+        app.returns = returns
         sent = _ready(app)
 
         async with _running(app):
@@ -321,5 +362,5 @@ class TestDelivery:
             await _until(lambda: any(isinstance(message, ActionsFailed) for message in sent))
 
         failed = next(message for message in sent if isinstance(message, ActionsFailed))
-        assert "declares actions: ArmActions" in failed.reason
+        assert reason in failed.reason
         assert not any(isinstance(message, ActionsMessage) for message in sent)

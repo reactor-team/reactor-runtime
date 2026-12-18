@@ -524,22 +524,31 @@ class ReactorRobotApp(ReactorApp):
             use fewer of them. Defaults to ``None``: no embodiment, and any
             cameras. A value that is neither ``None`` nor an ``Embodiment``,
             or a camera the embodiment does not have, fails when the class is
-            defined. The ``state`` of ``observe`` names it in the schema as
-            ``x-reactor-embodiment``.
+            defined. The ``capture_time_us`` of ``observe`` names it in the
+            schema as ``x-reactor-embodiment``.
+        horizon: How many rows each chunk of actions holds, or ``None`` (the
+            default) for any number. A step whose ``generate()`` returns
+            :class:`Actions` with another number of rows fails with a
+            ``ValueError``, as one that raises does. With an ``actions`` type,
+            the ``actions`` message shows it in the schema. A value that is
+            neither ``None`` nor an ``int`` of at least 1 fails when the class
+            is defined.
 
     Two annotations declare the data a policy reads and returns, as ``media``
     declares its cameras:
 
     - ``proprio: SomeProprio`` names the robot state, a
-      :class:`~reactor_runtime.apps.robot.Proprio` subclass. The class's
-      ``observe`` command takes it as ``state``, so the contract refuses a
-      state that breaks the type with ``invalid_command`` and the schema shows
-      it; ``generate()`` reads it as ``obs.proprio``.
+      :class:`~reactor_runtime.apps.robot.Proprio` subclass. Each of its
+      fields is a parameter of the class's ``observe`` command, next to
+      ``capture_time_us``, so the contract refuses a state that breaks the
+      type with ``invalid_command`` and the schema shows it; ``generate()``
+      reads it as ``obs.proprio``.
     - ``actions: SomeActions`` names the chunk, an
       :class:`~reactor_runtime.apps.robot.ActionChunk` subclass with at least
       one field and a ``period_ms``. The class's ``actions`` message shows its
       column layout in the schema, and a step whose ``generate()`` returns
-      other :class:`Actions` fails with a ``TypeError``.
+      anything but an instance of that exact type, a subclass included, fails
+      with a ``TypeError``.
 
     Either annotation naming another type fails when the class is defined.
 
@@ -674,6 +683,7 @@ class ReactorRobotApp(ReactorApp):
     trigger: ClassVar[Trigger] = "tick"
     executed_timeout_ms: ClassVar[float | None] = None
     embodiment: ClassVar[Embodiment | None] = None
+    horizon: ClassVar[int | None] = None
     __robot_proprio__: ClassVar[type[Proprio] | None] = None
     __robot_actions__: ClassVar[type[ActionChunk] | None] = None
     __robot_actions_message__: ClassVar[type[ActionsMessage]] = ActionsMessage
@@ -724,9 +734,13 @@ class ReactorRobotApp(ReactorApp):
         """
         cls.__robot_proprio__ = _resolve_proprio(cls)
         _stamp_observe(cls)
+        _check_horizon(cls.__qualname__, cls.horizon)
         chunk = _resolve_chunk(cls)
-        if chunk is not None and chunk is not cls.__robot_actions__:
-            cls.__robot_actions_message__ = actions_message(chunk)
+        parent_message = cls.__robot_actions_message__
+        if chunk is not None and (
+            chunk is not cls.__robot_actions__ or cls.horizon != parent_message.__robot_horizon__
+        ):
+            cls.__robot_actions_message__ = actions_message(chunk, cls.horizon)
         cls.__robot_actions__ = chunk
         super().__init_subclass__(**kwargs)
         commands = ModelContract.of(cls).commands
@@ -945,26 +959,34 @@ class ReactorRobotApp(ReactorApp):
         )
 
     def _generate(self, input: Any) -> StepOutcome:
-        """Call ``generate()``, and fail a step whose actions are not the class's ``actions`` type.
+        """Call ``generate()``, and fail a step whose actions break the class's declarations.
 
         A class that declares an ``actions`` type promises its chunks have
-        those columns, so a ``generate()`` that returns other
-        :class:`Actions` fails its step with a ``TypeError``, as one that
-        raises does, and the robot gets ``actions_failed``.
+        exactly those columns, so a ``generate()`` that returns other
+        :class:`Actions`, an instance of a subclass included, fails its step
+        with a ``TypeError``. A class with a ``horizon`` promises that many
+        rows, so a chunk with another number fails its step with a
+        ``ValueError``. Either fails as a ``generate()`` that raises does, and
+        the robot gets ``actions_failed``.
         """
         outcome = super()._generate(input)
-        declared = type(self).__robot_actions__
         result = outcome.result
-        if (
-            declared is not None
-            and outcome.error is None
-            and isinstance(result, Actions)
-            and not isinstance(result, declared)
-        ):
+        if outcome.error is not None or not isinstance(result, Actions):
+            return outcome
+        cls = type(self)
+        declared = cls.__robot_actions__
+        error: Exception | None = None
+        if declared is not None and type(result) is not declared:
             error = TypeError(
-                f"generate() returned {type(result).__name__}, but {type(self).__qualname__} "
+                f"generate() returned {type(result).__name__}, but {cls.__qualname__} "
                 f"declares actions: {declared.__name__}"
             )
+        elif cls.horizon is not None and result.chunk.shape[0] != cls.horizon:
+            error = ValueError(
+                f"generate() returned a chunk of {result.chunk.shape[0]} rows, but "
+                f"{cls.__qualname__}.horizon is {cls.horizon}"
+            )
+        if error is not None:
             return StepOutcome(error=error, elapsed=outcome.elapsed)
         return outcome
 
@@ -2719,6 +2741,18 @@ def _stack_states(states: tuple[Any, ...]) -> dict[str, list[Any]]:
     """
     keys = dict.fromkeys(key for state in states for key in state)
     return {key: [state.get(key) for state in states] for key in keys}
+
+
+def _check_horizon(owner: str, horizon: Any) -> None:
+    """Check a class's ``horizon``.
+
+    Raises:
+        TypeError: ``horizon`` is neither ``None`` nor an ``int`` of at least 1.
+    """
+    if horizon is None:
+        return
+    if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
+        raise TypeError(f"{owner}.horizon must be None or an int of at least 1, got {horizon!r}")
 
 
 def _check_history(owner: str, history: Any, fill: Any, fps_pinned: bool) -> None:

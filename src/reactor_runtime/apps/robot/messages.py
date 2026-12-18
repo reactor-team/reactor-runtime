@@ -40,7 +40,7 @@ also gets its ``episode_started`` as the command's reply::
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar
 
 from reactor_runtime.core.fields import FieldInfo
 from reactor_runtime.interface.events.messages import MessageField, ModelMessage
@@ -59,6 +59,8 @@ class ActionsMessage(ModelMessage):
     In a stepped session it goes to every connection but the one that
     requested the step, which reads the same fields in the step's result.
     """
+
+    __robot_horizon__: ClassVar[int | None] = None
 
     name = "actions"
 
@@ -129,26 +131,27 @@ _CHUNK_DESCRIPTION = (
 )
 
 
-def actions_message(chunk: type[ActionChunk]) -> type[ActionsMessage]:
+def actions_message(chunk: type[ActionChunk], horizon: int | None) -> type[ActionsMessage]:
     """Return the ``actions`` message of a policy whose chunks are *chunk*.
 
     The message is :class:`ActionsMessage` with a ``chunk`` field whose schema
-    gives the row count (the ``horizon``, when there is one), the column count,
-    and the layout of *chunk*: ``x-reactor-period-ms``, ``x-reactor-horizon``,
-    ``x-reactor-groups`` and ``x-reactor-columns``. It takes the ``actions``
-    name in the message registry, so the model's schema shows the layout.
+    gives the row count (the policy's *horizon*, when it has one), the column
+    count, and the layout of *chunk*: ``x-reactor-period-ms``,
+    ``x-reactor-groups``, ``x-reactor-columns`` and, with a *horizon*,
+    ``x-reactor-horizon``. It takes the ``actions`` name in the message
+    registry, so the model's schema shows the layout.
     """
     columns = chunk.column_count()
     row = Annotated[list[float], FieldInfo(min_length=columns, max_length=columns)]
-    info = _ChunkFieldInfo(
-        min_length=chunk.horizon,
-        max_length=chunk.horizon,
-        layout=chunk.schema_extras(),
-    )
+    layout = chunk.schema_extras()
+    if horizon is not None:
+        layout["x-reactor-horizon"] = horizon
+    info = _ChunkFieldInfo(min_length=horizon, max_length=horizon, layout=layout)
     namespace: dict[str, Any] = {
         "__annotations__": {"chunk": Annotated[list[row], info]},
         "chunk": MessageField(description=_CHUNK_DESCRIPTION),
         "name": "actions",
+        "__robot_horizon__": horizon,
         "__doc__": ActionsMessage.__doc__,
         "__module__": ActionsMessage.__module__,
     }

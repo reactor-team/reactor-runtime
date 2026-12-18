@@ -30,7 +30,7 @@ type Columns = np.ndarray
 """A chunk field of ``length`` values per row, read as a ``(rows, length)`` array."""
 
 _RESERVED = frozenset(
-    {"chunk", "dt_ms", "names", "extra", "rows", "columns", "period_ms", "horizon", "groups"}
+    {"chunk", "dt_ms", "names", "extra", "rows", "columns", "period_ms", "groups"}
     | {"column_count", "schema_extras"}
 )
 
@@ -87,16 +87,17 @@ class ActionChunk(Actions):
     Subclass with annotated fields, each a :data:`Column` (one column) or
     :data:`Columns` with a ``length`` (that many columns), and use
     :func:`~reactor_runtime.apps.robot.RobotField` as a field's default to
-    attach a range and robot metadata. Pass ``period_ms`` and, optionally,
-    ``horizon`` as class arguments::
+    attach a range and robot metadata. Pass ``period_ms``, the time between two
+    rows on the robot, as a class argument::
 
-        class DroidActions(ActionChunk, period_ms=66.7, horizon=15):
+        class DroidActions(ActionChunk, period_ms=66.7):
             joint_position: Columns = RobotField(unit="rad", mode="absolute", length=7)
             gripper: Column = RobotField(unit="fraction", mode="absolute", open=0.0, closed=1.0)
 
 
         class Policy(ReactorRobotApp):
             actions: DroidActions
+            horizon = 15
 
             def generate(self, obs: Observation, /) -> DroidActions:
                 out = self.model(obs)  # (15, 8)
@@ -109,9 +110,11 @@ class ActionChunk(Actions):
 
     A chunk is an :class:`~reactor_runtime.apps.robot.Actions` whose columns
     are the fields in declaration order, named ``<field>.<item>`` (or
-    ``<field>`` for a :data:`Column`), and whose ``dt_ms`` is ``period_ms``. A
-    subclass inherits the fields of its parent and appends its own; it may pass
-    another ``period_ms`` or ``horizon``.
+    ``<field>`` for a :data:`Column`), and whose ``dt_ms`` is ``period_ms``.
+    How many rows a chunk holds is the policy's choice, its ``horizon``. A
+    subclass inherits the fields of its parent and appends its own; a field it
+    declares again keeps its parent's place, so the column layout stays the
+    same. It may pass another ``period_ms``.
 
     Raises:
         TypeError: When the class is defined: a field is not a :data:`Column`
@@ -122,24 +125,18 @@ class ActionChunk(Actions):
             built: a field is missing or unknown, or a block holds something
             other than numbers.
         ValueError: When the class is defined: ``period_ms`` is not a finite
-            number above 0, or ``horizon`` is not an ``int`` of 1 or more.
-            When a chunk is built: the class has no ``period_ms``, a block has
-            the wrong shape, the fields have different row counts, the rows
-            differ from ``horizon``, or a value is outside its field's range.
+            number above 0. When a chunk is built: the class has no
+            ``period_ms``, a block has the wrong shape, the fields have
+            different row counts, or a value is outside its field's range.
     """
 
     period_ms: ClassVar[float | None] = None
-    horizon: ClassVar[int | None] = None
     __chunk_groups__: ClassVar[tuple[ChunkGroup, ...]] = ()
 
-    def __init_subclass__(
-        cls, *, period_ms: float | None = None, horizon: int | None = None, **kwargs: Any
-    ) -> None:
+    def __init_subclass__(cls, *, period_ms: float | None = None, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         if period_ms is not None:
             cls.period_ms = _as_period(cls.__qualname__, period_ms)
-        if horizon is not None:
-            cls.horizon = _as_horizon(cls.__qualname__, horizon)
         groups = list(cls.__chunk_groups__)
         start = groups[-1].stop if groups else 0
         annotations = own_annotations(cls)
@@ -173,13 +170,17 @@ class ActionChunk(Actions):
                 stop=start + (width or 1),
                 scalar=width is None,
             )
-            groups = [existing for existing in groups if existing.name != name]
-            groups.append(group)
+            place = next((i for i, existing in enumerate(groups) if existing.name == name), None)
+            if place is None:
+                groups.append(group)
+            else:
+                groups[place] = group
             start = group.stop
             if name in cls.__dict__:
                 delattr(cls, name)
             setattr(cls, name, _Block(group))
-        # A redeclared field moves to the end, so the columns are laid out again in order.
+        # A redeclared field keeps its place but may change its width, so the
+        # columns are laid out again in order.
         laid: list[ChunkGroup] = []
         column = 0
         for group in groups:
@@ -216,10 +217,6 @@ class ActionChunk(Actions):
             _check_range(cls.__qualname__, group, block)
             columns.append(block)
         assert rows is not None
-        if cls.horizon is not None and rows != cls.horizon:
-            raise ValueError(
-                f"{cls.__qualname__}: the chunk has {rows} rows, its horizon is {cls.horizon}"
-            )
         names = [name for group in groups for name in group.column_names()]
         super().__init__(np.hstack(columns), dt_ms=cls.period_ms, names=names, extra=extra)
 
@@ -240,16 +237,13 @@ class ActionChunk(Actions):
     @classmethod
     def schema_extras(cls) -> dict[str, Any]:
         """Return the column layout as the ``x-reactor-*`` keys of the ``chunk`` field."""
-        extras: dict[str, Any] = {
+        return {
             "x-reactor-period-ms": cls.period_ms,
             "x-reactor-groups": [group.schema() for group in cls.__chunk_groups__],
             "x-reactor-columns": [
                 name for group in cls.__chunk_groups__ for name in group.column_names()
             ],
         }
-        if cls.horizon is not None:
-            extras["x-reactor-horizon"] = cls.horizon
-        return extras
 
 
 class _Block:
@@ -330,10 +324,3 @@ def _as_period(owner: str, period_ms: float) -> float:
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{owner}: period_ms must be a finite number above 0, got {period_ms}")
     return value
-
-
-def _as_horizon(owner: str, horizon: int) -> int:
-    """Return *horizon*, refusing one that is not an ``int`` of 1 or more."""
-    if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
-        raise ValueError(f"{owner}: horizon must be an int of 1 or more, got {horizon!r}")
-    return horizon
