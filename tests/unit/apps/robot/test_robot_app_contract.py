@@ -180,6 +180,8 @@ def test_the_package_exports_the_app_its_step_types_role_and_episode_hooks() -> 
         "Actions",
         "Column",
         "Columns",
+        "DroidActions",
+        "DroidProprio",
         "Embodiment",
         "Episode",
         "InputField",
