@@ -111,3 +111,28 @@ def test_every_private_attribute_the_runtime_sets_is_declared_on_its_class() -> 
         *(private_names(base) for base in type(app).__mro__ if is_runtime_class(base))
     )
     assert actual - declared == set()
+
+
+def test_a_function_the_runtime_defined_may_take_a_private_name() -> None:
+    class Generated(ReactorApp):
+        pass
+
+    # A function from a reactor_runtime module, as a handler the runtime generates is.
+    Generated._generate = ReactorApp.__dict__["_generate"]
+
+    refuse_replaced_private_names(Generated)
+
+
+def test_a_function_a_model_defines_is_refused_even_when_marked() -> None:
+    def _generate(self: Any, input: Any) -> Any:
+        pass
+
+    _generate.__reactor_runtime_generated__ = True  # ty: ignore[unresolved-attribute]  # a marker grants nothing
+
+    class Model(ReactorApp):
+        pass
+
+    Model._generate = _generate
+
+    with pytest.raises(TypeError, match=r"Model\._generate replaces"):
+        refuse_replaced_private_names(Model)

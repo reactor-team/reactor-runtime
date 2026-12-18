@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 from reactor_runtime import MediaInput, Video
-from reactor_runtime.apps.robot import Episode, Observation, ReactorRobotApp
+from reactor_runtime.apps.robot import Episode, Observation, Proprio, ReactorRobotApp, RobotField
 from reactor_runtime.apps.robot.app import NO_OBSERVATION
 from reactor_runtime.apps.robot.observe import OBSERVE_BUFFER_SIZE, StampedState
 from reactor_runtime.apps.robot.roles import OPERATOR, ROBOT
@@ -73,11 +73,26 @@ class LongHistoryArm(SteppedArm):
     history = 3
 
 
+class Joints(Proprio):
+    joints: list[float] = RobotField(unit="rad", length=2)
+
+
+class ProprioArm(SteppedArm):
+    proprio: Joints
+
+
 @pytest.fixture(autouse=True)
 def _seed_registries(
     isolate_interface_registries: None, register_model: Callable[[type], None]
 ) -> None:
-    for cls in (SteppedArm, StateReference, HistoryArm, WaitingHistoryArm, LongHistoryArm):
+    for cls in (
+        SteppedArm,
+        StateReference,
+        HistoryArm,
+        WaitingHistoryArm,
+        LongHistoryArm,
+        ProprioArm,
+    ):
         register_model(cls)
 
 
@@ -188,6 +203,21 @@ async def test_a_request_builds_the_observation_from_its_frames_and_state(
     assert obs.missing == frozenset()
     assert obs.episode == Episode(1)
     assert len(stepped.steps) == 1
+
+
+async def test_a_request_hands_generate_the_state_as_the_proprio_type() -> None:
+    harness = await _stepped(ProprioArm())
+    try:
+        harness._command("observe", "r1", capture_time_us=50_000, joints=[1.0, 2.0])
+        harness.step("r1", {"scene": _frame(50_000), "wrist": _frame(50_000)})
+        await harness.settle()
+
+        assert harness.refusals == []
+        [obs] = harness.app.observations
+        assert obs.proprio == Joints(joints=[1.0, 2.0])
+        assert dict(obs.state) == {"joints": [1.0, 2.0]}
+    finally:
+        await harness.stop()
 
 
 async def test_a_request_in_an_episode_started_with_a_task_has_that_task(

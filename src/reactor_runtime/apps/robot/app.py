@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import math
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, ClassVar
+from typing import Any, ClassVar, get_type_hints
 
 import numpy as np
 
@@ -61,6 +62,7 @@ from reactor_runtime.apps.robot.observe import (
     ObserveBuffer,
     StampedState,
 )
+from reactor_runtime.apps.robot.proprio import Proprio
 from reactor_runtime.apps.robot.results import (
     EPISODE_FILE,
     INPUTS_FILE,
@@ -112,7 +114,7 @@ from reactor_runtime.apps.robot.sync import (
 )
 from reactor_runtime.apps.robot.types import Actions, Observation
 from reactor_runtime.apps.robot.views import declare_views, resolve_views
-from reactor_runtime.core.fields import InputField
+from reactor_runtime.core.fields import FieldInfo, InputField
 from reactor_runtime.core.model import (
     ClientDisconnected,
     ReactorEvent,
@@ -135,7 +137,12 @@ from reactor_runtime.interface.app.reactor_app import (
 )
 from reactor_runtime.interface.app.step_completed import StepCompleted
 from reactor_runtime.interface.client import ClientInfo
-from reactor_runtime.interface.events.decorators import event
+from reactor_runtime.interface.events.decorators import (
+    EVENT_ATTR,
+    EventHandler,
+    event,
+    make_command,
+)
 from reactor_runtime.interface.events.errors import ApplicationError, CommandError
 from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.internal.reactor_core import (
@@ -156,6 +163,9 @@ NO_OBSERVATION = "no observation"
 
 _BUILTIN_COMMANDS = {"observe": "_observe", "join": "_join"}
 """Each built-in command's name and the ``ReactorRobotApp`` method that handles it."""
+
+_BUILTIN_ATTR = "__robot_builtin__"
+"""Marks a handler the robot app generates for a built-in command, with the command's name."""
 
 SYNC_TOLERANCE_MS = 5
 """The default ``sync_tolerance_ms``: how far apart the stamps of one capture may be."""
@@ -645,6 +655,7 @@ class ReactorRobotApp(ReactorApp):
     trigger: ClassVar[Trigger] = "tick"
     executed_timeout_ms: ClassVar[float | None] = None
     embodiment: ClassVar[Embodiment | None] = None
+    __robot_proprio__: ClassVar[type[Proprio] | None] = None
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
     __robot_episode_hooks__: ClassVar[Mapping[str, Callable[..., Any]]]
 
@@ -690,11 +701,16 @@ class ReactorRobotApp(ReactorApp):
                 camera after the state track, or declares a camera its
                 ``embodiment`` does not have.
         """
+        cls.__robot_proprio__ = _resolve_proprio(cls)
+        _stamp_observe(cls)
         super().__init_subclass__(**kwargs)
         commands = ModelContract.of(cls).commands
         for name, attribute in _BUILTIN_COMMANDS.items():
             command = commands.get(name)
-            if command is None or command.handler is not ReactorRobotApp.__dict__[attribute]:
+            if command is None or (
+                command.handler is not ReactorRobotApp.__dict__[attribute]
+                and getattr(command.handler, _BUILTIN_ATTR, None) != name
+            ):
                 raise TypeError(
                     f"{cls.__qualname__} rebinds the {name} command. A ReactorRobotApp "
                     f"provides {name} as a built-in command; a subclass cannot declare "
@@ -874,6 +890,7 @@ class ReactorRobotApp(ReactorApp):
             name: part.item.data for name, part in frames.items()
         }
         observed_state: Mapping[str, Any] = {} if state is None else state.item
+        proprio = self._typed_proprio(observed_state)
         if self._history is not None:
             windows = _windows(self._history, taken.capture_time_us, taken.skew_us, parts)
             if windows is None:
@@ -881,6 +898,7 @@ class ReactorRobotApp(ReactorApp):
             observed_frames = {name: np.stack(windows[name]) for name in observed_frames}
             if state is not None:
                 observed_state = _stack_states(windows[STATE_TRACK])
+                proprio = self._typed_proprio_window(windows[STATE_TRACK])
         self._capture = _StepCapture(
             step=self._policy_steps,
             capture_time_us=taken.capture_time_us,
@@ -898,7 +916,25 @@ class ReactorRobotApp(ReactorApp):
             missing=taken.missing,
             executed_rows=self._reports.take_rows(),
             episode=episode,
+            proprio=proprio,
         )
+
+    def _typed_proprio(self, state: Mapping[str, Any] | None) -> Proprio | None:
+        """Return *state* as the class's ``proprio`` type, or ``None`` without one or a state."""
+        proprio = type(self).__robot_proprio__
+        if proprio is None or not state:
+            return None
+        return proprio(**state)
+
+    def _typed_proprio_window(self, states: Sequence[Any]) -> tuple[Proprio | None, ...] | None:
+        """Return each state of a history window as the class's ``proprio`` type, oldest first.
+
+        An instant without a state is ``None``. The result is ``None`` when the
+        class declares no ``proprio`` type.
+        """
+        if type(self).__robot_proprio__ is None:
+            return None
+        return tuple(self._typed_proprio(state) for state in states)
 
     def _requested_observation(self) -> Observation:
         """Build the observation of a stepped step from the frames and states its request left.
@@ -957,6 +993,7 @@ class ReactorRobotApp(ReactorApp):
             name: frame.data for name, frame in capture.frames.items()
         }
         observed_state: Mapping[str, Any] = capture.state.state
+        proprio = self._typed_proprio(observed_state)
         if self._history is not None:
             for name, older in earlier.items():
                 newest_us = capture.capture_time_us + capture.skew_us[name]
@@ -983,6 +1020,7 @@ class ReactorRobotApp(ReactorApp):
                 raise ApplicationError(NO_OBSERVATION)
             observed_frames = {name: np.stack(windows[name]) for name in observed_frames}
             observed_state = _stack_states(windows[STATE_TRACK])
+            proprio = self._typed_proprio_window(windows[STATE_TRACK])
         self._requested = capture
         episode = self._step_episode()
         return Observation(
@@ -993,6 +1031,7 @@ class ReactorRobotApp(ReactorApp):
             task=None if episode is None else episode.task,
             skew_us={name: capture.skew_us[name] for name in capture.frames},
             episode=episode,
+            proprio=proprio,
         )
 
     async def _run_requested_step(self, request: StepEnvelope) -> None:
@@ -2366,6 +2405,96 @@ def _status_key(status: RobotStatus) -> tuple[Any, ...]:
         status.episode_phase,
         status.episode_id,
     )
+
+
+def _resolve_proprio(cls: type) -> type[Proprio] | None:
+    """Return the :class:`Proprio` subclass the class's ``proprio`` annotation names.
+
+    Raises:
+        TypeError: The class annotates ``proprio`` with something other than a
+            :class:`Proprio` subclass.
+    """
+    try:
+        hint = get_type_hints(cls).get("proprio")
+    except Exception:
+        raw = cls.__dict__.get("__annotations__", {}).get("proprio")
+        hint = raw if isinstance(raw, type) else None
+    if hint is None:
+        return None
+    if not (isinstance(hint, type) and issubclass(hint, Proprio)):
+        raise TypeError(
+            f"{cls.__qualname__}.proprio must be annotated with a Proprio subclass, got {hint!r}"
+        )
+    return hint
+
+
+@dataclass(frozen=True)
+class _CaptureFieldInfo(FieldInfo):
+    """The ``capture_time_us`` field of ``observe``, which names the policy's embodiment."""
+
+    embodiment: str | None = None
+
+    def schema_extras(self) -> dict[str, Any]:
+        """Return the embodiment's name as ``x-reactor-embodiment``, when the class has one."""
+        return {} if self.embodiment is None else {"x-reactor-embodiment": self.embodiment}
+
+
+def _stamp_observe(cls: type[ReactorRobotApp]) -> None:
+    """Give *cls* an ``observe`` command that takes the fields of its ``proprio`` type.
+
+    Each field of the type becomes a parameter of ``observe``, next to
+    ``capture_time_us``, in place of the untyped ``state`` object. A class with
+    neither a ``proprio`` type nor an ``embodiment`` keeps the command it
+    inherits. The generated handler hands the state to the built-in one as a
+    plain mapping, so the synchronizer, the history window and the step results
+    see the same state either way. ``capture_time_us`` names the embodiment in
+    the schema as ``x-reactor-embodiment``, since every ``observe`` carries it.
+    """
+    proprio = cls.__robot_proprio__
+    embodiment = cls.embodiment if isinstance(cls.embodiment, Embodiment) else None
+    if proprio is None and embodiment is None:
+        return
+    builtin = ReactorRobotApp.__dict__["_observe"]
+    base: EventHandler = getattr(builtin, EVENT_ATTR)
+    fields = base.command.__command_fields__
+    stamp = fields["capture_time_us"].info
+    capture_info = _CaptureFieldInfo(
+        **{field.name: getattr(stamp, field.name) for field in dataclasses.fields(stamp)},
+        embodiment=None if embodiment is None else embodiment.name,
+    )
+    parameters: list[tuple[str, Any] | tuple[str, Any, Any]] = [
+        ("capture_time_us", int, capture_info)
+    ]
+    if proprio is None:
+        parameters.append(("state", dict[str, Any], fields["state"].info))
+
+        def _observe(self: ReactorRobotApp, capture_time_us: int, state: dict[str, Any]) -> None:
+            builtin(self, capture_time_us, state)
+
+    else:
+        parameters.extend(
+            (name, annotation, info)
+            for name, (annotation, info) in proprio.__proprio_fields__.items()
+        )
+
+        def _observe(self: ReactorRobotApp, capture_time_us: int, **state: Any) -> None:
+            builtin(self, capture_time_us, state)
+
+    _observe.__qualname__ = f"{cls.__qualname__}._observe"
+    _observe.__doc__ = builtin.__doc__
+    setattr(
+        _observe,
+        EVENT_ATTR,
+        EventHandler(
+            name="observe",
+            description=base.description,
+            command=make_command("observe", parameters),
+            is_async=False,
+            reserved=base.reserved,
+        ),
+    )
+    setattr(_observe, _BUILTIN_ATTR, "observe")
+    cls._observe = _observe
 
 
 def _camera_names(cls: type[ReactorApp]) -> tuple[str, ...]:
