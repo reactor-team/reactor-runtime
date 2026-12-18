@@ -176,7 +176,10 @@ def test_the_package_exports_the_app_its_step_types_role_and_episode_hooks() -> 
 
     assert robot.__all__ == [
         "DROID",
+        "ActionChunk",
         "Actions",
+        "Column",
+        "Columns",
         "Embodiment",
         "Episode",
         "InputField",
