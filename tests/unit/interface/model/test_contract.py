@@ -78,6 +78,13 @@ class PoseModel(ReactorApp):
     @event(name="move")
     async def move(self, pose: Pose) -> None: ...
 
+    @event(name="aim")
+    async def aim(
+        self,
+        joints: list[Annotated[float, InputField(ge=0.0, le=1.0)]],
+        photo: Annotated[UploadedFile, InputField(moderate=True)] | None = None,
+    ) -> None: ...
+
 
 class Speed(enum.IntEnum):
     SLOW = 1
@@ -488,3 +495,16 @@ def test_the_schema_shows_the_constraints_of_a_nested_field() -> None:
     rendered = json.dumps(schema)
     assert '"minItems": 2' in rendered
     assert '"maxItems": 2' in rendered
+
+
+def test_a_command_parameter_keeps_the_constraints_of_its_items() -> None:
+    contract = ModelContract.of(PoseModel)
+    assert vars(contract.validate("aim", {"joints": [0.0, 1.0]}))["joints"] == [0.0, 1.0]
+    with pytest.raises(ContractError) as excinfo:
+        contract.validate("aim", {"joints": [0.5, 2.0]})
+    assert excinfo.value.reason == "[1]: 2.0 > le(1.0)"
+
+
+def test_a_constrained_upload_parameter_is_an_upload() -> None:
+    command = ModelContract.of(PoseModel).commands["aim"].command
+    assert command.__upload_fields__ == frozenset({"photo"})

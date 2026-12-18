@@ -144,3 +144,7 @@ def test_merge_constraints_adds_the_extras_of_a_subclass() -> None:
 def test_merge_constraints_refuses_an_extra_outside_the_prefix() -> None:
     with pytest.raises(ValueError, match="x-reactor-"):
         merge_constraints({"type": "number"}, _BadExtrasInfo())
+
+
+def test_check_constraints_passes_none() -> None:
+    assert check_constraints(None, FieldInfo(ge=0, min_length=2, choices=["a"])) is None

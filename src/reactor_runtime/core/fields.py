@@ -263,10 +263,16 @@ def check_constraints(value: Any, info: FieldInfo) -> str | None:
         value: The value to check.
         info: The constraints to check against.
 
+    A ``None`` value satisfies every constraint: it reaches this check only
+    on an optional field, and the constraints describe the value it holds when
+    it holds one.
+
     Returns:
         ``None`` when the value satisfies every constraint, otherwise the
         first violation.
     """
+    if value is None:
+        return None
     if info.choices is not None and value not in info.choices:
         return f"{value!r} not in choices {info.choices}"
 
