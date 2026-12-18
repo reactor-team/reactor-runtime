@@ -88,11 +88,16 @@ class DroidProprio(Proprio):
 class DroidActions(ActionChunk, period_ms=1000 / 15):
     """A chunk of DROID actions at 15 Hz: absolute joint positions and the gripper.
 
-    A policy sets its own ``horizon``, and may change the period, with a
-    subclass::
+    A policy uses it as it is and sets its own ``horizon``::
 
-        class CosmosActions(DroidActions, horizon=15):
-            pass
+        class MyPolicy(ReactorRobotApp):
+            embodiment = DROID
+            proprio: DroidProprio
+            actions: DroidActions
+            horizon = 15
+
+    A subclass is needed only to add or change columns; a field it declares
+    again, such as ``joint_position`` with a range, keeps its column.
     """
 
     joint_position: Columns = RobotField(
