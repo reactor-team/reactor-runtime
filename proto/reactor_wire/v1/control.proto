@@ -36,6 +36,7 @@ message ControlServerMessage {
     Moderation moderation = 13;
     PublishTrackResponse publish_track = 14;
     SessionEnded session_ended = 15;
+    ArtifactCreated artifact_created = 16;
     Error error = 40;
   }
 }
