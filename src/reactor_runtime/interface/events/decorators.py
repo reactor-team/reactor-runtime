@@ -268,7 +268,7 @@ def _command_from_signature(func: Callable[..., Any], name: str) -> type[Command
     """
     sig = inspect.signature(func)
     try:
-        hints = get_type_hints(func)
+        hints = get_type_hints(func, include_extras=True)
     except Exception:
         hints = {}
 

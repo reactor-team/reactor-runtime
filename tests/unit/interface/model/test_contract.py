@@ -1,7 +1,9 @@
 import enum
 import functools
+import json
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Any
 
 import pytest
 
@@ -66,6 +68,24 @@ class EchoModel(ReactorApp):
     def on_file(self, uploaded_file: UploadedFile) -> None: ...
 
 
+@dataclass
+class Pose:
+    joints: Annotated[list[float], InputField(min_length=2, max_length=2)]
+    speed: Annotated[float, InputField(ge=0.0, le=1.0)] = 0.5
+
+
+class PoseModel(ReactorApp):
+    @event(name="move")
+    async def move(self, pose: Pose) -> None: ...
+
+    @event(name="aim")
+    async def aim(
+        self,
+        joints: list[Annotated[float, InputField(ge=0.0, le=1.0)]],
+        photo: Annotated[UploadedFile, InputField(moderate=True)] | None = None,
+    ) -> None: ...
+
+
 class Speed(enum.IntEnum):
     SLOW = 1
     FAST = 2
@@ -82,6 +102,7 @@ def _seed_registries(
 ) -> None:
     register_model(EchoModel)
     register_model(SpeedModel)
+    register_model(PoseModel)
 
 
 def contract() -> ModelContract:
@@ -455,3 +476,35 @@ def test_a_track_declared_as_both_directions_is_rejected() -> None:
     # Both directions register globally; the clash surfaces when the union is read.
     with pytest.raises(ValueError, match="both input and output"):
         _ = ModelContract.of(EchoModel).tracks
+
+
+def test_validate_passes_a_dataclass_argument_as_sent() -> None:
+    cmd = ModelContract.of(PoseModel).validate("move", {"pose": {"joints": [0.1, 0.2]}})
+    assert vars(cmd)["pose"] == {"joints": [0.1, 0.2]}
+
+
+def test_validate_applies_the_constraints_of_a_nested_field() -> None:
+    with pytest.raises(ContractError) as excinfo:
+        ModelContract.of(PoseModel).validate("move", {"pose": {"joints": [0.1]}})
+    assert excinfo.value.field == "pose"
+    assert excinfo.value.reason == "joints: length 1 < min_length(2)"
+
+
+def test_the_schema_shows_the_constraints_of_a_nested_field() -> None:
+    schema = ModelContract.of(PoseModel).render_schema().to_openapi()
+    rendered = json.dumps(schema)
+    assert '"minItems": 2' in rendered
+    assert '"maxItems": 2' in rendered
+
+
+def test_a_command_parameter_keeps_the_constraints_of_its_items() -> None:
+    contract = ModelContract.of(PoseModel)
+    assert vars(contract.validate("aim", {"joints": [0.0, 1.0]}))["joints"] == [0.0, 1.0]
+    with pytest.raises(ContractError) as excinfo:
+        contract.validate("aim", {"joints": [0.5, 2.0]})
+    assert excinfo.value.reason == "[1]: 2.0 > le(1.0)"
+
+
+def test_a_constrained_upload_parameter_is_an_upload() -> None:
+    command = ModelContract.of(PoseModel).commands["aim"].command
+    assert command.__upload_fields__ == frozenset({"photo"})

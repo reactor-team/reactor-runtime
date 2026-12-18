@@ -106,11 +106,12 @@ def _build_command(cls: type[Command]) -> None:
     # Imported here, not at module level, so this vocabulary stays the leaf the
     # type system reads back from for upload detection — the cycle is broken by
     # deferring the import until a command is actually declared.
-    from reactor_runtime.core.typespec import OptionalSpec, TypeSpec, UploadSpec
+    from reactor_runtime.core.typespec import ConstrainedSpec, OptionalSpec, TypeSpec, UploadSpec
 
     def is_upload(spec: TypeSpec) -> bool:
-        resolved = spec.inner if isinstance(spec, OptionalSpec) else spec
-        return isinstance(resolved, UploadSpec)
+        while isinstance(spec, (OptionalSpec, ConstrainedSpec)):
+            spec = spec.inner
+        return isinstance(spec, UploadSpec)
 
     fields = inherited_record(cls, "__command_fields__")
     inherits = bool(fields)
@@ -123,7 +124,7 @@ def _build_command(cls: type[Command]) -> None:
         return
 
     try:
-        hints = get_type_hints(cls)
+        hints = get_type_hints(cls, include_extras=True)
     except Exception:
         hints = {}
 

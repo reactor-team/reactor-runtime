@@ -20,15 +20,21 @@ import enum
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from types import UnionType
-from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
+from reactor_runtime.core.fields import (
+    NO_DEFAULT,
+    FieldInfo,
+    check_constraints,
+    merge_constraints,
+)
 from reactor_runtime.core.model import UploadedFile
 
 _NONE_TYPE = type(None)
 
 _SUPPORTED = (
     "int, float, str, bool, Literal[...], T | None, list[T], dict[str, V], Enum, "
-    "dataclass, UploadedFile"
+    "dataclass, UploadedFile, Annotated[T, InputField(...)]"
 )
 
 
@@ -67,6 +73,19 @@ class TypeSpec(ABC):
         """
         if annotation is Any:
             return AnySpec()
+
+        if get_origin(annotation) is Annotated:
+            base, *extras = get_args(annotation)
+            spec = TypeSpec.of(base)
+            infos = [extra for extra in extras if isinstance(extra, FieldInfo)]
+            if len(infos) > 1:
+                raise TypeError(f"{annotation!r} carries more than one InputField")
+            if infos and infos[0].default is not NO_DEFAULT:
+                raise TypeError(
+                    f"{annotation!r}: an InputField inside Annotated cannot set a default; "
+                    "put the default on the field itself"
+                )
+            return ConstrainedSpec(spec, infos[0]) if infos else spec
 
         inner = _unwrap_optional(annotation)
         if inner is not None:
@@ -269,7 +288,12 @@ class DictSpec(TypeSpec):
 
 
 class DataclassSpec(TypeSpec):
-    """A structured object, validated field by field against a dataclass."""
+    """A structured object, validated field by field against a dataclass.
+
+    The fields are the dataclass's ``__init__`` fields. A field annotated
+    ``Annotated[T, InputField(...)]`` is checked against its constraints, and
+    the schema of the field shows them.
+    """
 
     def __init__(self, cls: type, fields: dict[str, TypeSpec], required: tuple[str, ...]) -> None:
         self._cls = cls
@@ -285,12 +309,14 @@ class DataclassSpec(TypeSpec):
     def build(cls, dataclass_type: type) -> DataclassSpec:
         """Resolve a dataclass into a spec over its fields."""
         try:
-            hints = get_type_hints(dataclass_type)
+            hints = get_type_hints(dataclass_type, include_extras=True)
         except Exception:
             hints = {field.name: field.type for field in dataclasses.fields(dataclass_type)}
         fields: dict[str, TypeSpec] = {}
         required: list[str] = []
         for field in dataclasses.fields(dataclass_type):
+            if not field.init:
+                continue
             fields[field.name] = TypeSpec.of(hints.get(field.name, field.type))
             if (
                 field.default is dataclasses.MISSING
@@ -323,6 +349,46 @@ class DataclassSpec(TypeSpec):
         }
         if self._required:
             schema["required"] = list(self._required)
+        return schema
+
+
+class ConstrainedSpec(TypeSpec):
+    """A type with the constraints of an :func:`InputField`, from ``Annotated[T, InputField(...)]``.
+
+    A value must fit the type first, then the constraints. The constraints apply
+    where the annotation is: on ``list[Annotated[float, InputField(ge=0)]]`` each
+    item must be at least 0, and on ``Annotated[list[float], InputField(min_length=7)]``
+    the list must have at least 7 items.
+    """
+
+    def __init__(self, inner: TypeSpec, info: FieldInfo) -> None:
+        self._inner = inner
+        self._info = info
+
+    @property
+    def inner(self) -> TypeSpec:
+        """The type without its constraints."""
+        return self._inner
+
+    @property
+    def info(self) -> FieldInfo:
+        """The constraints."""
+        return self._info
+
+    def check(self, value: Any) -> str | None:  # noqa: D102 — contract on the base
+        reason = self._inner.check(value)
+        if reason is not None:
+            return reason
+        if value is None:
+            return None
+        return check_constraints(value, self._info)
+
+    def coerce(self, value: Any) -> Any:  # noqa: D102 — contract on the base
+        return self._inner.coerce(value)
+
+    def to_json_schema(self) -> dict[str, Any]:  # noqa: D102 — contract on the base
+        schema = self._inner.to_json_schema()
+        merge_constraints(schema, self._info)
         return schema
 
 

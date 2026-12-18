@@ -1,9 +1,14 @@
+from dataclasses import dataclass
+from typing import Any
+
 import pytest
 
 from reactor_runtime.core.fields import (
     NO_DEFAULT,
     FieldInfo,
     InputField,
+    check_constraints,
+    merge_constraints,
     raise_if_default_invalid,
     raise_if_default_not_static,
     validate_field,
@@ -87,3 +92,59 @@ def test_raise_if_default_invalid_checks_own_constraints() -> None:
 def test_raise_if_default_invalid_bypasses_sentinel_and_none() -> None:
     raise_if_default_invalid("Owner", "x", NO_DEFAULT, InputField(le=1))
     raise_if_default_invalid("Owner", "x", None, InputField(le=1))
+
+
+def test_check_constraints_gives_the_reason_without_a_name() -> None:
+    assert check_constraints(5, FieldInfo(le=3)) == "5 > le(3)"
+    assert check_constraints(2, FieldInfo(le=3)) is None
+
+
+def test_merge_constraints_counts_the_items_of_an_array() -> None:
+    schema: dict[str, Any] = {"type": "array", "items": {"type": "number"}}
+    merge_constraints(schema, FieldInfo(min_length=2, max_length=4))
+    assert schema["minItems"] == 2
+    assert schema["maxItems"] == 4
+    assert "minLength" not in schema
+
+
+def test_merge_constraints_counts_the_items_of_a_nullable_array() -> None:
+    schema: dict[str, Any] = {"anyOf": [{"type": "array"}, {"type": "null"}]}
+    merge_constraints(schema, FieldInfo(max_length=4))
+    assert schema["maxItems"] == 4
+
+
+def test_merge_constraints_counts_the_characters_of_a_string() -> None:
+    schema: dict[str, Any] = {"type": "string"}
+    merge_constraints(schema, FieldInfo(min_length=1, max_length=8))
+    assert schema["minLength"] == 1
+    assert schema["maxLength"] == 8
+
+
+@dataclass(frozen=True)
+class _UnitFieldInfo(FieldInfo):
+    unit: str | None = None
+
+    def schema_extras(self) -> dict[str, Any]:
+        return {"x-reactor-unit": self.unit} if self.unit else {}
+
+
+@dataclass(frozen=True)
+class _BadExtrasInfo(FieldInfo):
+    def schema_extras(self) -> dict[str, Any]:
+        return {"unit": "rad"}
+
+
+def test_merge_constraints_adds_the_extras_of_a_subclass() -> None:
+    schema: dict[str, Any] = {"type": "number"}
+    merge_constraints(schema, _UnitFieldInfo(ge=0.0, unit="rad"))
+    assert schema["x-reactor-unit"] == "rad"
+    assert schema["minimum"] == 0.0
+
+
+def test_merge_constraints_refuses_an_extra_outside_the_prefix() -> None:
+    with pytest.raises(ValueError, match="x-reactor-"):
+        merge_constraints({"type": "number"}, _BadExtrasInfo())
+
+
+def test_check_constraints_passes_none() -> None:
+    assert check_constraints(None, FieldInfo(ge=0, min_length=2, choices=["a"])) is None
