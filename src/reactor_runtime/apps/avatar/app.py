@@ -29,7 +29,6 @@ from reactor_runtime.apps.avatar.portrait import PortraitError, decode_portrait
 from reactor_runtime.core.fields import InputField
 from reactor_runtime.core.model import (
     ReactorEvent,
-    SessionEnded,
     SessionStarted,
     StartingInputApplied,
     UploadedFile,
@@ -323,13 +322,16 @@ class ReactorAvatarApp(ReactorApp):
         self._avatar.loop_ready()
 
     async def _dispatch_reactor_event(self, event: ReactorEvent) -> None:
-        if isinstance(event, SessionEnded):
-            await self._avatar.end_session()
         await super()._dispatch_reactor_event(event)
         if isinstance(event, SessionStarted):
             await self._avatar.start_session(event)
         elif isinstance(event, StartingInputApplied):
             self._avatar.starting_input_applied()
+
+    async def _before_session_ended(self) -> None:
+        # The live gate must close before the session disappears. Otherwise
+        # stream() can return synchronously while the last render drains.
+        await self._avatar.end_session()
 
     async def _run_streamed(self) -> None:
         drops = self._gate_drops
