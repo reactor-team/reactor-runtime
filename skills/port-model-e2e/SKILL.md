@@ -160,7 +160,9 @@ comparison; Phase 6 a served model; Phase 7 a table; Phase 8 a page and its addr
 If the target is Reactor Serve, use the Phase 6 workspace with the
 [remote deployment workflow](../port-model-without-gpu/SKILL.md). Keep weights outside the image
 and make `build.run` independent of workspace files. See
-[Deploy & Update](https://docs.reactor.inc/deploy/platform/deploy) for current CLI commands.
+[Deploy & Update](https://docs.reactor.inc/deploy/platform/deploy) for current CLI commands, and
+[Reactor MCP](https://docs.reactor.inc/resources/mcp-server) to read the deployment's state, logs and usage from an
+agent.
 Replay the baseline inputs and a live control in Sandbox using the
 [browser check](references/serving.md#4-reaching-the-served-port-from-a-browser), then end the test
 session and release any capacity allocated for the test.
