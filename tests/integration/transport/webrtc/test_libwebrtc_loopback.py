@@ -1229,10 +1229,9 @@ async def test_a_flush_of_the_audio_silences_it_while_the_video_plays_on() -> No
 async def test_a_clients_silence_reaches_the_model_in_full() -> None:
     """A client's all-zero samples reach the model as samples, in real time.
 
-    The engine hands a received audio track nothing for a 10 ms block whose
-    samples are all zero, so the peer makes up that silence: every sample the
-    client sends between two tones reaches the model. A track the client has
-    not sent on yet gets nothing made up, as a viewer that sends no audio.
+    Every sample the client sends between two tones reaches the model. A
+    track the client has not sent on yet gives the model nothing, as a
+    viewer that sends no audio does.
     """
     rate = 24_000
     size = rate // 100

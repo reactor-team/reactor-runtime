@@ -5340,6 +5340,30 @@ async def test_live_media_reaches_the_model_only_from_the_connection_holding_its
     assert pushed == [holder.id]
 
 
+async def test_unclaimed_live_media_is_logged_once_per_wire_and_track(
+    started_runner: Runner, caplog: pytest.LogCaptureFixture
+) -> None:
+    frame = InputFrame(data=np.zeros((1, 480), dtype=np.int16))
+    started_runner.start_session({})
+    started_runner.connection_opened(FakeConnection(1))
+
+    def logged() -> list[str]:
+        return [
+            r.getMessage() for r in caplog.records if "does not hold the track" in r.getMessage()
+        ]
+
+    with caplog.at_level(logging.INFO):
+        for _ in range(3):
+            started_runner.media_received(ConnId(1), "mic", frame)
+            started_runner.media_received(ConnId(1), "webcam", frame)
+        assert len(logged()) == 2
+
+        # A new wire on the same id is told again.
+        started_runner.connection_opened(FakeConnection(1))
+        started_runner.media_received(ConnId(1), "mic", frame)
+        assert len(logged()) == 3
+
+
 class TransportSystemConnection(FakeConnection):
     """A connection a transport opens for the session itself, on a minted id."""
 
