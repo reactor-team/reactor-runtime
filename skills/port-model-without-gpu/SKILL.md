@@ -110,6 +110,11 @@ curl -sS -H @<(auth) "$S/accounts/$ACCOUNT_ID/accelerators" | jq -c '.accelerato
   Finish the account's Serve setup, or ask Reactor support to set it.
 - **No allocation of that GPU type in a region.** `GET /accounts/{id}/accelerators` lists the account's
   grants per region; `reactor gpu list` and `reactor region list` list the GPU types and regions the platform offers. `held` counts GPUs your running environments hold, including one you are about to replace.
+  An agent connected to [Reactor MCP](https://docs.reactor.inc/resources/mcp-server) reads the same GPU capacity
+  there.
+- **A deploy or session refused with 402, 403, 409 or 429** is a missing grant, quota or balance on the account, not
+  a bug in the port: do not change code or retry in a loop. https://www.reactor.inc/agents/serve/access lists each
+  refusal's response and what unblocks it.
 
 **Choose the GPU count by whether the model fits.** Add up, in the serving dtype, the main network, the text
 encoder, the VAE, and the caches a rollout grows (KV cache, feature caches). Start with the fewest GPUs that hold that

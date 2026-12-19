@@ -26,6 +26,10 @@ reactor logs <env> --since 30m --raw \
 
 Add `--instance <id>` (from `reactor environment instances`) to read one instance.
 
+An agent connected to [Reactor MCP](https://docs.reactor.inc/resources/mcp-server) reads the same environment
+status, instances and logs from the account; the CLI and Reactor MCP read the same state. A write through it, such as
+scaling to 0, takes a second call with `confirm: true`.
+
 ## The rules
 
 1. **Locate with the instance table, explain with the serve log.** The PHASE says where the instance stopped (the
