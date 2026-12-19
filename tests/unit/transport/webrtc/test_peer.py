@@ -2505,6 +2505,148 @@ async def test_a_channel_opening_after_the_wire_is_lost_does_not_connect() -> No
     assert fired == []
 
 
+# ── Failures before the peer connection ever connects ────────────────────────
+
+_EARLY_FAILURES = [rw.PeerConnectionState.Failed, rw.PeerConnectionState.Disconnected]
+
+
+def _watched_peer(negotiation_timeout: float = 30.0) -> tuple[WebRTCPeer, list[str]]:
+    """A peer with a running loop whose connected and disconnect callbacks log in order."""
+    peer = WebRTCPeer()
+    peer._loop = asyncio.get_running_loop()
+    peer._config = WebRtcConfig(negotiation_timeout=negotiation_timeout)
+    events: list[str] = []
+    peer.on_connected(lambda: events.append("connected"))
+    peer.on_disconnect(lambda: events.append("disconnect"))
+    return peer, events
+
+
+@pytest.mark.parametrize("state", _EARLY_FAILURES)
+async def test_a_failure_before_connecting_is_left_to_the_negotiation_deadline(
+    state: rw.PeerConnectionState, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An ICMP unreachable fails the only pair at once; a later pair can still connect."""
+    peer, events = _watched_peer()
+
+    with caplog.at_level(logging.INFO, logger=peer_module.__name__):
+        peer._on_connection_state_change(state)
+        await _settle()
+
+    assert events == []
+    assert not peer._stop_event.is_set()
+    assert any(
+        r.levelno == logging.INFO and "before it connected" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+async def test_a_peer_that_recovers_from_an_early_failure_connects_and_stays_up() -> None:
+    """The sequence libwebrtc reports when a dead pair fails before a live one connects."""
+    peer, events = _watched_peer()
+
+    peer._on_connection_state_change(rw.PeerConnectionState.Connecting)
+    peer._on_connection_state_change(rw.PeerConnectionState.Failed)
+    await _settle()
+    peer._on_connection_state_change(rw.PeerConnectionState.Connecting)
+    _open_wire(peer)
+    await _settle()
+
+    assert events == ["connected"]
+    assert not peer._stop_event.is_set()
+
+
+@pytest.mark.parametrize("deadline", [0.0, -1.0])
+@pytest.mark.parametrize("state", _EARLY_FAILURES)
+async def test_without_a_negotiation_deadline_an_early_failure_ends_the_wire_at_once(
+    state: rw.PeerConnectionState, deadline: float
+) -> None:
+    """Nothing else would ever close the connection, so it is lost as soon as it fails."""
+    peer, events = _watched_peer(negotiation_timeout=deadline)
+
+    peer._on_connection_state_change(state)
+    await _settle()
+
+    assert events == ["disconnect"]
+
+
+async def test_closed_before_connecting_ends_the_wire_at_once() -> None:
+    """Closed means the connection itself was shut, which nothing recovers from."""
+    peer, events = _watched_peer()
+
+    peer._on_connection_state_change(rw.PeerConnectionState.Closed)
+    await _settle()
+
+    assert events == ["disconnect"]
+
+
+async def test_closed_after_an_early_failure_ends_the_wire_at_once() -> None:
+    peer, events = _watched_peer()
+
+    peer._on_connection_state_change(rw.PeerConnectionState.Failed)
+    await _settle()
+    peer._on_connection_state_change(rw.PeerConnectionState.Closed)
+    await _settle()
+
+    assert events == ["disconnect"]
+
+
+@pytest.mark.parametrize("state", _EARLY_FAILURES)
+async def test_a_failure_after_connecting_ends_the_wire_at_once(
+    state: rw.PeerConnectionState,
+) -> None:
+    """A wire that was up and went down is lost now, as before."""
+    peer, events = _watched_peer()
+    _open_wire(peer)
+    await _settle()
+
+    peer._on_connection_state_change(state)
+    await _settle()
+
+    assert events == ["connected", "disconnect"]
+
+
+async def test_a_peer_connection_that_connected_before_its_channels_opened_is_lost_at_once() -> (
+    None
+):
+    """Only ICE that never connected is left to the deadline, not channels slow to open."""
+    peer, events = _watched_peer()
+
+    peer._on_connection_state_change(rw.PeerConnectionState.Connected)
+    peer._on_connection_state_change(rw.PeerConnectionState.Failed)
+    await _settle()
+
+    assert events == ["disconnect"]
+
+
+async def test_a_failure_after_recovering_ends_the_wire_at_once() -> None:
+    peer, events = _watched_peer()
+
+    peer._on_connection_state_change(rw.PeerConnectionState.Failed)
+    await _settle()
+    _open_wire(peer)
+    await _settle()
+    peer._on_connection_state_change(rw.PeerConnectionState.Failed)
+    await _settle()
+
+    assert events == ["connected", "disconnect"]
+
+
+async def test_an_early_failure_reported_from_a_libwebrtc_thread_waits() -> None:
+    """libwebrtc calls the observer on its own thread, never on the loop."""
+    peer, events = _watched_peer()
+
+    for target, args in (
+        (peer._on_connection_state_change, (rw.PeerConnectionState.Failed,)),
+        (_open_wire, (peer,)),
+    ):
+        thread = threading.Thread(target=target, args=args)
+        thread.start()
+        thread.join()
+        await _settle()
+
+    assert events == ["connected"]
+
+
 # ── Frames that arrive before the wire is open ───────────────────────────────
 
 
