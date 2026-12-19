@@ -4960,6 +4960,7 @@ async def test_runtime_stats_count_the_input_frames_a_full_buffer_drops(
     try:
         runner._runtime_stats_interval = 0.01
         runner.start_session({})
+        _hold_track(runner, FakeConnection(1002), "mic")
         ten_ms = InputFrame(data=np.zeros((1, 480), dtype=np.int16))
         # The default bound holds 128 frames; nothing reads them.
         for _ in range(130):
@@ -5294,13 +5295,73 @@ async def test_inbound_media_is_pushed_for_the_live_session(
     frame = InputFrame(data=np.zeros((1, 480), dtype=np.int16))
 
     started_runner.start_session({})
+    _hold_track(started_runner, FakeConnection(1), "mic")
     started_runner.media_received(ConnId(1), "mic", frame)
     started_runner.stop_session()
     await _until_ready(started_runner)
     started_runner.start_session({})
+    _hold_track(started_runner, FakeConnection(1), "mic")
     started_runner.media_received(ConnId(1), "mic", frame)
 
     assert pushed == [1, 2]
+
+
+def _hold_track(runner: Runner, conn: FakeConnection, track: str) -> None:
+    """Open *conn* on *runner* and give it the claim on input *track*."""
+    runner.connection_opened(conn)
+    runner.publish_requested(conn.id, track, "ctrl_hold")
+
+
+async def test_live_media_reaches_the_model_only_from_the_connection_holding_its_track(
+    started_runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert started_runner._bridge is not None
+    pushed: list[ConnId | None] = []
+
+    def push(track: str, frame: InputFrame, source: ConnId | None = None, session: int = 0) -> int:
+        pushed.append(source)
+        return 0
+
+    monkeypatch.setattr(started_runner._bridge, "push_media", push)
+    frame = InputFrame(data=np.zeros((1, 480), dtype=np.int16))
+    started_runner.start_session({})
+    holder, other = FakeConnection(1), FakeConnection(2)
+    started_runner.connection_opened(other)
+
+    # Before any claim, then from the holder, then from another connection,
+    # then from the holder after it released the track.
+    started_runner.media_received(holder.id, "mic", frame)
+    _hold_track(started_runner, holder, "mic")
+    started_runner.media_received(holder.id, "mic", frame)
+    started_runner.media_received(other.id, "mic", frame)
+    started_runner.unpublish_track(holder.id, "mic")
+    started_runner.media_received(holder.id, "mic", frame)
+
+    assert pushed == [holder.id]
+
+
+async def test_unclaimed_live_media_is_logged_once_per_wire_and_track(
+    started_runner: Runner, caplog: pytest.LogCaptureFixture
+) -> None:
+    frame = InputFrame(data=np.zeros((1, 480), dtype=np.int16))
+    started_runner.start_session({})
+    started_runner.connection_opened(FakeConnection(1))
+
+    def logged() -> list[str]:
+        return [
+            r.getMessage() for r in caplog.records if "does not hold the track" in r.getMessage()
+        ]
+
+    with caplog.at_level(logging.INFO):
+        for _ in range(3):
+            started_runner.media_received(ConnId(1), "mic", frame)
+            started_runner.media_received(ConnId(1), "webcam", frame)
+        assert len(logged()) == 2
+
+        # A new wire on the same id is told again.
+        started_runner.connection_opened(FakeConnection(1))
+        started_runner.media_received(ConnId(1), "mic", frame)
+        assert len(logged()) == 3
 
 
 class TransportSystemConnection(FakeConnection):
