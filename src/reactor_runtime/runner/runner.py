@@ -380,6 +380,9 @@ class Runner(ServiceComponent, ConnectionSink):
         # Each registered connection's current wire, numbered as it registers,
         # so a push that arrived on a wire since closed or replaced is told apart.
         self._wires: dict[ConnId, int] = {}
+        # The (connection, track) pairs whose live frames were dropped for want
+        # of the track's claim, so each is logged once per wire.
+        self._unclaimed_media: set[tuple[ConnId, str]] = set()
         self._wire_numbers = itertools.count(1)
         # The streams clients push on the data channel, in any session.
         self._pushed_streams = PushedStreams(
@@ -677,6 +680,7 @@ class Runner(ServiceComponent, ConnectionSink):
         # A new handle on a known id is a new wire: its streams start over.
         self._steps.connection_closed(conn.id)
         self._pushed_streams.end_from(conn.id)
+        self._forget_unclaimed_media(conn.id)
         self._wires[conn.id] = next(self._wire_numbers)
         self._connections.register(conn)
         if self._media_depth is not None:
@@ -688,6 +692,7 @@ class Runner(ServiceComponent, ConnectionSink):
     def connection_closed(self, conn_id: ConnId) -> None:
         """Drop a previously opened connection that has gone away, ending the streams it pushed."""
         self._wires.pop(conn_id, None)
+        self._forget_unclaimed_media(conn_id)
         self._pushed_streams.end_from(conn_id)
         self._connections.drop(conn_id)
         self._client_stats.forget(conn_id)
@@ -805,8 +810,19 @@ class Runner(ServiceComponent, ConnectionSink):
         A stepped session drops the frames of a live input track: its steps
         read only the frames their requests carry, so each step is a function
         of its request.
+
+        A live input track takes frames only from the connection that holds
+        its claim (``publish_requested``, ``claim_input_track``); every other
+        connection's frames are dropped. A transport can deliver frames the
+        model must not read as the holder's: a client that streams on a track
+        it never claimed, or the silence a WebRTC receiver still plays out
+        after its client released the track. The first frame dropped from a
+        connection on a track is logged.
         """
         if self._session_start.generation is Generation.STEPPED:
+            return
+        if self._connections.publisher(track) != conn_id:
+            self._note_unclaimed_media(conn_id, track)
             return
         if self._bridge is not None:
             dropped = self._bridge.push_media(
@@ -814,6 +830,22 @@ class Runner(ServiceComponent, ConnectionSink):
             )
             if track in self._input_kinds:
                 self._model_input.received(track, dropped)
+
+    def _note_unclaimed_media(self, conn_id: ConnId, track: str) -> None:
+        """Log, once per wire and track, that a connection's live frames are dropped."""
+        if (conn_id, track) in self._unclaimed_media:
+            return
+        self._unclaimed_media.add((conn_id, track))
+        logger.info(
+            "dropping live frames from a connection that does not hold the track",
+            conn_id=conn_id,
+            track=track,
+            holder=self._connections.publisher(track),
+        )
+
+    def _forget_unclaimed_media(self, conn_id: ConnId) -> None:
+        """Let the next unclaimed frame of *conn_id*'s new wire be logged again."""
+        self._unclaimed_media = {key for key in self._unclaimed_media if key[0] != conn_id}
 
     def _write_stream_frames(
         self, conn_id: ConnId, frames: Mapping[str, Sequence[InputFrame]]

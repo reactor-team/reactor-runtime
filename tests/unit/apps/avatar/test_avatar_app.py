@@ -383,6 +383,32 @@ async def test_only_the_starting_input_sets_the_portrait() -> None:
         await harness.stop()
 
 
+async def test_session_end_stops_streaming_before_draining_the_last_render() -> None:
+    from reactor_runtime.core.model import SessionStarted
+
+    harness = Harness(Face())
+    release = threading.Event()
+    harness.app.hold = release
+    try:
+        await harness.start()
+        await harness.until(harness.app.rendering.is_set)
+        assert harness.app._live.is_set()
+
+        # Stop with the client connected so session end must close the gate.
+        harness.end_session()
+        await harness.until(lambda: harness.app._avatar.session is None)
+        assert not harness.app._live.is_set()
+
+        harness.post(SessionStarted("next", stepped=False, starting_input=False))
+        harness.connect()
+        release.set()
+        await harness.until(lambda: any(chunk.session == 2 for chunk in harness.chunks))
+    finally:
+        # Cancel the loop before unblocking a failed check to avoid a busy spin.
+        await harness.stop()
+        release.set()
+
+
 async def test_a_new_session_starts_over_with_its_portrait_and_call_count(
     face: Harness[Face],
 ) -> None:
