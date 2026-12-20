@@ -433,7 +433,7 @@ class ReactorApp(ReactorCore):
                     # One record per change of reason, not one per turn.
                     reason = f"{type(refused).__name__}: {refused}"
                     if reason != self._last_refusal:
-                        logger.debug(
+                        logger.info(
                             "step refused",
                             reason=str(refused),
                             kind=type(refused).__name__,
@@ -625,7 +625,7 @@ class ReactorApp(ReactorCore):
 
     def _send_step_refusal(self, refusal: StepRefusal) -> None:
         """Hand a refusal to the bound sink, if one is bound."""
-        logger.debug("requested step refused", reason=refusal.reason, kind=refusal.kind)
+        logger.info("requested step refused", reason=refusal.reason, kind=refusal.kind)
         if self._out_step_refusal is not None:
             self._out_step_refusal(refusal)
 

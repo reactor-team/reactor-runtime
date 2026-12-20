@@ -204,6 +204,54 @@ async def test_the_default_generate_names_the_class_and_the_two_ways_out() -> No
 # -- process_input -------------------------------------------------------------
 
 
+async def test_a_streamed_refusal_logs_its_reason_once_per_change(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class ChangingRefusal(Recording):
+        reason = "paused"
+
+        async def process_input(self) -> None:
+            raise ApplicationError(self.reason)
+
+        def generate(self, input: None) -> Frame:
+            return _frame()
+
+    app = ChangingRefusal()
+    _ready(app)
+    await _go_live(app)
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.interface.app.reactor_app"):
+        task = await _run_for(app, seconds=0.07)
+        app.reason = "waiting"
+        await asyncio.sleep(0.07)
+    await _stop(task)
+
+    records = [record for record in caplog.records if record.message == "step refused"]
+    assert [record.levelno for record in records] == [logging.INFO, logging.INFO]
+    assert [
+        getattr(record, "reactor_fields")[  # noqa: B009 — dynamic LogRecord fields
+            "reason"
+        ]
+        for record in records
+    ] == ["paused", "waiting"]
+
+
+async def test_a_requested_refusal_logs_its_reason_at_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from reactor_runtime.core.values import ConnId, StepRefusal
+
+    app = OnlyGenerate()
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.interface.app.reactor_app"):
+        app._send_step_refusal(StepRefusal(ConnId(1), "r1", 1, "not now"))
+
+    record = next(record for record in caplog.records if record.message == "requested step refused")
+    assert record.levelno == logging.INFO
+    assert (
+        getattr(record, "reactor_fields")["reason"]  # noqa: B009 — dynamic LogRecord fields
+        == "not now"
+    )
+
+
 async def test_process_input_reads_the_state_and_the_media_holder_off_self() -> None:
     seen: list[tuple[Any, Any]] = []
 
