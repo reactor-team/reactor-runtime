@@ -3,6 +3,7 @@ import math
 from typing import Any
 
 import pytest
+from google.protobuf.struct_pb2 import Struct
 
 from reactor_runtime.protocol.common import dict_to_struct, struct_to_dict
 
@@ -27,14 +28,19 @@ def test_signed_zero_becomes_the_positive_integer_zero() -> None:
     assert math.copysign(1, float(result)) == 1
 
 
-@pytest.mark.parametrize("value", [math.inf, -math.inf, math.nan, float(2**53 + 2)])
-def test_other_float_numbers_stay_floats(value: float) -> None:
+def test_other_float_numbers_stay_floats() -> None:
+    value = float(2**53 + 2)
     result = _round_trip({"value": value})["value"]
     assert isinstance(result, float)
-    if math.isnan(value):
-        assert math.isnan(result)
-    else:
-        assert result == value
+    assert result == value
+
+
+@pytest.mark.parametrize("number", [math.inf, -math.inf, math.nan])
+def test_non_finite_numbers_raise(number: float) -> None:
+    struct = Struct()
+    struct.fields["value"].number_value = number
+    with pytest.raises(ValueError, match=r"Infinity|NaN"):
+        struct_to_dict(struct)
 
 
 def test_string_keys_pass_through_unchanged() -> None:

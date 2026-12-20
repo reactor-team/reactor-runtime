@@ -8,7 +8,6 @@ and connections never surface here.
 
 from __future__ import annotations
 
-import asyncio
 import os
 from collections.abc import AsyncGenerator, Callable, Iterator
 from typing import Annotated, Any, BinaryIO
@@ -619,11 +618,6 @@ async def _stream_events(runner: Runner, since: int | None) -> AsyncGenerator[st
     journal bounds its memory and may drop events for a consumer that falls
     behind, so the numbers are not necessarily contiguous: a jump is how a
     consumer learns it missed events and should reconcile from ``GET /session``.
-    Server shutdown closes this unbounded stream quietly; the subscription's
-    iterator still performs its deregistration when its consumer closes.
     """
-    try:
-        async for seq, event in runner.events.subscribe(since):
-            yield format_sse(seq, event)
-    except asyncio.CancelledError:
-        return
+    async for seq, event in runner.events.subscribe(since):
+        yield format_sse(seq, event)
