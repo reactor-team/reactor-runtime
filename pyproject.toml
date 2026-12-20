@@ -37,7 +37,7 @@ classifiers = [
 ]
 dependencies = [
     "av>=18.0.0",
-    "fastapi>=0.139.0",
+    "fastapi>=0.136.0",
     "numpy>=2.1",
     # The runtime does not use OpenTelemetry directly. FastAPI 0.142.0 and
     # later require opentelemetry-api for their built-in telemetry, and the
