@@ -817,7 +817,8 @@ class Recorder:
             videos = bundle.get_tracks_by_kind(TrackKind.VIDEO)
             if not videos:
                 logger.warning(
-                    "recorder disabled: the model emits no output tracks to record", tracks=[]
+                    "recorder disabled: recording requires an output video track; none found",
+                    tracks=[],
                 )
                 self._disabled = True
                 return

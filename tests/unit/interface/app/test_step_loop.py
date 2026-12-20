@@ -210,7 +210,12 @@ async def test_a_streamed_refusal_logs_its_reason_once_per_change(
     class ChangingRefusal(Recording):
         reason = "paused"
 
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = {"paused": 0, "waiting": 0}
+
         async def process_input(self) -> None:
+            self.calls[self.reason] += 1
             raise ApplicationError(self.reason)
 
         def generate(self, input: None) -> Frame:
@@ -220,19 +225,28 @@ async def test_a_streamed_refusal_logs_its_reason_once_per_change(
     _ready(app)
     await _go_live(app)
     with caplog.at_level(logging.INFO, logger="reactor_runtime.interface.app.reactor_app"):
-        task = await _run_for(app, seconds=0.07)
+        task = asyncio.create_task(app.run())
+
+        async def wait_for_calls(reason: str) -> None:
+            async with asyncio.timeout(2):
+                while app.calls[reason] < 3:  # noqa: ASYNC110 — reason changes only between polls
+                    await asyncio.sleep(0.01)
+
+        await wait_for_calls("paused")
         app.reason = "waiting"
-        await asyncio.sleep(0.07)
+        await wait_for_calls("waiting")
     await _stop(task)
 
     records = [record for record in caplog.records if record.message == "step refused"]
     assert [record.levelno for record in records] == [logging.INFO, logging.INFO]
+    assert len(records) == 2
     assert [
         getattr(record, "reactor_fields")[  # noqa: B009 — dynamic LogRecord fields
             "reason"
         ]
         for record in records
     ] == ["paused", "waiting"]
+    assert all(calls >= 3 for calls in app.calls.values())
 
 
 async def test_a_requested_refusal_logs_its_reason_at_info(
