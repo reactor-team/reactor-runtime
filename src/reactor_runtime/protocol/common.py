@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from google.protobuf import json_format
-from google.protobuf.struct_pb2 import Struct, Value
+from google.protobuf.struct_pb2 import Struct
 
 from reactor_wire.v1 import model_pb2
 
@@ -18,30 +18,9 @@ def struct_to_dict(value: Struct) -> dict[str, Any]:
 
     Finite integral numbers with an absolute value of at most ``2**53`` become
     ints, including nested numbers and negative zero, which becomes ``0``.
-    Other floats stay floats.
+    Other finite floats stay floats. A Struct containing Inf or NaN raises ValueError.
     """
-    try:
-        return _restore_json_numbers(json_format.MessageToDict(value))
-    except ValueError:
-        # ProtoJSON cannot represent Inf or NaN in a Value; Python callers
-        # receive them, as they do the other unchanged numeric values.
-        return {key: _struct_value_to_python(item) for key, item in value.fields.items()}
-
-
-def _struct_value_to_python(value: Value) -> Any:
-    """Convert one protobuf Value while retaining non-finite float values."""
-    kind = value.WhichOneof("kind")
-    if kind == "string_value":
-        return value.string_value
-    if kind == "number_value":
-        return _restore_json_numbers(value.number_value)
-    if kind == "bool_value":
-        return value.bool_value
-    if kind == "struct_value":
-        return struct_to_dict(value.struct_value)
-    if kind == "list_value":
-        return [_struct_value_to_python(item) for item in value.list_value.values]
-    return None
+    return _restore_json_numbers(json_format.MessageToDict(value))
 
 
 def _restore_json_numbers(value: Any) -> Any:

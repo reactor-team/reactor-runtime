@@ -268,13 +268,17 @@ def test_recorder_names_resolved_tracks_and_explicitly_records_none(
             == ["main_video", "main_audio"]
         )
 
-        recorder._resolve_tracks(MediaBundle(tracks={}))
-        record = caplog.records[-1]
-        assert record.message == "recorder disabled: the model emits no output tracks to record"
-        assert (
-            getattr(record, "reactor_fields")["tracks"]  # noqa: B009 — dynamic LogRecord fields
-            == []
-        )
+        for bundle in (MediaBundle(tracks={}), _audio_bundle()):
+            recorder._resolve_tracks(bundle)
+            record = caplog.records[-1]
+            assert (
+                record.message
+                == "recorder disabled: recording requires an output video track; none found"
+            )
+            assert (
+                getattr(record, "reactor_fields")["tracks"]  # noqa: B009 — dynamic LogRecord fields
+                == []
+            )
 
 
 def test_request_clip_rejects_a_non_positive_duration(tmp_path: Path) -> None:
@@ -417,6 +421,11 @@ def _av_bundle(width: int, height: int) -> MediaBundle:
             "main_audio": TrackData(info=audio, data=samples),
         }
     )
+
+
+def _audio_bundle() -> MediaBundle:
+    bundle = _av_bundle(64, 64)
+    return MediaBundle(tracks={"main_audio": bundle.tracks["main_audio"]})
 
 
 def _batched_bundle(n_frames: int, fps: float = float(RECORDING_FPS)) -> MediaBundle:
