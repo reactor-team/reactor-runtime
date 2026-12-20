@@ -8,6 +8,11 @@ from packaging.utils import canonicalize_name
 import reactor_runtime
 
 
+def test_fastapi_floor_admits_model_serving_stacks() -> None:
+    assert _admits("fastapi", "0.136.0")
+    assert not _admits("fastapi", "0.135.2")
+
+
 def test_version_is_exposed() -> None:
     assert reactor_runtime.__version__
 

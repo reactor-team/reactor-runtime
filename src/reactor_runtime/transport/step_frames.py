@@ -953,9 +953,7 @@ class StepFrameGate:
                             outcome.reason,
                         )
                     else:
-                        logger.debug(
-                            "step request refused at %s: %s", outcome.entry, outcome.reason
-                        )
+                        logger.info("step request refused at %s: %s", outcome.entry, outcome.reason)
                     self._reply(_refusal(version, message.request_id, outcome))
                     continue
                 self._deliver_step(DecodedStep(payload=payload, pictures=outcome), version)

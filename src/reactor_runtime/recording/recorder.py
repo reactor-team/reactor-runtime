@@ -401,7 +401,9 @@ class Recorder:
         freshly minted id so sequential recordings never share a directory.
         Opens the recording directory and starts the feed and watch workers;
         frames arrive through :meth:`on_chunk`, fed by the runner's media
-        fan-out. A no-op when recording is disabled or already running.
+        fan-out. The start log lists explicitly selected tracks; tracks chosen
+        automatically are logged when the first output resolves them. A no-op
+        when recording is disabled or already running.
 
         Args:
             session_id: The id this recording is stored and addressed under.
@@ -453,6 +455,14 @@ class Recorder:
             recording_id=self._session_id,
             session_id=session_id,
             dir=str(self._session_dir),
+            tracks=list(
+                dict.fromkeys(
+                    track
+                    for track in (self._config.video_track, self._config.audio_track)
+                    if track is not None
+                )
+            )
+            or "chosen from the model's first output",
         )
 
     def stop(self) -> None:
@@ -801,12 +811,14 @@ class Recorder:
         )
 
     def _resolve_tracks(self, bundle: MediaBundle) -> None:
-        """Pick the video and audio tracks to record from *bundle*."""
+        """Pick the output tracks to record from the first emitted *bundle*."""
         video_name = self._config.video_track
         if video_name is None or bundle.get_track(video_name) is None:
             videos = bundle.get_tracks_by_kind(TrackKind.VIDEO)
             if not videos:
-                logger.warning("recording enabled but the model emits no video; disabling recorder")
+                logger.warning(
+                    "recorder disabled: the model emits no output tracks to record", tracks=[]
+                )
                 self._disabled = True
                 return
             video_name = videos[0].info.name
@@ -822,6 +834,8 @@ class Recorder:
         self._has_audio = audio_name is not None and audio_td is not None
         if self._has_audio and audio_td is not None and audio_td.info.rate > 0:
             self._audio_sample_rate = int(audio_td.info.rate)
+        tracks = [video_name, *([audio_name] if self._has_audio else [])]
+        logger.info("recorder recording output tracks", tracks=tracks)
 
     def _feed_loop(self) -> None:
         """Drain the feed queue into the encoder, disabling on encoder failure.

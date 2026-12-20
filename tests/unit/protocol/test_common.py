@@ -11,6 +11,32 @@ def _round_trip(payload: dict[Any, Any]) -> dict[str, Any]:
     return struct_to_dict(dict_to_struct(payload))
 
 
+def test_integral_json_numbers_become_ints() -> None:
+    result = _round_trip({"zero": 0.0, "three": 3.0, "nested": [{"step": -2.0, "ratio": 1.5}]})
+    assert result == {"zero": 0, "three": 3, "nested": [{"step": -2, "ratio": 1.5}]}
+    assert isinstance(result["zero"], int)
+    assert isinstance(result["three"], int)
+    assert isinstance(result["nested"][0]["step"], int)
+    assert isinstance(result["nested"][0]["ratio"], float)
+
+
+def test_signed_zero_becomes_the_positive_integer_zero() -> None:
+    result = _round_trip({"negative_zero": -0.0})["negative_zero"]
+    assert result == 0
+    assert isinstance(result, int)
+    assert math.copysign(1, float(result)) == 1
+
+
+@pytest.mark.parametrize("value", [math.inf, -math.inf, math.nan, float(2**53 + 2)])
+def test_other_float_numbers_stay_floats(value: float) -> None:
+    result = _round_trip({"value": value})["value"]
+    assert isinstance(result, float)
+    if math.isnan(value):
+        assert math.isnan(result)
+    else:
+        assert result == value
+
+
 def test_string_keys_pass_through_unchanged() -> None:
     payload = {"prompt": "hi", "strength": 0.5, "nested": {"a": [1, 2]}}
     assert _round_trip(payload) == payload
