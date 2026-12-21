@@ -2647,6 +2647,35 @@ async def test_an_early_failure_reported_from_a_libwebrtc_thread_waits() -> None
     assert events == ["connected"]
 
 
+@pytest.mark.parametrize("state", _EARLY_FAILURES)
+async def test_an_early_failure_after_the_peer_stopped_is_ignored(
+    state: rw.PeerConnectionState, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A reconnect or the deadline stopped the peer while libwebrtc's callback was in flight."""
+    peer, events = _watched_peer()
+    peer._stop_event.set()
+
+    with caplog.at_level(logging.DEBUG, logger=peer_module.__name__):
+        peer._on_connection_state_change(state)
+        await _settle()
+
+    assert events == []
+    assert not any("waiting for another candidate pair" in r.getMessage() for r in caplog.records)
+    assert not any("connection state changed" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_connected_state_after_the_peer_stopped_does_not_connect_it() -> None:
+    peer, events = _watched_peer()
+    peer._stop_event.set()
+
+    _open_wire(peer)
+    await _settle()
+
+    assert events == []
+    assert not peer._peer_connected
+    assert not peer._ever_connected
+
+
 # ── Frames that arrive before the wire is open ───────────────────────────────
 
 

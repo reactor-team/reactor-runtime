@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
@@ -1258,6 +1259,10 @@ async def _close_every_connection(acceptor: WebRTCAcceptor) -> None:
         await conn.close()
     for _, task in list(acceptor._deadlines.values()):
         task.cancel()
+    for task in list(acceptor._negotiating.values()):
+        task.cancel()
+    if acceptor._retiring:
+        await asyncio.wait(set(acceptor._retiring))
 
 
 async def test_a_connection_that_fails_before_connecting_and_recovers_opens(
@@ -1267,23 +1272,25 @@ async def test_a_connection_that_fails_before_connecting_and_recovers_opens(
     sink = FakeSink()
     peers: list[WebRTCPeer] = []
     acceptor = _real_peer_acceptor(sink, peers, negotiation_timeout=5.0)
-    await _negotiate(acceptor, ConnId(7), SdpOffer("offer"), out_av_tracks)
-    (peer,) = peers
+    try:
+        await _negotiate(acceptor, ConnId(7), SdpOffer("offer"), out_av_tracks)
+        (peer,) = peers
 
-    peer._on_connection_state_change(rw.PeerConnectionState.Connecting)
-    peer._on_connection_state_change(rw.PeerConnectionState.Failed)
-    await _settle()
-    assert ConnId(7) in acceptor._conns
-    assert sink.closed == []
+        peer._on_connection_state_change(rw.PeerConnectionState.Connecting)
+        peer._on_connection_state_change(rw.PeerConnectionState.Failed)
+        await _settle()
+        assert ConnId(7) in acceptor._conns
+        assert sink.closed == []
 
-    _connect(peer)
-    await _settle()
+        _connect(peer)
+        await _settle()
 
-    assert sink.opened == [ConnId(7)]
-    assert sink.closed == []
-    assert ConnId(7) in acceptor._live
-    assert ConnId(7) not in acceptor._deadlines
-    await _close_every_connection(acceptor)
+        assert sink.opened == [ConnId(7)]
+        assert sink.closed == []
+        assert ConnId(7) in acceptor._live
+        assert ConnId(7) not in acceptor._deadlines
+    finally:
+        await _close_every_connection(acceptor)
 
 
 async def test_a_reconnect_that_fails_before_connecting_and_recovers_opens(
@@ -1293,23 +1300,25 @@ async def test_a_reconnect_that_fails_before_connecting_and_recovers_opens(
     sink = FakeSink()
     peers: list[WebRTCPeer] = []
     acceptor = _real_peer_acceptor(sink, peers, negotiation_timeout=5.0)
-    await _negotiate(acceptor, ConnId(7), SdpOffer("offer"), out_av_tracks)
-    _connect(peers[0])
-    await _settle()
-    assert sink.opened == [ConnId(7)]
+    try:
+        await _negotiate(acceptor, ConnId(7), SdpOffer("offer"), out_av_tracks)
+        _connect(peers[0])
+        await _settle()
+        assert sink.opened == [ConnId(7)]
 
-    await _negotiate(acceptor, ConnId(7), SdpOffer("re-offer"), out_av_tracks)
-    old, new = peers
-    assert old._stop_event.is_set()
-    new._on_connection_state_change(rw.PeerConnectionState.Failed)
-    await _settle()
-    assert acceptor._conns[ConnId(7)]._peer is new
-    _connect(new)
-    await _settle()
+        await _negotiate(acceptor, ConnId(7), SdpOffer("re-offer"), out_av_tracks)
+        old, new = peers
+        assert old._stop_event.is_set()
+        new._on_connection_state_change(rw.PeerConnectionState.Failed)
+        await _settle()
+        assert acceptor._conns[ConnId(7)]._peer is new
+        _connect(new)
+        await _settle()
 
-    assert sink.opened == [ConnId(7), ConnId(7)]
-    assert ConnId(7) in acceptor._live
-    await _close_every_connection(acceptor)
+        assert sink.opened == [ConnId(7), ConnId(7)]
+        assert ConnId(7) in acceptor._live
+    finally:
+        await _close_every_connection(acceptor)
 
 
 async def test_a_connection_that_fails_before_connecting_and_never_recovers_is_reaped(
@@ -1318,23 +1327,47 @@ async def test_a_connection_that_fails_before_connecting_and_never_recovers_is_r
     """The negotiation deadline frees the slot, as for a connection stuck checking."""
     sink = FakeSink()
     peers: list[WebRTCPeer] = []
-    acceptor = _real_peer_acceptor(sink, peers, negotiation_timeout=0.05)
-    await _negotiate(acceptor, ConnId(7), SdpOffer("offer"), out_av_tracks)
-    (peer,) = peers
+    acceptor = _real_peer_acceptor(sink, peers, negotiation_timeout=0.2)
+    try:
+        acceptor.start_offer(ConnId(7), SdpOffer("offer"), out_av_tracks, ProtocolVersion.V1)
+        # Taken before anything yields, so a slow runner reaping early cannot
+        # leave the entry gone by the time the test reads it.
+        _, deadline = acceptor._deadlines[ConnId(7)]
+        await acceptor._negotiating[ConnId(7)]
+        (peer,) = peers
 
-    peer._on_connection_state_change(rw.PeerConnectionState.Failed)
-    await _settle()
-    assert ConnId(7) in acceptor._conns
+        peer._on_connection_state_change(rw.PeerConnectionState.Failed)
+        await deadline
 
-    _, deadline = acceptor._deadlines[ConnId(7)]
-    await deadline
+        assert ConnId(7) not in acceptor._conns
+        assert peer._stop_event.is_set()
+        assert sink.opened == []
+        assert sink.closed == []
+        # The freed slot admits a fresh connection at the single-slot ceiling.
+        assert await _negotiate(acceptor, ConnId(8), SdpOffer("second"), out_av_tracks) is not None
+    finally:
+        await _close_every_connection(acceptor)
 
-    assert ConnId(7) not in acceptor._conns
-    assert peer._stop_event.is_set()
-    assert sink.opened == []
-    # The freed slot admits a fresh connection at the single-slot ceiling.
-    assert await _negotiate(acceptor, ConnId(8), SdpOffer("second"), out_av_tracks) is not None
-    await _close_every_connection(acceptor)
+
+async def test_a_connection_that_fails_before_connecting_waits_for_the_deadline(
+    out_av_tracks: TrackMap,
+) -> None:
+    """Until the deadline passes, an early failure leaves the connection in place."""
+    sink = FakeSink()
+    peers: list[WebRTCPeer] = []
+    acceptor = _real_peer_acceptor(sink, peers, negotiation_timeout=5.0)
+    try:
+        await _negotiate(acceptor, ConnId(7), SdpOffer("offer"), out_av_tracks)
+        (peer,) = peers
+
+        peer._on_connection_state_change(rw.PeerConnectionState.Failed)
+        await _settle()
+
+        assert ConnId(7) in acceptor._conns
+        assert ConnId(7) in acceptor._deadlines
+        assert not peer._stop_event.is_set()
+    finally:
+        await _close_every_connection(acceptor)
 
 
 async def test_without_a_deadline_a_connection_that_fails_before_connecting_closes_at_once(
@@ -1344,29 +1377,350 @@ async def test_without_a_deadline_a_connection_that_fails_before_connecting_clos
     sink = FakeSink()
     peers: list[WebRTCPeer] = []
     acceptor = _real_peer_acceptor(sink, peers, negotiation_timeout=0.0)
-    await _negotiate(acceptor, ConnId(7), SdpOffer("offer"), out_av_tracks)
-    (peer,) = peers
+    try:
+        await _negotiate(acceptor, ConnId(7), SdpOffer("offer"), out_av_tracks)
+        (peer,) = peers
 
-    peer._on_connection_state_change(rw.PeerConnectionState.Failed)
-    await _settle()
+        peer._on_connection_state_change(rw.PeerConnectionState.Failed)
+        await _settle()
 
-    assert ConnId(7) not in acceptor._conns
-    assert peer._stop_event.is_set()
-    await _close_every_connection(acceptor)
+        assert ConnId(7) not in acceptor._conns
+        assert peer._stop_event.is_set()
+    finally:
+        await _close_every_connection(acceptor)
 
 
 async def test_a_live_connection_that_fails_closes_at_once(out_av_tracks: TrackMap) -> None:
     sink = FakeSink()
     peers: list[WebRTCPeer] = []
     acceptor = _real_peer_acceptor(sink, peers, negotiation_timeout=5.0)
-    await _negotiate(acceptor, ConnId(7), SdpOffer("offer"), out_av_tracks)
-    (peer,) = peers
-    _connect(peer)
-    await _settle()
+    try:
+        await _negotiate(acceptor, ConnId(7), SdpOffer("offer"), out_av_tracks)
+        (peer,) = peers
+        _connect(peer)
+        await _settle()
 
-    peer._on_connection_state_change(rw.PeerConnectionState.Failed)
-    await _settle()
+        peer._on_connection_state_change(rw.PeerConnectionState.Failed)
+        await _settle()
 
-    assert sink.closed == [ConnId(7)]
-    assert ConnId(7) not in acceptor._conns
-    await _close_every_connection(acceptor)
+        assert sink.closed == [ConnId(7)]
+        assert ConnId(7) not in acceptor._conns
+    finally:
+        await _close_every_connection(acceptor)
+
+
+# ── Connections still negotiating when their session ends ────────────────────
+
+
+class _Epoch:
+    """The session number a runner reports, advanced by the test."""
+
+    def __init__(self) -> None:
+        self.current = 1
+
+    def __call__(self) -> int:
+        return self.current
+
+
+class _SlowClosePeer(FakePeer):
+    """A peer whose close waits until the test lets it finish, as a native close can."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+        self.close_started = asyncio.Event()
+
+    async def close(self, *, drain: bool = True) -> None:
+        self.close_started.set()
+        await self.release.wait()
+        await super().close(drain=drain)
+
+
+class _FailingClosePeer(FakePeer):
+    async def close(self, *, drain: bool = True) -> None:
+        raise RuntimeError("the native close failed")
+
+
+def _session_acceptor(
+    sink: FakeSink,
+    peers: list[FakePeer],
+    epoch: _Epoch | None,
+    *,
+    limit: int = 1,
+    make_peer: Callable[[], FakePeer] = FakePeer,
+    built: list[ConnId] | None = None,
+    hold: dict[ConnId, asyncio.Event] | None = None,
+) -> WebRTCAcceptor:
+    """An acceptor that builds a fresh fake peer per offer, under a session number.
+
+    *built* records each connection id as its peer is built, and *hold* blocks
+    the build for an id until its event is set, so a test can catch a
+    negotiation in flight.
+    """
+
+    async def factory(
+        conn_id: ConnId,
+        offer: SdpOffer,
+        tracks: TrackMap,
+        config: WebRtcConfig,
+        version: ProtocolVersion,
+        /,
+    ) -> tuple[FakePeer, SdpAnswer]:
+        if hold is not None and conn_id in hold:
+            await hold[conn_id].wait()
+        if built is not None:
+            built.append(conn_id)
+        # Only the first connection's peer takes *make_peer*: it is the one
+        # left behind by the ended session.
+        peer = make_peer() if not peers else FakePeer()
+        peer.last_config = config
+        peers.append(peer)
+        return peer, SdpAnswer(f"answer-{conn_id}")
+
+    return WebRTCAcceptor(
+        sink=sink,
+        config=WebRtcConfig(ping_timeout=0.0, max_connections=limit, negotiation_timeout=30.0),
+        peer_factory=cast(WebRtcPeerFactory, factory),
+        metrics=WebRtcMetrics(_metrics()),
+        session_epoch=epoch,
+    )
+
+
+def _offer(
+    acceptor: WebRTCAcceptor,
+    conn_id: int,
+    tracks: TrackMap,
+    port_range: tuple[int, int] | None = _PINNED,
+) -> asyncio.Task[None]:
+    acceptor.start_offer(
+        ConnId(conn_id), SdpOffer("offer"), tracks, ProtocolVersion.V1, port_range=port_range
+    )
+    return acceptor._negotiating[ConnId(conn_id)]
+
+
+async def test_a_connection_left_negotiating_frees_its_slot_and_port_for_the_next_session(
+    out_av_tracks: TrackMap,
+) -> None:
+    """The next session's first offer gets the slot and the pinned port at once.
+
+    Held until its 30-second deadline, the answered connection of the ended
+    session would refuse the new offer for the port, or at the ceiling.
+    """
+    sink = FakeSink()
+    peers: list[FakePeer] = []
+    epoch = _Epoch()
+    acceptor = _session_acceptor(sink, peers, epoch, limit=1)
+    try:
+        await _offer(acceptor, 7, out_av_tracks)
+        assert acceptor.take_answer(ConnId(7)) is not None
+        (old,) = peers
+
+        epoch.current = 2
+        await _offer(acceptor, 8, out_av_tracks)
+
+        assert old.closed is True
+        assert old.closed_with_drain is False
+        assert acceptor.take_answer(ConnId(8)) is not None
+        assert set(acceptor._conns) == {ConnId(8)}
+        assert set(acceptor._deadlines) == {ConnId(8)}
+        assert set(acceptor._offered_at) == {ConnId(8)}
+        assert set(acceptor._offer_epochs) == {ConnId(8)}
+        assert {cid for cid, (_, port) in acceptor._pinned_ports.items()} == {ConnId(8)}
+        assert acceptor._retiring == set()
+        # The ended session's connection never opened, so it is not reported.
+        assert sink.opened == []
+        assert sink.closed == []
+    finally:
+        await _close_every_connection(acceptor)
+
+
+async def test_without_a_session_number_a_left_connection_still_holds_its_slot(
+    out_av_tracks: TrackMap,
+) -> None:
+    """An acceptor built without ``session_epoch`` keeps the deadline as the only reaper."""
+    peers: list[FakePeer] = []
+    acceptor = _session_acceptor(FakeSink(), peers, None, limit=1)
+    try:
+        await _offer(acceptor, 7, out_av_tracks, port_range=None)
+        with pytest.raises(TooManyConnectionsError):
+            _offer(acceptor, 8, out_av_tracks, port_range=None)
+        assert peers[0].closed is False
+    finally:
+        await _close_every_connection(acceptor)
+
+
+async def test_offers_within_one_session_leave_each_other_negotiating(
+    out_av_tracks: TrackMap,
+) -> None:
+    peers: list[FakePeer] = []
+    acceptor = _session_acceptor(FakeSink(), peers, _Epoch(), limit=0)
+    try:
+        await _offer(acceptor, 7, out_av_tracks, port_range=None)
+        await _offer(acceptor, 8, out_av_tracks, port_range=None)
+
+        assert [peer.closed for peer in peers] == [False, False]
+        assert set(acceptor._conns) == {ConnId(7), ConnId(8)}
+    finally:
+        await _close_every_connection(acceptor)
+
+
+async def test_a_negotiation_in_flight_when_its_session_ends_is_cancelled(
+    out_av_tracks: TrackMap,
+) -> None:
+    """An offer whose answer was never produced is cancelled, and its claims go with it."""
+    peers: list[FakePeer] = []
+    built: list[ConnId] = []
+    stuck = asyncio.Event()
+    epoch = _Epoch()
+    acceptor = _session_acceptor(
+        FakeSink(), peers, epoch, limit=1, built=built, hold={ConnId(7): stuck}
+    )
+    try:
+        in_flight = _offer(acceptor, 7, out_av_tracks)
+        await asyncio.sleep(0)
+        assert not in_flight.done()
+
+        epoch.current = 2
+        replacement = _offer(acceptor, 8, out_av_tracks)
+        await replacement
+
+        assert in_flight.cancelled()
+        assert built == [ConnId(8)]
+        assert acceptor.take_answer(ConnId(8)) is not None
+        assert set(acceptor._negotiating) == set()
+        assert set(acceptor._conns) == {ConnId(8)}
+        assert set(acceptor._pinned_ports) == {ConnId(8)}
+    finally:
+        await _close_every_connection(acceptor)
+
+
+async def test_the_next_session_builds_its_peer_only_once_the_left_one_has_closed(
+    out_av_tracks: TrackMap,
+) -> None:
+    """The pinned port is bound by the old peer until its close returns."""
+    peers: list[FakePeer] = []
+    built: list[ConnId] = []
+    epoch = _Epoch()
+    acceptor = _session_acceptor(FakeSink(), peers, epoch, make_peer=_SlowClosePeer, built=built)
+    try:
+        await _offer(acceptor, 7, out_av_tracks)
+        old = cast(_SlowClosePeer, peers[0])
+
+        epoch.current = 2
+        waiting = _offer(acceptor, 8, out_av_tracks)
+        await old.close_started.wait()
+        await _settle()
+        assert built == [ConnId(7)]
+        assert not waiting.done()
+
+        old.release.set()
+        await waiting
+
+        assert built == [ConnId(7), ConnId(8)]
+        assert old.closed is True
+        assert acceptor.take_answer(ConnId(8)) is not None
+    finally:
+        cast(_SlowClosePeer, peers[0]).release.set()
+        await _close_every_connection(acceptor)
+
+
+async def test_superseding_a_waiting_offer_does_not_cancel_the_left_connections_close(
+    out_av_tracks: TrackMap,
+) -> None:
+    peers: list[FakePeer] = []
+    epoch = _Epoch()
+    acceptor = _session_acceptor(FakeSink(), peers, epoch, limit=0, make_peer=_SlowClosePeer)
+    try:
+        await _offer(acceptor, 7, out_av_tracks)
+        old = cast(_SlowClosePeer, peers[0])
+
+        epoch.current = 2
+        waiting = _offer(acceptor, 8, out_av_tracks)
+        await old.close_started.wait()
+        replacement = _offer(acceptor, 8, out_av_tracks)
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+        old.release.set()
+        await replacement
+
+        assert old.closed is True
+        assert acceptor.take_answer(ConnId(8)) is not None
+    finally:
+        cast(_SlowClosePeer, peers[0]).release.set()
+        await _close_every_connection(acceptor)
+
+
+async def test_a_left_connection_that_fails_to_close_does_not_block_the_next_session(
+    out_av_tracks: TrackMap, caplog: pytest.LogCaptureFixture
+) -> None:
+    peers: list[FakePeer] = []
+    epoch = _Epoch()
+    acceptor = _session_acceptor(FakeSink(), peers, epoch, make_peer=_FailingClosePeer)
+    try:
+        await _offer(acceptor, 7, out_av_tracks)
+
+        epoch.current = 2
+        with caplog.at_level(logging.WARNING):
+            await _offer(acceptor, 8, out_av_tracks)
+
+        assert acceptor.take_answer(ConnId(8)) is not None
+        assert acceptor._retiring == set()
+        assert any("error closing WebRTC peer" in r.getMessage() for r in caplog.records)
+    finally:
+        await _close_every_connection(acceptor)
+
+
+async def test_a_left_connection_that_connects_late_reaches_nothing(
+    out_av_tracks: TrackMap,
+) -> None:
+    """Its wire came up after it was retired: it must not open, nor clear the new offer."""
+    sink = FakeSink()
+    peers: list[FakePeer] = []
+    epoch = _Epoch()
+    acceptor = _session_acceptor(sink, peers, epoch, limit=0)
+    try:
+        await _offer(acceptor, 7, out_av_tracks)
+        old = peers[0]
+
+        epoch.current = 2
+        await _offer(acceptor, 7, out_av_tracks)
+        new = peers[1]
+
+        old.fire_connected()
+        old.fire_disconnect()
+
+        assert sink.opened == []
+        assert sink.closed == []
+        assert acceptor._conns[ConnId(7)]._peer is new
+        assert ConnId(7) in acceptor._deadlines
+        assert ConnId(7) in acceptor._offered_at
+        assert ConnId(7) in acceptor._pinned_ports
+
+        new.fire_connected()
+        assert sink.opened == [ConnId(7)]
+    finally:
+        await _close_every_connection(acceptor)
+
+
+async def test_a_live_connection_of_the_ended_session_is_left_to_the_runner(
+    out_av_tracks: TrackMap,
+) -> None:
+    """The runner's teardown closes the connections that went live; the acceptor does not."""
+    sink = FakeSink()
+    peers: list[FakePeer] = []
+    epoch = _Epoch()
+    acceptor = _session_acceptor(sink, peers, epoch, limit=0)
+    try:
+        await _offer(acceptor, 7, out_av_tracks, port_range=None)
+        peers[0].fire_connected()
+        assert ConnId(7) in acceptor._live
+
+        epoch.current = 2
+        await _offer(acceptor, 8, out_av_tracks, port_range=None)
+
+        assert peers[0].closed is False
+        assert ConnId(7) in acceptor._conns
+        assert ConnId(7) in acceptor._live
+    finally:
+        await _close_every_connection(acceptor)

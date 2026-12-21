@@ -646,3 +646,45 @@ def test_a_refused_reoffer_keeps_the_id_it_already_held(
 
     assert refused.status_code == 503
     assert runner.claims[ConnId(5002)] == "webrtc"
+
+
+def test_a_pinned_port_left_negotiating_by_an_ended_session_is_free_for_the_next(
+    fake_peer: FakePeer,
+    factory_for: Callable[..., WebRtcPeerFactory],
+) -> None:
+    """The next session's offer is not refused for a port the last one never connected on."""
+    runner = FakeRunner()
+    with _client(runner, fake_peer, factory_for) as client:
+        first = client.post(
+            f"{_PREFIX}/connections/5001/sdp_params",
+            json={"sdp_offer": "the-offer", "port_range": [51820, 51820]},
+        )
+        assert first.status_code == 202
+        assert _poll_answer(client, 5001).status_code == 200
+
+        runner.epoch += 1
+        runner.claims.clear()
+        second = client.post(
+            f"{_PREFIX}/connections/5002/sdp_params",
+            json={"sdp_offer": "the-offer", "port_range": [51820, 51820]},
+        )
+        assert second.status_code == 202, second.json()
+        assert _poll_answer(client, 5002).status_code == 200
+    assert fake_peer.closed is True
+
+
+def test_a_slot_left_negotiating_by_an_ended_session_is_free_for_the_next(
+    fake_peer: FakePeer,
+    factory_for: Callable[..., WebRtcPeerFactory],
+) -> None:
+    runner = FakeRunner()
+    config = WebRtcConfig(ping_timeout=0.0, max_connections=1)
+    with _client(runner, fake_peer, factory_for, config=config) as client:
+        first = client.post(f"{_PREFIX}/connections/5001/sdp_params", json={"sdp_offer": "one"})
+        assert first.status_code == 202
+
+        runner.epoch += 1
+        runner.claims.clear()
+        second = client.post(f"{_PREFIX}/connections/6001/sdp_params", json={"sdp_offer": "two"})
+        assert second.status_code == 202, second.json()
+        assert _poll_answer(client, 6001).status_code == 200

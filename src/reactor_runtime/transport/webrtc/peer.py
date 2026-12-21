@@ -459,7 +459,11 @@ def _positive(value: float) -> float | None:
 
 
 def _is_terminal_state(state: rw.PeerConnectionState) -> bool:
-    """Return whether a peer-connection state means the wire is gone.
+    """Return whether a peer-connection state can end the wire.
+
+    Closed always ends it. Failed and Disconnected end it once the connection
+    has connected; before that, :meth:`WebRTCPeer._on_connection_state_change`
+    decides whether they do.
 
     The binding delivers a fresh enum instance to each callback rather than a
     stable singleton, so states are matched by value equality, never identity.
@@ -666,7 +670,15 @@ class WebRTCPeer:
         self._cb_connected = callback
 
     def on_disconnect(self, callback: Callable[[], None]) -> None:
-        """Register the sink for the wire being lost."""
+        """Register the sink for the wire being lost.
+
+        Closed, and Failed or Disconnected after the peer connection has
+        connected, invoke the callback. A Failed or Disconnected that comes
+        before the first Connected does not while the config's
+        ``negotiation_timeout`` is positive: the connection is still
+        negotiating, and the deadline that timeout sets is what ends it. With
+        a timeout of ``0`` or less, those early states invoke the callback too.
+        """
         self._cb_disconnect = callback
 
     # =========================================================================
@@ -910,8 +922,11 @@ class WebRTCPeer:
         nothing else would ever close it, so it is reported lost at once.
 
         Closed, and a failure after the connection has connected, always end
-        the wire at once.
+        the wire at once. A state that arrives after the peer has stopped is
+        ignored: the wire is already gone.
         """
+        if self._stop_event.is_set():
+            return
         logger.debug("connection state changed to %r", state)
         if state == rw.PeerConnectionState.Connected:
             with self._ready_lock:
