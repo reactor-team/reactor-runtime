@@ -14,7 +14,7 @@ import enum
 from dataclasses import dataclass, field
 from typing import Any
 
-from reactor_runtime.core.fields import NO_DEFAULT, FieldInfo
+from reactor_runtime.core.fields import NO_DEFAULT, merge_constraints
 from reactor_runtime.core.model import CommandField
 from reactor_runtime.core.values import TrackInfo
 from reactor_runtime.interface.events.messages import MessageFieldSpec
@@ -211,7 +211,10 @@ def command_field_schema(command_field: CommandField) -> dict[str, Any]:
     info = command_field.info
     if info.default is not NO_DEFAULT:
         schema["default"] = _coerce_default(info.default)
-    _merge_constraints(schema, info)
+    merge_constraints(schema, info)
+    # Unconditional on a command field, in both polarities: a consumer reads the
+    # preference off the document rather than inferring it from an absent key.
+    schema["x-reactor-moderate"] = info.moderate
     return schema
 
 
@@ -228,25 +231,6 @@ def message_field_schema(message_field: MessageFieldSpec) -> dict[str, Any]:
 def track_schema(track: TrackInfo) -> TrackSchema:
     """Render a resolved track as its schema entry."""
     return TrackSchema(kind=track.kind.value, direction=track.direction.value, rate=track.rate)
-
-
-def _merge_constraints(schema: dict[str, Any], info: FieldInfo) -> None:
-    """Merge an :class:`FieldInfo`'s constraints into a JSON Schema fragment."""
-    if info.description:
-        schema["description"] = info.description
-    if info.ge is not None:
-        schema["minimum"] = info.ge
-    if info.le is not None:
-        schema["maximum"] = info.le
-    if info.min_length is not None:
-        schema["minLength"] = info.min_length
-    if info.max_length is not None:
-        schema["maxLength"] = info.max_length
-    if info.choices is not None:
-        schema["enum"] = info.choices
-    # Unconditional, in both polarities: a consumer reads the preference off the
-    # document rather than inferring it from an absent key.
-    schema["x-reactor-moderate"] = info.moderate
 
 
 def _coerce_default(value: Any) -> Any:

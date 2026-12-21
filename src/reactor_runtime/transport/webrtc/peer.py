@@ -1085,6 +1085,11 @@ class WebRTCPeer:
         the track declares, so the samples are brought to the declared rate
         before the model sees them. A track the model does not declare keeps
         the decoded rate.
+
+        The engine calls it once per 10 ms of playout while the client's
+        packets arrive, from the first one to about 1 s after the last, the
+        client's silence included, so the model reads as many samples as the
+        client sent. A client that sends no audio gives no frames.
         """
         declared = next(
             (

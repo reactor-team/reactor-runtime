@@ -65,6 +65,12 @@ class Observation:
             it runs; its ``index`` is the ``episode_id`` the step's actions
             carry. ``None`` when the observation was built outside an
             episode, as a stepped session's override may build one.
+        proprio: The robot state as the policy's ``proprio`` type, built from
+            ``state``: an instance of the type. With a policy ``history`` above
+            1, a tuple of instances over the window, oldest first, with
+            ``None`` at an instant that carried no state, so
+            ``obs.proprio[-1]`` is the newest. ``None`` when the policy
+            declares no ``proprio`` type or the capture carried no state.
     """
 
     step: int
@@ -77,6 +83,7 @@ class Observation:
     missing: frozenset[str] = frozenset()
     executed_rows: int | None = None
     episode: Episode | None = None
+    proprio: Any = None
 
     def __post_init__(self) -> None:
         """Keep read-only copies of the mappings and sets the caller passed."""

@@ -60,6 +60,15 @@ class FieldInfo:
     choices: list[Any] | None = None
     moderate: bool = False
 
+    def schema_extras(self) -> dict[str, Any]:
+        """Return the extra keys this field adds to its JSON Schema fragment.
+
+        The base class adds none. A subclass that carries more metadata
+        overrides this, and each key must start with ``x-reactor-``. The
+        rendered schema of the field holds the keys next to its constraints.
+        """
+        return {}
+
 
 def InputField(  # noqa: N802 — a capitalised factory reads as a type in field declarations
     default: Any = NO_DEFAULT,
@@ -80,6 +89,18 @@ def InputField(  # noqa: N802 — a capitalised factory reads as a type in field
     runs. The return type is ``Any`` so the call can stand in as the default of
     a field of any annotated type.
 
+    Inside a type, put it in ``Annotated``: a field of a dataclass that a
+    command takes, or the items of a list. The constraints apply where the
+    annotation is, and the default stays the dataclass field's own::
+
+        @dataclass
+        class Pose:
+            joints: Annotated[
+                list[Annotated[float, InputField(ge=-3.0, le=3.0)]],
+                InputField(min_length=7, max_length=7),
+            ]
+            speed: Annotated[float, InputField(ge=0.0, le=1.0)] = 0.5
+
     Args:
         default: Default value for the field.
         default_factory: Unsupported; passing one raises ``TypeError``. Defaults
@@ -92,7 +113,7 @@ def InputField(  # noqa: N802 — a capitalised factory reads as a type in field
         choices: Exhaustive set of allowed values.
         moderate: Whether to mark the field for content moderation. ``False``
             by default, so a field is marked only when you ask for it. Either
-            way the rendered schema states the answer: the field carries
+            way the schema of a command field states the answer: it carries
             ``x-reactor-moderate: true`` or ``x-reactor-moderate: false``. The
             mark is a preference and nothing more — it starts no check, and the
             runtime moderates nothing itself. Whether a check runs against a
@@ -232,6 +253,60 @@ def raise_if_default_not_static(owner: str, field_name: str, default: Any) -> No
         )
 
 
+def check_constraints(value: Any, info: FieldInfo) -> str | None:
+    """Check *value* against the constraints of a :class:`FieldInfo`.
+
+    ``min_length`` and ``max_length`` count the characters of a string and the
+    items of a list.
+
+    Args:
+        value: The value to check.
+        info: The constraints to check against.
+
+    A ``None`` value satisfies every constraint: it reaches this check only
+    on an optional field, and the constraints describe the value it holds when
+    it holds one.
+
+    Returns:
+        ``None`` when the value satisfies every constraint, otherwise the
+        first violation.
+    """
+    if value is None:
+        return None
+    if info.choices is not None and value not in info.choices:
+        return f"{value!r} not in choices {info.choices}"
+
+    if info.ge is not None:
+        try:
+            if value < info.ge:
+                return f"{value} < ge({info.ge})"
+        except TypeError:
+            return f"{value!r} is not comparable to ge({info.ge})"
+
+    if info.le is not None:
+        try:
+            if value > info.le:
+                return f"{value} > le({info.le})"
+        except TypeError:
+            return f"{value!r} is not comparable to le({info.le})"
+
+    if info.min_length is not None:
+        try:
+            if len(value) < info.min_length:
+                return f"length {len(value)} < min_length({info.min_length})"
+        except TypeError:
+            return f"{value!r} has no length for min_length({info.min_length})"
+
+    if info.max_length is not None:
+        try:
+            if len(value) > info.max_length:
+                return f"length {len(value)} > max_length({info.max_length})"
+        except TypeError:
+            return f"{value!r} has no length for max_length({info.max_length})"
+
+    return None
+
+
 def validate_field(name: str, value: Any, info: FieldInfo) -> tuple[bool, str]:
     """Check *value* against a field's :class:`FieldInfo` constraints.
 
@@ -244,38 +319,63 @@ def validate_field(name: str, value: Any, info: FieldInfo) -> tuple[bool, str]:
         ``(True, "")`` when the value satisfies every constraint, otherwise
         ``(False, reason)`` describing the first violation.
     """
-    if info.choices is not None and value not in info.choices:
-        return False, f"{name}: {value!r} not in choices {info.choices}"
+    reason = check_constraints(value, info)
+    if reason is None:
+        return True, ""
+    return False, f"{name}: {reason}"
 
+
+def merge_constraints(schema: dict[str, Any], info: FieldInfo) -> None:
+    """Merge the constraints of a :class:`FieldInfo` into a JSON Schema fragment.
+
+    ``min_length`` and ``max_length`` render as ``minItems`` and ``maxItems``
+    on an array and as ``minLength`` and ``maxLength`` on any other type.
+    ``x-reactor-moderate`` is added only when ``moderate`` is set; a command
+    field renders it in both polarities (see ``command_field_schema``). The
+    keys of :meth:`FieldInfo.schema_extras` are added last.
+
+    Args:
+        schema: The fragment of the field's type, changed in place.
+        info: The constraints to add.
+
+    Raises:
+        ValueError: If :meth:`FieldInfo.schema_extras` gives a key that does not
+            start with ``x-reactor-``.
+    """
+    if info.description:
+        schema["description"] = info.description
     if info.ge is not None:
-        try:
-            if value < info.ge:
-                return False, f"{name}: {value} < ge({info.ge})"
-        except TypeError:
-            return False, f"{name}: {value!r} is not comparable to ge({info.ge})"
-
+        schema["minimum"] = info.ge
     if info.le is not None:
-        try:
-            if value > info.le:
-                return False, f"{name}: {value} > le({info.le})"
-        except TypeError:
-            return False, f"{name}: {value!r} is not comparable to le({info.le})"
-
+        schema["maximum"] = info.le
+    array = _json_type(schema) == "array"
     if info.min_length is not None:
-        try:
-            if len(value) < info.min_length:
-                return False, f"{name}: length {len(value)} < min_length({info.min_length})"
-        except TypeError:
-            return False, f"{name}: {value!r} has no length for min_length({info.min_length})"
-
+        schema["minItems" if array else "minLength"] = info.min_length
     if info.max_length is not None:
-        try:
-            if len(value) > info.max_length:
-                return False, f"{name}: length {len(value)} > max_length({info.max_length})"
-        except TypeError:
-            return False, f"{name}: {value!r} has no length for max_length({info.max_length})"
+        schema["maxItems" if array else "maxLength"] = info.max_length
+    if info.choices is not None:
+        schema["enum"] = info.choices
+    if info.moderate:
+        schema["x-reactor-moderate"] = True
+    for key, value in info.schema_extras().items():
+        if not key.startswith("x-reactor-"):
+            raise ValueError(
+                f"{type(info).__qualname__}.schema_extras() gave {key!r}: each key must "
+                "start with 'x-reactor-'"
+            )
+        schema[key] = value
 
-    return True, ""
+
+def _json_type(schema: dict[str, Any]) -> str | None:
+    """Return the JSON type a fragment describes, looking through a nullable ``anyOf``."""
+    json_type = schema.get("type")
+    if isinstance(json_type, str):
+        return json_type
+    for arm in schema.get("anyOf", ()):
+        arm_type = arm.get("type")
+        if isinstance(arm_type, str) and arm_type != "null":
+            return arm_type
+    return None
 
 
 def raise_if_default_invalid(owner: str, field_name: str, default: Any, info: FieldInfo) -> None:

@@ -1,12 +1,13 @@
 import enum
-from dataclasses import dataclass
-from typing import Any, Literal
+from dataclasses import dataclass, field
+from typing import Annotated, Any, Literal
 
 import pytest
 
-from reactor_runtime.core import UploadedFile
+from reactor_runtime.core import InputField, UploadedFile
 from reactor_runtime.core.typespec import (
     AnySpec,
+    ConstrainedSpec,
     DataclassSpec,
     DictSpec,
     EnumSpec,
@@ -206,3 +207,85 @@ def test_coerce_passes_through_optional_none() -> None:
 def test_coerce_recurses_into_list_and_dict() -> None:
     assert TypeSpec.of(list[Color]).coerce(["red", "blue"]) == [Color.RED, Color.BLUE]
     assert TypeSpec.of(dict[str, Color]).coerce({"a": "red"}) == {"a": Color.RED}
+
+
+@dataclass
+class Joints:
+    position: Annotated[
+        list[Annotated[float, InputField(ge=-3.0, le=3.0)]],
+        InputField(min_length=7, max_length=7),
+    ]
+    gripper: Annotated[float, InputField(ge=0.0, le=1.0)] = 0.0
+
+
+def test_annotated_with_an_input_field_is_a_constrained_spec() -> None:
+    spec = TypeSpec.of(Annotated[float, InputField(ge=0.0)])
+    assert isinstance(spec, ConstrainedSpec)
+    assert isinstance(spec.inner, PrimitiveSpec)
+
+
+def test_annotated_without_an_input_field_is_the_plain_type() -> None:
+    assert isinstance(TypeSpec.of(Annotated[int, "a note"]), PrimitiveSpec)
+
+
+def test_annotated_with_two_input_fields_is_refused() -> None:
+    with pytest.raises(TypeError, match="more than one InputField"):
+        TypeSpec.of(Annotated[int, InputField(ge=0), InputField(le=1)])
+
+
+def test_constrained_spec_checks_the_type_before_the_constraints() -> None:
+    spec = TypeSpec.of(Annotated[float, InputField(ge=0.0)])
+    assert spec.check("x") == "expected number, got str"
+    assert spec.check(-1.0) == "-1.0 < ge(0.0)"
+    assert spec.check(1.0) is None
+
+
+def test_constrained_optional_accepts_none() -> None:
+    spec = TypeSpec.of(Annotated[float | None, InputField(ge=0.0)])
+    assert spec.check(None) is None
+    assert spec.check(-1.0) is not None
+
+
+def test_dataclass_applies_the_constraints_of_nested_fields() -> None:
+    spec = TypeSpec.of(Joints)
+    assert spec.check({"position": [0.0] * 7}) is None
+    assert spec.check({"position": [0.0] * 6}) == "position: length 6 < min_length(7)"
+    assert spec.check({"position": [0.0] * 6 + [4.0]}) == "position: [6]: 4.0 > le(3.0)"
+    assert spec.check({"position": [0.0] * 7, "gripper": 2.0}) == "gripper: 2.0 > le(1.0)"
+
+
+def test_dataclass_skips_fields_outside_init() -> None:
+    @dataclass
+    class Derived:
+        x: int
+        doubled: int = field(init=False, default=0)
+
+    spec = TypeSpec.of(Derived)
+    assert isinstance(spec, DataclassSpec)
+    assert set(spec.fields) == {"x"}
+
+
+def test_annotated_input_field_with_a_default_is_refused() -> None:
+    with pytest.raises(TypeError, match="cannot set a default"):
+        TypeSpec.of(Annotated[float, InputField(0.5, le=1.0)])
+
+
+def test_constrained_spec_renders_moderate_only_when_set() -> None:
+    plain = TypeSpec.of(Annotated[float, InputField(ge=0.0)]).to_json_schema()
+    assert "x-reactor-moderate" not in plain
+    marked = TypeSpec.of(Annotated[str, InputField(moderate=True)]).to_json_schema()
+    assert marked["x-reactor-moderate"] is True
+
+
+def test_schema_of_a_nested_constrained_field() -> None:
+    schema = TypeSpec.of(Joints).to_json_schema()
+    position = schema["properties"]["position"]
+    assert position["type"] == "array"
+    assert position["minItems"] == 7
+    assert position["maxItems"] == 7
+    assert "minLength" not in position
+    assert position["items"]["minimum"] == -3.0
+    assert position["items"]["maximum"] == 3.0
+    assert schema["properties"]["gripper"]["maximum"] == 1.0
+    assert "additionalProperties" not in schema
+    assert schema["required"] == ["position"]

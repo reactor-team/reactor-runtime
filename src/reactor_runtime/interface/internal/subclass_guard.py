@@ -8,6 +8,8 @@ it is defined.
 
 from __future__ import annotations
 
+from types import FunctionType
+
 from reactor_runtime.core.fields import own_annotations
 
 
@@ -17,7 +19,10 @@ def refuse_replaced_private_names(cls: type) -> None:
     For each private name a runtime class in the bases of *cls* defines or
     annotates, the class that supplies it to *cls* (the first in its MRO to
     define it) must be a runtime class. Classes inside the runtime package are
-    not checked.
+    not checked. A function defined in a ``reactor_runtime`` module and set on
+    a model's class, such as a handler the runtime generates for that class,
+    is the runtime's: it may take a runtime private name. A function a model
+    defines may not.
 
     Raises:
         TypeError: If a class outside the runtime defines or annotates a
@@ -26,7 +31,10 @@ def refuse_replaced_private_names(cls: type) -> None:
     if is_runtime_class(cls):
         return
     mro = cls.__mro__
-    defined = {klass: private_names(klass) for klass in mro}
+    defined = {
+        klass: private_names(klass) if is_runtime_class(klass) else _model_names(klass)
+        for klass in mro
+    }
     checked: set[str] = set()
     for base in mro:
         if not is_runtime_class(base):
@@ -45,6 +53,20 @@ def is_runtime_class(cls: type) -> bool:
     """Return whether *cls* is defined inside the ``reactor_runtime`` package."""
     module = cls.__module__
     return module == "reactor_runtime" or module.startswith("reactor_runtime.")
+
+
+def _is_runtime_function(value: object) -> bool:
+    """Return whether *value* is a function defined in a ``reactor_runtime`` module."""
+    if not isinstance(value, FunctionType):
+        return False
+    module = value.__module__ or ""
+    return module == "reactor_runtime" or module.startswith("reactor_runtime.")
+
+
+def _model_names(cls: type) -> set[str]:
+    """Return the private names of a model's class, less the runtime functions set on it."""
+    own = vars(cls)
+    return {name for name in private_names(cls) if not _is_runtime_function(own.get(name))}
 
 
 def private_names(cls: type) -> set[str]:

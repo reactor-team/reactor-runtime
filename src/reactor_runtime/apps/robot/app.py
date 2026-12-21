@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import math
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, ClassVar
+from typing import Any, ClassVar, get_type_hints
 
 import numpy as np
 
+from reactor_runtime.apps.robot.chunk import ActionChunk
+from reactor_runtime.apps.robot.embodiment import Embodiment, check_embodiment
 from reactor_runtime.apps.robot.episodes import (
     EPISODE_MODES,
     EPISODE_RUNNING,
@@ -55,11 +58,13 @@ from reactor_runtime.apps.robot.messages import (
     EpisodeStarted,
     FramesRefused,
     actions_data,
+    actions_message,
 )
 from reactor_runtime.apps.robot.observe import (
     ObserveBuffer,
     StampedState,
 )
+from reactor_runtime.apps.robot.proprio import Proprio
 from reactor_runtime.apps.robot.results import (
     EPISODE_FILE,
     INPUTS_FILE,
@@ -111,7 +116,7 @@ from reactor_runtime.apps.robot.sync import (
 )
 from reactor_runtime.apps.robot.types import Actions, Observation
 from reactor_runtime.apps.robot.views import declare_views, resolve_views
-from reactor_runtime.core.fields import InputField
+from reactor_runtime.core.fields import FieldInfo, InputField
 from reactor_runtime.core.model import (
     ClientDisconnected,
     ReactorEvent,
@@ -134,7 +139,12 @@ from reactor_runtime.interface.app.reactor_app import (
 )
 from reactor_runtime.interface.app.step_completed import StepCompleted
 from reactor_runtime.interface.client import ClientInfo
-from reactor_runtime.interface.events.decorators import event
+from reactor_runtime.interface.events.decorators import (
+    EVENT_ATTR,
+    EventHandler,
+    event,
+    make_command,
+)
 from reactor_runtime.interface.events.errors import ApplicationError, CommandError
 from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.internal.reactor_core import (
@@ -155,6 +165,9 @@ NO_OBSERVATION = "no observation"
 
 _BUILTIN_COMMANDS = {"observe": "_observe", "join": "_join"}
 """Each built-in command's name and the ``ReactorRobotApp`` method that handles it."""
+
+_BUILTIN_ATTR = "__robot_builtin__"
+"""Marks a handler the robot app generates for a built-in command, with the command's name."""
 
 SYNC_TOLERANCE_MS = 5
 """The default ``sync_tolerance_ms``: how far apart the stamps of one capture may be."""
@@ -504,6 +517,40 @@ class ReactorRobotApp(ReactorApp):
             report comes or the wait is dropped. Ignored with ``"tick"``.
             A value that is neither ``None`` nor a finite number above 0
             fails when the class is defined.
+        embodiment: The robot the policy is built for, as an
+            :class:`~reactor_runtime.apps.robot.Embodiment`, such as
+            :data:`~reactor_runtime.apps.robot.DROID`. Every camera the class
+            declares must be one of the embodiment's cameras; the class may
+            use fewer of them. Defaults to ``None``: no embodiment, and any
+            cameras. A value that is neither ``None`` nor an ``Embodiment``,
+            or a camera the embodiment does not have, fails when the class is
+            defined. The ``capture_time_us`` of ``observe`` names it in the
+            schema as ``x-reactor-embodiment``.
+        horizon: How many rows each chunk of actions holds, or ``None`` (the
+            default) for any number. A step whose ``generate()`` returns
+            :class:`Actions` with another number of rows fails with a
+            ``ValueError``, as one that raises does. With an ``actions`` type,
+            the ``actions`` message shows it in the schema. A value that is
+            neither ``None`` nor an ``int`` of at least 1 fails when the class
+            is defined.
+
+    Two annotations declare the data a policy reads and returns, as ``media``
+    declares its cameras:
+
+    - ``proprio: SomeProprio`` names the robot state, a
+      :class:`~reactor_runtime.apps.robot.Proprio` subclass. Each of its
+      fields is a parameter of the class's ``observe`` command, next to
+      ``capture_time_us``, so the contract refuses a state that breaks the
+      type with ``invalid_command`` and the schema shows it; ``generate()``
+      reads it as ``obs.proprio``.
+    - ``actions: SomeActions`` names the chunk, an
+      :class:`~reactor_runtime.apps.robot.ActionChunk` subclass with at least
+      one field and a ``period_ms``. The class's ``actions`` message shows its
+      column layout in the schema, and a step whose ``generate()`` returns
+      anything but an instance of that exact type, a subclass included, fails
+      with a ``TypeError``.
+
+    Either annotation naming another type fails when the class is defined.
 
     After ``process_output()`` returns, a step whose ``generate()`` returned
     :class:`Actions` sends an ``actions`` message
@@ -635,6 +682,11 @@ class ReactorRobotApp(ReactorApp):
     __robot_views__: ClassVar[Mapping[str, type[Output]]] = MappingProxyType({})
     trigger: ClassVar[Trigger] = "tick"
     executed_timeout_ms: ClassVar[float | None] = None
+    embodiment: ClassVar[Embodiment | None] = None
+    horizon: ClassVar[int | None] = None
+    __robot_proprio__: ClassVar[type[Proprio] | None] = None
+    __robot_actions__: ClassVar[type[ActionChunk] | None] = None
+    __robot_actions_message__: ClassVar[type[ActionsMessage]] = ActionsMessage
     __robot_command_roles__: ClassVar[Mapping[str, frozenset[str]]]
     __robot_episode_hooks__: ClassVar[Mapping[str, Callable[..., Any]]]
 
@@ -676,14 +728,28 @@ class ReactorRobotApp(ReactorApp):
         so it is refused here.
 
         Raises:
-            TypeError: The subclass rebinds a built-in command, or names a
-                camera after the state track.
+            TypeError: The subclass rebinds a built-in command, names a
+                camera after the state track, or declares a camera its
+                ``embodiment`` does not have.
         """
+        cls.__robot_proprio__ = _resolve_proprio(cls)
+        _stamp_observe(cls)
+        _check_horizon(cls.__qualname__, cls.horizon)
+        chunk = _resolve_chunk(cls)
+        parent_message = cls.__robot_actions_message__
+        if chunk is not None and (
+            chunk is not cls.__robot_actions__ or cls.horizon != parent_message.__robot_horizon__
+        ):
+            cls.__robot_actions_message__ = actions_message(chunk, cls.horizon)
+        cls.__robot_actions__ = chunk
         super().__init_subclass__(**kwargs)
         commands = ModelContract.of(cls).commands
         for name, attribute in _BUILTIN_COMMANDS.items():
             command = commands.get(name)
-            if command is None or command.handler is not ReactorRobotApp.__dict__[attribute]:
+            if command is None or (
+                command.handler is not ReactorRobotApp.__dict__[attribute]
+                and getattr(command.handler, _BUILTIN_ATTR, None) != name
+            ):
                 raise TypeError(
                     f"{cls.__qualname__} rebinds the {name} command. A ReactorRobotApp "
                     f"provides {name} as a built-in command; a subclass cannot declare "
@@ -695,6 +761,7 @@ class ReactorRobotApp(ReactorApp):
                 f"{cls.__qualname__} declares a camera named {STATE_TRACK!r}, the name the "
                 "robot state takes in each observation; rename the camera"
             )
+        check_embodiment(cls.__qualname__, cls.embodiment, cameras)
         _check_sync(cls.__qualname__, cameras, cls.sync_reference, cls.sync_tolerance_ms)
         _check_late(cls.__qualname__, cls.sync_deadline_ms, cls.on_late)
         if not isinstance(cls.require_stamps, bool):
@@ -862,6 +929,7 @@ class ReactorRobotApp(ReactorApp):
             name: part.item.data for name, part in frames.items()
         }
         observed_state: Mapping[str, Any] = {} if state is None else state.item
+        proprio = self._typed_proprio(observed_state)
         if self._history is not None:
             windows = _windows(self._history, taken.capture_time_us, taken.skew_us, parts)
             if windows is None:
@@ -869,6 +937,7 @@ class ReactorRobotApp(ReactorApp):
             observed_frames = {name: np.stack(windows[name]) for name in observed_frames}
             if state is not None:
                 observed_state = _stack_states(windows[STATE_TRACK])
+                proprio = self._typed_proprio_window(windows[STATE_TRACK])
         self._capture = _StepCapture(
             step=self._policy_steps,
             capture_time_us=taken.capture_time_us,
@@ -886,7 +955,57 @@ class ReactorRobotApp(ReactorApp):
             missing=taken.missing,
             executed_rows=self._reports.take_rows(),
             episode=episode,
+            proprio=proprio,
         )
+
+    def _generate(self, input: Any) -> StepOutcome:
+        """Call ``generate()``, and fail a step whose actions break the class's declarations.
+
+        A class that declares an ``actions`` type promises its chunks have
+        exactly those columns, so a ``generate()`` that returns other
+        :class:`Actions`, an instance of a subclass included, fails its step
+        with a ``TypeError``. A class with a ``horizon`` promises that many
+        rows, so a chunk with another number fails its step with a
+        ``ValueError``. Either fails as a ``generate()`` that raises does, and
+        the robot gets ``actions_failed``.
+        """
+        outcome = super()._generate(input)
+        result = outcome.result
+        if outcome.error is not None or not isinstance(result, Actions):
+            return outcome
+        cls = type(self)
+        declared = cls.__robot_actions__
+        error: Exception | None = None
+        if declared is not None and type(result) is not declared:
+            error = TypeError(
+                f"generate() returned {type(result).__name__}, but {cls.__qualname__} "
+                f"declares actions: {declared.__name__}"
+            )
+        elif cls.horizon is not None and result.chunk.shape[0] != cls.horizon:
+            error = ValueError(
+                f"generate() returned a chunk of {result.chunk.shape[0]} rows, but "
+                f"{cls.__qualname__}.horizon is {cls.horizon}"
+            )
+        if error is not None:
+            return StepOutcome(error=error, elapsed=outcome.elapsed)
+        return outcome
+
+    def _typed_proprio(self, state: Mapping[str, Any] | None) -> Proprio | None:
+        """Return *state* as the class's ``proprio`` type, or ``None`` without one or a state."""
+        proprio = type(self).__robot_proprio__
+        if proprio is None or not state:
+            return None
+        return proprio(**state)
+
+    def _typed_proprio_window(self, states: Sequence[Any]) -> tuple[Proprio | None, ...] | None:
+        """Return each state of a history window as the class's ``proprio`` type, oldest first.
+
+        An instant without a state is ``None``. The result is ``None`` when the
+        class declares no ``proprio`` type.
+        """
+        if type(self).__robot_proprio__ is None:
+            return None
+        return tuple(self._typed_proprio(state) for state in states)
 
     def _requested_observation(self) -> Observation:
         """Build the observation of a stepped step from the frames and states its request left.
@@ -945,6 +1064,7 @@ class ReactorRobotApp(ReactorApp):
             name: frame.data for name, frame in capture.frames.items()
         }
         observed_state: Mapping[str, Any] = capture.state.state
+        proprio = self._typed_proprio(observed_state)
         if self._history is not None:
             for name, older in earlier.items():
                 newest_us = capture.capture_time_us + capture.skew_us[name]
@@ -971,6 +1091,7 @@ class ReactorRobotApp(ReactorApp):
                 raise ApplicationError(NO_OBSERVATION)
             observed_frames = {name: np.stack(windows[name]) for name in observed_frames}
             observed_state = _stack_states(windows[STATE_TRACK])
+            proprio = self._typed_proprio_window(windows[STATE_TRACK])
         self._requested = capture
         episode = self._step_episode()
         return Observation(
@@ -981,6 +1102,7 @@ class ReactorRobotApp(ReactorApp):
             task=None if episode is None else episode.task,
             skew_us={name: capture.skew_us[name] for name in capture.frames},
             episode=episode,
+            proprio=proprio,
         )
 
     async def _run_requested_step(self, request: StepEnvelope) -> None:
@@ -2068,7 +2190,7 @@ class ReactorRobotApp(ReactorApp):
             return reason, None
         sent_us = runtime_now_us()
         self._latency.add(capture.capture_time_us, sent_us)
-        message = ActionsMessage(
+        message = type(self).__robot_actions_message__(
             step=capture.step,
             capture_time_us=capture.capture_time_us,
             episode_id=capture.episode,
@@ -2356,6 +2478,124 @@ def _status_key(status: RobotStatus) -> tuple[Any, ...]:
     )
 
 
+def _resolve_chunk(cls: type) -> type[ActionChunk] | None:
+    """Return the :class:`ActionChunk` subclass the class's ``actions`` annotation names.
+
+    Raises:
+        TypeError: The class annotates ``actions`` with something other than
+            an :class:`ActionChunk` subclass, or with one that declares no
+            field or no ``period_ms``.
+    """
+    try:
+        hint = get_type_hints(cls).get("actions")
+    except Exception:
+        raw = cls.__dict__.get("__annotations__", {}).get("actions")
+        hint = raw if isinstance(raw, type) else None
+    if hint is None:
+        return None
+    if not (isinstance(hint, type) and issubclass(hint, ActionChunk)):
+        raise TypeError(
+            f"{cls.__qualname__}.actions must be annotated with an ActionChunk subclass, "
+            f"got {hint!r}"
+        )
+    if not hint.groups() or hint.period_ms is None:
+        raise TypeError(
+            f"{cls.__qualname__}.actions: {hint.__qualname__} needs at least one field and a "
+            "period_ms"
+        )
+    return hint
+
+
+def _resolve_proprio(cls: type) -> type[Proprio] | None:
+    """Return the :class:`Proprio` subclass the class's ``proprio`` annotation names.
+
+    Raises:
+        TypeError: The class annotates ``proprio`` with something other than a
+            :class:`Proprio` subclass.
+    """
+    try:
+        hint = get_type_hints(cls).get("proprio")
+    except Exception:
+        raw = cls.__dict__.get("__annotations__", {}).get("proprio")
+        hint = raw if isinstance(raw, type) else None
+    if hint is None:
+        return None
+    if not (isinstance(hint, type) and issubclass(hint, Proprio)):
+        raise TypeError(
+            f"{cls.__qualname__}.proprio must be annotated with a Proprio subclass, got {hint!r}"
+        )
+    return hint
+
+
+@dataclass(frozen=True)
+class _CaptureFieldInfo(FieldInfo):
+    """The ``capture_time_us`` field of ``observe``, which names the policy's embodiment."""
+
+    embodiment: str | None = None
+
+    def schema_extras(self) -> dict[str, Any]:
+        """Return the embodiment's name as ``x-reactor-embodiment``, when the class has one."""
+        return {} if self.embodiment is None else {"x-reactor-embodiment": self.embodiment}
+
+
+def _stamp_observe(cls: type[ReactorRobotApp]) -> None:
+    """Give *cls* an ``observe`` command that takes the fields of its ``proprio`` type.
+
+    Each field of the type becomes a parameter of ``observe``, next to
+    ``capture_time_us``, in place of the untyped ``state`` object. A class with
+    neither a ``proprio`` type nor an ``embodiment`` keeps the command it
+    inherits. The generated handler hands the state to the built-in one as a
+    plain mapping, so the synchronizer, the history window and the step results
+    see the same state either way. ``capture_time_us`` names the embodiment in
+    the schema as ``x-reactor-embodiment``, since every ``observe`` carries it.
+    """
+    proprio = cls.__robot_proprio__
+    embodiment = cls.embodiment if isinstance(cls.embodiment, Embodiment) else None
+    if proprio is None and embodiment is None:
+        return
+    builtin = ReactorRobotApp.__dict__["_observe"]
+    base: EventHandler = getattr(builtin, EVENT_ATTR)
+    fields = base.command.__command_fields__
+    stamp = fields["capture_time_us"].info
+    capture_info = _CaptureFieldInfo(
+        **{field.name: getattr(stamp, field.name) for field in dataclasses.fields(stamp)},
+        embodiment=None if embodiment is None else embodiment.name,
+    )
+    parameters: list[tuple[str, Any] | tuple[str, Any, Any]] = [
+        ("capture_time_us", int, capture_info)
+    ]
+    if proprio is None:
+        parameters.append(("state", dict[str, Any], fields["state"].info))
+
+        def _observe(self: ReactorRobotApp, capture_time_us: int, state: dict[str, Any]) -> None:
+            builtin(self, capture_time_us, state)
+
+    else:
+        parameters.extend(
+            (name, annotation, info)
+            for name, (annotation, info) in proprio.__proprio_fields__.items()
+        )
+
+        def _observe(self: ReactorRobotApp, capture_time_us: int, **state: Any) -> None:
+            builtin(self, capture_time_us, state)
+
+    _observe.__qualname__ = f"{cls.__qualname__}._observe"
+    _observe.__doc__ = builtin.__doc__
+    setattr(
+        _observe,
+        EVENT_ATTR,
+        EventHandler(
+            name="observe",
+            description=base.description,
+            command=make_command("observe", parameters),
+            is_async=False,
+            reserved=base.reserved,
+        ),
+    )
+    setattr(_observe, _BUILTIN_ATTR, "observe")
+    cls._observe = _observe
+
+
 def _camera_names(cls: type[ReactorApp]) -> tuple[str, ...]:
     """Return the video inputs *cls* declares, in declaration order."""
     holder = cls._find_holder(MediaInput)
@@ -2501,6 +2741,18 @@ def _stack_states(states: tuple[Any, ...]) -> dict[str, list[Any]]:
     """
     keys = dict.fromkeys(key for state in states for key in state)
     return {key: [state.get(key) for state in states] for key in keys}
+
+
+def _check_horizon(owner: str, horizon: Any) -> None:
+    """Check a class's ``horizon``.
+
+    Raises:
+        TypeError: ``horizon`` is neither ``None`` nor an ``int`` of at least 1.
+    """
+    if horizon is None:
+        return
+    if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
+        raise TypeError(f"{owner}.horizon must be None or an int of at least 1, got {horizon!r}")
 
 
 def _check_history(owner: str, history: Any, fill: Any, fps_pinned: bool) -> None:

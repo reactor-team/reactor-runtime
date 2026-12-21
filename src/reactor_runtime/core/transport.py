@@ -384,7 +384,14 @@ class ConnectionSink(Protocol):
         """
 
     def media_received(self, conn_id: ConnId, track: str, frame: InputFrame) -> None:
-        """Hand an inbound media frame up for the named track."""
+        """Hand an inbound media frame up for the named track.
+
+        The frame reaches the model only when *conn_id* holds the track's
+        claim, which a client takes with a publish request
+        (:meth:`publish_requested`) or a transport takes for it
+        (:meth:`claim_input_track`). Frames from any other connection are
+        dropped.
+        """
 
     def keepalive(self, conn_id: ConnId) -> None:
         """Note liveness for a connection."""

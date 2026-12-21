@@ -21,6 +21,7 @@ from typing import Any
 
 from reactor_runtime.core import UploadedFile
 from reactor_runtime.core.typespec import (
+    ConstrainedSpec,
     DataclassSpec,
     DictSpec,
     ListSpec,
@@ -37,12 +38,14 @@ def declares_upload(spec: TypeSpec) -> bool:
     """Return whether a value of *spec* can carry an upload reference.
 
     True for an upload itself and for any container the contract supports
-    around one — optional, list, dict, or dataclass field — however deep they
+    around one — optional, constrained, list, dict, or dataclass field — however deep they
     nest. Every other type is False, so a caller can skip the walk for the
     fields that never need it.
     """
     if isinstance(spec, UploadSpec):
         return True
+    if isinstance(spec, ConstrainedSpec):
+        return declares_upload(spec.inner)
     if isinstance(spec, OptionalSpec):
         return declares_upload(spec.inner)
     if isinstance(spec, ListSpec):
@@ -76,6 +79,8 @@ async def resolve_uploads(spec: TypeSpec, value: Any, fetch: Fetch) -> Any:
     Raises:
         Exception: Whatever *fetch* raises for a reference it cannot resolve.
     """
+    if isinstance(spec, ConstrainedSpec):
+        return await resolve_uploads(spec.inner, value, fetch)
     if isinstance(spec, OptionalSpec):
         if value is None:
             return None
