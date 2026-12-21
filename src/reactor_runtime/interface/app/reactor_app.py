@@ -433,11 +433,8 @@ class ReactorApp(ReactorCore):
                     # One record per change of reason, not one per turn.
                     reason = f"{type(refused).__name__}: {refused}"
                     if reason != self._last_refusal:
-                        logger.info(
-                            "step refused",
-                            reason=str(refused),
-                            kind=type(refused).__name__,
-                        )
+                        # Application errors can contain client input.
+                        logger.info("step refused", kind=StepRefusalKind.REFUSED)
                         self._last_refusal = reason
                     returned = None
                     outcome = None
@@ -624,8 +621,8 @@ class ReactorApp(ReactorCore):
         )
 
     def _send_step_refusal(self, refusal: StepRefusal) -> None:
-        """Hand a refusal to the bound sink, if one is bound."""
-        logger.info("requested step refused", reason=refusal.reason, kind=refusal.kind)
+        """Log the category and pass the full reason only to the bound sink."""
+        logger.info("requested step refused", kind=refusal.kind)
         if self._out_step_refusal is not None:
             self._out_step_refusal(refusal)
 
@@ -649,7 +646,7 @@ class ReactorApp(ReactorCore):
         self._failed_step_calls = {}
         # Meaningful only once run() starts, which reads whether fps is pinned.
         self._fps_pinned = False
-        # The reason last logged for a refused step, kept across gate openings.
+        # The last reason seen for a refused step, kept across gate openings.
         self._last_refusal = None
 
     def _background_coros(self) -> list[Coroutine[Any, Any, None]]:

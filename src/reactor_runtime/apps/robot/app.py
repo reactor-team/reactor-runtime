@@ -1058,7 +1058,7 @@ class ReactorRobotApp(ReactorApp):
         except CaptureRefused as refused:
             if refused.unstamped is not None:
                 self._unstamped += 1
-            logger.debug("requested capture refused", reason=str(refused))
+            logger.debug("requested capture refused")
             raise ApplicationError(str(refused)) from None
         observed_frames: dict[str, np.ndarray] = {
             name: frame.data for name, frame in capture.frames.items()
@@ -1397,7 +1397,7 @@ class ReactorRobotApp(ReactorApp):
         try:
             played_step, played_rows = parse_executed(step, rows)
         except ExecutedError as refused:
-            logger.debug("executed refused", reason=str(refused))
+            logger.debug("executed refused", code=INVALID_EXECUTED)
             raise CommandError(INVALID_EXECUTED, str(refused)) from None
         if not self._reports.report(played_step, played_rows):
             logger.debug("executed ignored: not the newest chunk sent", step=played_step)
@@ -1422,7 +1422,7 @@ class ReactorRobotApp(ReactorApp):
         """
         refused = unknown_role_reason(role, self.roles)
         if refused is not None:
-            logger.debug("join refused", reason=refused)
+            logger.debug("join refused", code=UNKNOWN_ROLE)
             raise CommandError(UNKNOWN_ROLE, refused)
         name: str = role
         if client is not None:
@@ -2082,9 +2082,7 @@ class ReactorRobotApp(ReactorApp):
                     self._report_input_waits(session, report=False)
                     reason = f"{type(refused).__name__}: {refused}"
                     if reason != self._last_refusal:
-                        logger.debug(
-                            "step refused", reason=str(refused), kind=type(refused).__name__
-                        )
+                        logger.debug("step refused")
                         self._last_refusal = reason
                     return False
                 pacer.started()
