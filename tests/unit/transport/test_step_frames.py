@@ -588,7 +588,7 @@ async def test_an_encoded_step_goes_up_with_its_pictures_and_nothing_overtakes_i
     assert rec.replies == []
 
 
-async def test_an_unsupported_track_refusal_logs_its_reason_at_info(
+async def test_frame_refusal_keeps_the_reason_in_the_reply_only(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     rec = _Recorder()
@@ -611,7 +611,9 @@ async def test_an_unsupported_track_refusal_logs_its_reason_at_info(
     ]
     assert len(records) == 1
     assert records[0].levelno == logging.INFO
-    assert "frame is not accepted" in records[0].message
+    assert records[0].message == "step request refused at media_input[0]"
+    (reply,) = rec.replies
+    assert data_pb2.DataServerMessage.FromString(reply).step_result.error == "frame is not accepted"
 
 
 async def test_a_step_that_does_not_decode_is_refused_and_not_delivered() -> None:

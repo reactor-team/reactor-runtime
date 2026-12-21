@@ -930,7 +930,7 @@ class StepFrameGate:
                     self._keep(decoders)
                     self._lost = lost
                     for track, reason in pushed.failed.items():
-                        logger.debug("pushed frames of %r do not decode: %s", track, reason)
+                        logger.debug("pushed frames did not decode")
                         self._reply(_decode_failed(version, track, reason))
                     self._deliver_step(
                         DecodedStep(payload=payload, pictures=pushed.pictures), version
@@ -947,13 +947,12 @@ class StepFrameGate:
                 if isinstance(outcome, StepFrameRefusal):
                     if outcome.code == INPUT_DECODE_FAILED:
                         logger.warning(
-                            "input stream lost at %s (encoding=%s): %s",
+                            "input stream lost at %s (encoding=%s)",
                             outcome.entry,
                             _encoding_name(outcome.encoding or 0),
-                            outcome.reason,
                         )
                     else:
-                        logger.info("step request refused at %s: %s", outcome.entry, outcome.reason)
+                        logger.info("step request refused at %s", outcome.entry)
                     self._reply(_refusal(version, message.request_id, outcome))
                     continue
                 self._deliver_step(DecodedStep(payload=payload, pictures=outcome), version)
