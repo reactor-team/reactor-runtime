@@ -107,6 +107,7 @@ class WebRTCAcceptor(ConnectionAcceptor):
         metrics: WebRtcMetrics,
         track_names: Callable[[], Iterable[str]] | None = None,
         video_inputs: Callable[[], Iterable[str]] | None = None,
+        session_epoch: Callable[[], int] | None = None,
     ) -> None:
         """Bind the acceptor to its sink, config, peer factory, and instruments.
 
@@ -122,6 +123,12 @@ class WebRTCAcceptor(ConnectionAcceptor):
                 the only tracks a step request's encoded frames decode for;
                 without them, every step request that carries an encoded frame
                 is refused.
+            session_epoch: Read the number of the live session, which changes
+                each time a session starts. A connection still negotiating when
+                its session ended is closed when the next session's first offer
+                arrives, so it does not hold a slot or a pinned port against
+                that session. Without it, such a connection waits for its
+                negotiation deadline.
         """
         self._sink = sink
         self._config = config
@@ -129,6 +136,7 @@ class WebRTCAcceptor(ConnectionAcceptor):
         self._metrics = metrics
         self._track_names = track_names
         self._video_inputs = video_inputs
+        self._session_epoch = session_epoch
         self._conns: dict[ConnId, WebRTCConnection] = {}
         self._live: set[ConnId] = set()
         # Candidates that arrived before their connection's offer was negotiated,
@@ -158,6 +166,15 @@ class WebRTCAcceptor(ConnectionAcceptor):
         # release by id alone would carry the new claim off. Wider ranges are
         # absent — there is nothing to reserve when the agent has a choice.
         self._pinned_ports: dict[ConnId, tuple[float, int]] = {}
+        # The session each offer still negotiating was admitted in, from
+        # ``session_epoch``. Dropped with the offer's timestamp, once the
+        # connection opens or is reaped. An offer left here from an earlier
+        # session is retired when the next session offers.
+        self._offer_epochs: dict[ConnId, int] = {}
+        # Closes of connections retired that way, and negotiations cancelled by
+        # it, still running. A new negotiation waits on them before building its
+        # peer, so a port the old peer had bound is free again.
+        self._retiring: set[asyncio.Task[None]] = set()
 
     def start_offer(
         self,
@@ -205,6 +222,7 @@ class WebRTCAcceptor(ConnectionAcceptor):
                 another connection is already pinned to. A re-offer on this same
                 connection keeps its own port.
         """
+        self._retire_ended_sessions()
         self._guard_capacity(conn_id)
         self._guard_pinned_port(conn_id, port_range)
         in_flight = self._negotiating.pop(conn_id, None)
@@ -214,6 +232,7 @@ class WebRTCAcceptor(ConnectionAcceptor):
         self._answers.pop(conn_id, None)
         offered_at = time.monotonic()
         self._offered_at[conn_id] = offered_at
+        self._offer_epochs[conn_id] = self._current_epoch()
         self._claim_pinned_port(conn_id, port_range, offered_at)
         self._negotiating[conn_id] = asyncio.create_task(
             self._negotiate(
@@ -228,6 +247,73 @@ class WebRTCAcceptor(ConnectionAcceptor):
             )
         )
         self._arm_deadline(conn_id, offered_at)
+
+    def _current_epoch(self) -> int:
+        return self._session_epoch() if self._session_epoch is not None else 0
+
+    def _retire_ended_sessions(self) -> None:
+        """Close every connection still negotiating for a session that has ended.
+
+        The runner closes a session's connections at teardown, but it only
+        knows the ones that went live. One still negotiating then, such as a
+        re-offer whose checks have not succeeded, stays here until its
+        negotiation deadline, holding a ``max_connections`` slot and any port
+        it pinned. Called as the next session's offer arrives, this frees both
+        before that offer is measured against them.
+
+        The bookkeeping is cleared at once; the close runs in the background,
+        and the next negotiation waits for it before building its peer.
+        """
+        epoch = self._current_epoch()
+        ended = [cid for cid, admitted in self._offer_epochs.items() if admitted != epoch]
+        for conn_id in ended:
+            logger.info(
+                "closing WebRTC connection %s, still negotiating when its session ended",
+                conn_id,
+            )
+            del self._offer_epochs[conn_id]
+            self._offered_at.pop(conn_id, None)
+            self._cancel_deadline(conn_id)
+            self._pending_ice.pop(conn_id, None)
+            self._answers.pop(conn_id, None)
+            self._pinned_ports.pop(conn_id, None)
+            negotiating = self._negotiating.pop(conn_id, None)
+            if negotiating is not None:
+                negotiating.cancel()
+                self._track_retiring(negotiating)
+            conn = self._conns.get(conn_id)
+            # A live connection on the id is the one this offer was replacing,
+            # and it belongs to the runner, whose teardown closes it.
+            if conn is not None and conn_id not in self._live:
+                del self._conns[conn_id]
+                # The acceptor no longer holds this connection, so nothing it
+                # reports may reach the bookkeeping a later offer on its id
+                # builds, nor open it toward the sink.
+                conn.on_connected(lambda: None)
+                conn.on_disconnect(lambda: None)
+                conn.on_closed(lambda: None)
+                self._track_retiring(asyncio.create_task(conn.close(drain=False)))
+
+    def _track_retiring(self, task: asyncio.Task[None]) -> None:
+        self._retiring.add(task)
+        task.add_done_callback(self._retiring.discard)
+
+    async def _await_retiring(self) -> None:
+        """Wait for every retired connection's close, so its port is free.
+
+        Waits without taking the closes over: a superseding offer that cancels
+        this negotiation must not cancel a close another offer is waiting on.
+        """
+        retiring = set(self._retiring)
+        if not retiring:
+            return
+        await asyncio.wait(retiring)
+        for task in retiring:
+            if task.cancelled():
+                continue
+            failure = task.exception()
+            if failure is not None:
+                logger.warning("closing a connection of an ended session failed", exc_info=failure)
 
     def _guard_capacity(self, conn_id: ConnId) -> None:
         """Refuse a new connection once the concurrent ceiling is reached.
@@ -395,6 +481,7 @@ class WebRTCAcceptor(ConnectionAcceptor):
             overrides["port_range"] = port_range
         config = self._config if not overrides else dataclasses.replace(self._config, **overrides)
         try:
+            await self._await_retiring()
             previous = self._conns.pop(conn_id, None)
             if previous is not None:
                 self._live.discard(conn_id)
@@ -552,3 +639,4 @@ class WebRTCAcceptor(ConnectionAcceptor):
         """
         if self._offered_at.get(conn_id) == offered_at:
             del self._offered_at[conn_id]
+            self._offer_epochs.pop(conn_id, None)

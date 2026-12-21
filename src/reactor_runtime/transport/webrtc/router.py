@@ -258,6 +258,7 @@ class WebRtcRouter(TransportRouter):
                 for name, track in runner.track_map().items()
                 if track["kind"] == TrackKind.VIDEO and track["direction"] == TrackDirection.IN
             ],
+            session_epoch=runner.session_epoch,
         )
 
         add_session_error_handlers(app)

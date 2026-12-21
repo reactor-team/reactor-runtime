@@ -459,7 +459,11 @@ def _positive(value: float) -> float | None:
 
 
 def _is_terminal_state(state: rw.PeerConnectionState) -> bool:
-    """Return whether a peer-connection state means the wire is gone.
+    """Return whether a peer-connection state can end the wire.
+
+    Closed always ends it. Failed and Disconnected end it once the connection
+    has connected; before that, :meth:`WebRTCPeer._on_connection_state_change`
+    decides whether they do.
 
     The binding delivers a fresh enum instance to each callback rather than a
     stable singleton, so states are matched by value equality, never identity.
@@ -620,6 +624,10 @@ class WebRTCPeer:
         self._data_open = False
         self._control_open = False
         self._connected = threading.Event()
+        # Whether the peer connection has reached Connected at least once. See
+        # _on_connection_state_change for why a failure before that point is
+        # not the end of the wire.
+        self._ever_connected = False
         # Inbound frames that arrived before the wire counted as open, in arrival
         # order, each with the codec version and channel it came in on. Guarded
         # by ``_ready_lock`` so a frame is either held or delivered, never both.
@@ -662,7 +670,15 @@ class WebRTCPeer:
         self._cb_connected = callback
 
     def on_disconnect(self, callback: Callable[[], None]) -> None:
-        """Register the sink for the wire being lost."""
+        """Register the sink for the wire being lost.
+
+        Closed, and Failed or Disconnected after the peer connection has
+        connected, invoke the callback. A Failed or Disconnected that comes
+        before the first Connected does not while the config's
+        ``negotiation_timeout`` is positive: the connection is still
+        negotiating, and the deadline that timeout sets is what ends it. With
+        a timeout of ``0`` or less, those early states invoke the callback too.
+        """
         self._cb_disconnect = callback
 
     # =========================================================================
@@ -894,12 +910,41 @@ class WebRTCPeer:
     # =========================================================================
 
     def _on_connection_state_change(self, state: rw.PeerConnectionState) -> None:
+        """Track the peer connection's state and report the wire lost when it ends.
+
+        libwebrtc can report Failed or Disconnected before the connection has
+        ever connected, then go back to Connecting and connect. It does this
+        when the only candidate pairs it holds are dead, such as a pair that an
+        ICMP unreachable failed at once, and a working pair (a relay candidate
+        that trickles in later) is still to come. A connection in that state is
+        still negotiating, so it is left to the negotiation deadline, which
+        closes any connection that does not go live in time. With no deadline,
+        nothing else would ever close it, so it is reported lost at once.
+
+        Closed, and a failure after the connection has connected, always end
+        the wire at once. A state that arrives after the peer has stopped is
+        ignored: the wire is already gone.
+        """
+        if self._stop_event.is_set():
+            return
         logger.debug("connection state changed to %r", state)
         if state == rw.PeerConnectionState.Connected:
             with self._ready_lock:
                 self._peer_connected = True
+                self._ever_connected = True
                 self._fire_connected_if_ready()
         elif _is_terminal_state(state):
+            if (
+                state != rw.PeerConnectionState.Closed
+                and not self._ever_connected
+                and self._config.negotiation_timeout > 0
+            ):
+                logger.info(
+                    "peer connection reported %r before it connected; "
+                    "waiting for another candidate pair",
+                    state,
+                )
+                return
             loop = self._loop
             if loop is not None and not loop.is_closed():
                 loop.call_soon_threadsafe(self._report_loss)
