@@ -167,7 +167,12 @@ class WebRtcConfig:
             after its offer lands. A connection that answers but never completes
             ICE is closed and its slot freed once this passes, so a stalled or
             hostile half-open offer cannot hold a slot against ``max_connections``
-            for the process's life. ``0`` or less disables the deadline.
+            for the process's life. With a positive value, a Failed or
+            Disconnected state before the connection first connects is left to
+            this deadline rather than ending the connection, because libwebrtc
+            can still connect it on a candidate pair that comes later. ``0`` or
+            less disables the deadline, and those early states then end the
+            connection at once.
         warp: Whether to accelerate connection setup with the WARP opt-ins,
             SNAP (draft-hancke-tsvwg-snap) and SPED (draft-hancke-webrtc-sped).
             SNAP mirrors the offer's SCTP INIT parameters so the data channel
