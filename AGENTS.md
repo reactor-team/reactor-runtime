@@ -90,6 +90,26 @@ They state facts about the runtime, so they follow it the way the README does:
   `skills/port-model-e2e/references/port-on-reactor-app.md` §10, next to the
   example pins (`skills/maintaining-examples`).
 
+## Reactor MCP and Reactor Docs MCP
+
+Skills point model authors' agents at two public MCP servers. Name them this
+way, Reactor MCP first, and link the docs rather than restate them:
+
+- **Reactor MCP**, at `https://mcp.reactor.inc/mcp`, connects an agent to
+  the author's Reactor account: projects, environments, revisions,
+  instances, models, sessions, logs, usage, GPU capacity and pricing. After
+  a deploy, it reads the same state as `reactor status`,
+  `reactor environment instances` and `reactor logs`. A write, such as
+  scaling, takes a second call with `confirm: true`; a connection gets at
+  most 6 writes in 5 minutes and can be read only. In Claude Code, run
+  `claude mcp add --transport http reactor https://mcp.reactor.inc/mcp`,
+  then `claude mcp login reactor`; other clients are on
+  https://docs.reactor.inc/resources/mcp-server.
+- **Reactor Docs MCP**, at `https://docs.reactor.inc/mcp` (installed as
+  `reactor-docs`), searches the docs and has no account access. The runtime
+  pages are under `https://docs.reactor.inc/deploy`, indexed in
+  https://docs.reactor.inc/llms.txt; append `.md` to a page for Markdown.
+
 ## Toolchain
 
 `mise` is the task runner and pins the toolchain (uv, ruff, ty, lefthook, buf,
