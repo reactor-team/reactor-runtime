@@ -12,7 +12,14 @@ it, so a robot can drop a chunk that does not belong to the episode it is in::
      "extra": {}, "generate_ms": 41.3, "observation_age_ms": 44.0,
      "capture_to_action_ms": 47.9}}
     {"type": "actions_failed", "data": {"step": 8, "capture_time_us": 1712345678934,
-     "reason": "RuntimeError: CUDA out of memory"}}
+     "code": "step_failed", "reason": "The policy failed on this step."}}
+
+``actions_failed`` carries a stable ``code`` a client can branch on and a
+``reason`` written for a person to read, never the text of the exception: the
+exception and its traceback stay in the runtime's log.
+:meth:`~reactor_runtime.apps.robot.ReactorRobotApp.step_failure` picks both,
+and a class overrides it to give its own exceptions their own code and
+message.
 
 In a stepped session the connection that requested the step reads its
 actions in the step's result instead: the result's ``data`` is the
@@ -169,12 +176,39 @@ def actions_data(message: ActionsMessage) -> dict[str, Any]:
     return data
 
 
+STEP_FAILED = "step_failed"
+"""The ``actions_failed`` code of a step whose ``generate()`` raised, unless the class maps the
+exception to a code of its own."""
+
+INVALID_ACTIONS = "invalid_actions"
+"""The ``actions_failed`` code of a step whose actions are malformed or break the class's
+declarations: an :class:`~reactor_runtime.apps.robot.types.InvalidActionsError`, such as a
+chunk that holds NaN, an ``extra`` that is not JSON, another ``actions`` type, or a chunk whose
+rows are not ``horizon``."""
+
+
+@dataclass(frozen=True)
+class StepFailure:
+    """What ``actions_failed`` tells clients about a failed step.
+
+    Attributes:
+        code: A stable code a client can branch on, such as
+            :data:`STEP_FAILED`.
+        message: A message for a person to read. It goes to every
+            connection, so it must not hold paths, shapes or other internal
+            details.
+    """
+
+    code: str
+    message: str
+
+
 class ActionsFailed(ModelMessage):
-    """A step whose ``generate()`` raised, so its observation has no actions.
+    """A step that has no actions because it failed.
 
     The policy loop goes on with the next observation. In a stepped session it
     goes to every connection but the one that requested the step, whose
-    result fails with the same reason.
+    result fails with ``reason`` as its error.
     """
 
     step: int = MessageField(description="The step that failed, counted from 0 in the session.")
@@ -184,7 +218,19 @@ class ActionsFailed(ModelMessage):
             "monotonic clock, as the robot sent it."
         )
     )
-    reason: str = MessageField(description="The error generate() raised, as its type and message.")
+    code: str = MessageField(
+        description=(
+            "A stable code for the failure: step_failed when generate() raised, "
+            "invalid_actions when the actions break the class's declarations, or a code of "
+            "the class's own."
+        )
+    )
+    reason: str = MessageField(
+        description=(
+            "Why the step failed, for a person to read; never the text of the exception, "
+            "which stays in the runtime's log."
+        )
+    )
 
 
 class FramesRefused(ModelMessage):

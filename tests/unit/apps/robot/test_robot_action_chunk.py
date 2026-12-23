@@ -22,7 +22,7 @@ from reactor_runtime.apps.robot import (
     ReactorRobotApp,
     RobotField,
 )
-from reactor_runtime.apps.robot.messages import ActionsFailed, ActionsMessage
+from reactor_runtime.apps.robot.messages import INVALID_ACTIONS, ActionsFailed, ActionsMessage
 from reactor_runtime.apps.robot.roles import ROBOT
 from reactor_runtime.core.model import ClientConnected, SessionStarted
 from reactor_runtime.core.values import ConnId, InputFrame
@@ -362,5 +362,6 @@ class TestDelivery:
             await _until(lambda: any(isinstance(message, ActionsFailed) for message in sent))
 
         failed = next(message for message in sent if isinstance(message, ActionsFailed))
-        assert reason in failed.reason
+        assert failed.code == INVALID_ACTIONS
+        assert reason not in failed.reason
         assert not any(isinstance(message, ActionsMessage) for message in sent)

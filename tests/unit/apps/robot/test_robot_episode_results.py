@@ -66,6 +66,19 @@ class SavingPolicy(ResultsPolicy):
     save_observations = True
 
 
+class ModelInputPolicy(ResultsPolicy):
+    """Hands ``generate()`` a dict of its own built from the observation, as a model wants it."""
+
+    save_observations = True
+
+    async def process_input(self) -> Any:
+        observation = await super().process_input()
+        return {"step": observation.step, "scene": observation.frames["scene"]}
+
+    def generate(self, input: Any, /) -> Actions:
+        return Actions([[float(input["step"]), 0.5]], dt_ms=10.0, names=["j0", "j1"])
+
+
 class HistoryPolicy(ResultsPolicy):
     save_observations = True
     fps = 10
@@ -141,6 +154,7 @@ def _seed_registries(
         LimitedPolicy,
         ImplicitLimitedPolicy,
         SavingPolicy,
+        ModelInputPolicy,
         HistoryPolicy,
         EndingPolicy,
         SucceedingPolicy,
@@ -267,7 +281,7 @@ async def test_a_failed_step_keeps_no_file() -> None:
 
     assert await _step(app, 1_000)
 
-    assert steps[0].error == "RuntimeError: no chunk"
+    assert steps[0].error == "The policy failed on this step."
     assert steps[0].files == {}
 
 
@@ -474,6 +488,24 @@ async def test_save_observations_keeps_the_frames_and_the_state_observed() -> No
     inputs = files["inputs.mp4"]
     assert isinstance(inputs, bytes)
     assert _streams(inputs) == [(6, 4, 1), (4, 2, 1)]
+
+
+async def test_a_process_input_that_returns_a_dict_still_saves_each_steps_observation() -> None:
+    app, sent, steps = _ready(ModelInputPolicy())
+    await _live(app)
+    await _send(app, "start_episode")
+
+    assert await _step(app, 1_000)
+    assert await _step(app, 2_000)
+
+    assert [message.step for message in sent if isinstance(message, ActionsMessage)] == [0, 1]
+    for stamp, step in zip((1_000, 2_000), steps, strict=True):
+        assert set(step.files) == {"step.json", "episode.json", "inputs.mp4", "state.json"}
+        assert _json(step, "state.json") == {"t": stamp, "grip": [0.1, 0.2]}
+        assert _json(step, "step.json")["skew_us"] == {"scene": 0, "wrist": 0}
+        inputs = step.files["inputs.mp4"]
+        assert isinstance(inputs, bytes)
+        assert _streams(inputs) == [(6, 4, 1), (4, 2, 1)]
 
 
 async def test_with_history_inputs_hold_the_window_of_each_camera() -> None:
