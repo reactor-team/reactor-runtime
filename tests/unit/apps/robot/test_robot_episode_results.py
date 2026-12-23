@@ -281,7 +281,7 @@ async def test_a_failed_step_keeps_no_file() -> None:
 
     assert await _step(app, 1_000)
 
-    assert steps[0].error == "RuntimeError: no chunk"
+    assert steps[0].error == "The policy failed on this step."
     assert steps[0].files == {}
 
 

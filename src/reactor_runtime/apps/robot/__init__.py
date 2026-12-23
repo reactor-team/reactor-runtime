@@ -19,9 +19,10 @@ from reactor_runtime.apps.robot.app import ReactorRobotApp
 from reactor_runtime.apps.robot.chunk import ActionChunk, Column, Columns
 from reactor_runtime.apps.robot.embodiment import DROID, DroidActions, DroidProprio, Embodiment
 from reactor_runtime.apps.robot.episodes import Episode, episode_ended, episode_started
+from reactor_runtime.apps.robot.messages import StepFailure
 from reactor_runtime.apps.robot.proprio import Proprio, RobotField, RobotFieldInfo
 from reactor_runtime.apps.robot.roles import InputField, RobotState, Role, event
-from reactor_runtime.apps.robot.types import Actions, Observation
+from reactor_runtime.apps.robot.types import Actions, InvalidActionsError, Observation
 
 __all__ = [
     "DROID",
@@ -34,6 +35,7 @@ __all__ = [
     "Embodiment",
     "Episode",
     "InputField",
+    "InvalidActionsError",
     "Observation",
     "Proprio",
     "ReactorRobotApp",
@@ -41,6 +43,7 @@ __all__ = [
     "RobotFieldInfo",
     "RobotState",
     "Role",
+    "StepFailure",
     "episode_ended",
     "episode_started",
     "event",

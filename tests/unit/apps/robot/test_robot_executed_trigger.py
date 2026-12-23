@@ -230,7 +230,7 @@ async def test_a_step_that_sent_no_chunk_does_not_wait() -> None:
         _capture(app, 1)
         await _until(lambda: len(steps) == 2)
 
-    assert steps[0].error == "RuntimeError: no grip on step 0"
+    assert steps[0].error == "The policy failed on this step."
     assert app.seen[1].executed_rows is None
 
 

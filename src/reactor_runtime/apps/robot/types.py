@@ -168,39 +168,62 @@ class Actions:
         return int(self.chunk.shape[1])
 
 
+class InvalidActionsError(Exception):
+    """An :class:`Actions` that breaks a rule of its own or of the class that returned it.
+
+    Every error :class:`Actions` raises for a malformed chunk, ``dt_ms``,
+    ``names`` or ``extra`` is one, and so is the error a
+    :class:`~reactor_runtime.apps.robot.ReactorRobotApp` fails a step with
+    when the actions break its ``actions`` type or ``horizon``. Each is also
+    a ``TypeError`` or a ``ValueError``, as the rule it breaks says. A step
+    that fails with one is answered with the
+    :data:`~reactor_runtime.apps.robot.messages.INVALID_ACTIONS` code.
+    """
+
+
+class _ActionsTypeError(InvalidActionsError, TypeError):
+    """Actions of the wrong type, or holding a value of the wrong type."""
+
+
+class _ActionsValueError(InvalidActionsError, ValueError):
+    """Actions holding a value outside what is allowed."""
+
+
 def _as_chunk(chunk: np.ndarray | Sequence[Sequence[float]]) -> np.ndarray:
     """Return *chunk* as a read-only 2-D ``float64`` copy, refusing ragged or empty tables."""
     if not isinstance(chunk, np.ndarray):
         try:
             lengths = sorted({len(row) for row in chunk})
         except TypeError as exc:
-            raise TypeError(
+            raise _ActionsTypeError(
                 f"an action chunk is a sequence of rows of numbers, got {chunk!r}"
             ) from exc
         if len(lengths) > 1:
-            raise ValueError(
+            raise _ActionsValueError(
                 f"every row of an action chunk must have the same length, got lengths {lengths}"
             )
         # NumPy promotes [[0.1, True]] to float64, so a boolean is caught here, before it.
         if any(isinstance(value, bool | np.bool_) for row in chunk for value in row):
-            raise TypeError("an action chunk holds numbers only, not booleans")
+            raise _ActionsTypeError("an action chunk holds numbers only, not booleans")
     try:
         source = np.asarray(chunk)
     except (TypeError, ValueError) as exc:
-        raise TypeError(f"an action chunk holds numbers only: {exc}") from exc
+        raise _ActionsTypeError(f"an action chunk holds numbers only: {exc}") from exc
     if source.dtype.kind not in "iuf":
-        raise TypeError(f"an action chunk holds numbers only, got values of type {source.dtype}")
+        raise _ActionsTypeError(
+            f"an action chunk holds numbers only, got values of type {source.dtype}"
+        )
     array = np.array(source, dtype=np.float64)
     if array.ndim != 2:
-        raise ValueError(
+        raise _ActionsValueError(
             f"an action chunk is two-dimensional (rows, columns), got shape {array.shape}"
         )
     if array.shape[0] == 0 or array.shape[1] == 0:
-        raise ValueError(
+        raise _ActionsValueError(
             f"an action chunk has at least one row and one column, got shape {array.shape}"
         )
     if not np.isfinite(array).all():
-        raise ValueError("an action chunk holds finite numbers only, got NaN or infinity")
+        raise _ActionsValueError("an action chunk holds finite numbers only, got NaN or infinity")
     array.flags.writeable = False
     return array
 
@@ -208,10 +231,10 @@ def _as_chunk(chunk: np.ndarray | Sequence[Sequence[float]]) -> np.ndarray:
 def _as_period(dt_ms: float) -> float:
     """Return *dt_ms* as a float, refusing a period that is not finite and positive."""
     if isinstance(dt_ms, bool | np.bool_) or not isinstance(dt_ms, numbers.Real):
-        raise TypeError(f"dt_ms must be a number, got {type(dt_ms).__name__}")
+        raise _ActionsTypeError(f"dt_ms must be a number, got {type(dt_ms).__name__}")
     period = float(dt_ms)
     if not math.isfinite(period) or period <= 0:
-        raise ValueError(f"dt_ms must be a finite number greater than zero, got {dt_ms}")
+        raise _ActionsValueError(f"dt_ms must be a finite number greater than zero, got {dt_ms}")
     return period
 
 
@@ -220,18 +243,18 @@ def _as_names(names: Sequence[str] | None, columns: int) -> tuple[str, ...] | No
     if names is None:
         return None
     if isinstance(names, str):
-        raise TypeError("names is a sequence of column names, got a single string")
+        raise _ActionsTypeError("names is a sequence of column names, got a single string")
     named = tuple(names)
     for name in named:
         if not isinstance(name, str):
-            raise TypeError(f"a column name must be a string, got {type(name).__name__}")
+            raise _ActionsTypeError(f"a column name must be a string, got {type(name).__name__}")
     if len(named) != columns:
-        raise ValueError(
+        raise _ActionsValueError(
             f"names must hold one name per column: the chunk has {columns} columns, "
             f"got {len(named)} names"
         )
     if len(set(named)) != len(named):
-        raise ValueError(f"column names must be distinct, got {list(named)}")
+        raise _ActionsValueError(f"column names must be distinct, got {list(named)}")
     return named
 
 
@@ -240,15 +263,17 @@ def _as_extra(extra: Mapping[str, Any] | None) -> Mapping[str, Any]:
     if extra is None:
         return MappingProxyType({})
     if not isinstance(extra, Mapping):
-        raise TypeError(f"extra must be a mapping, got {type(extra).__name__}")
+        raise _ActionsTypeError(f"extra must be a mapping, got {type(extra).__name__}")
     copied = dict(extra)
     for key in copied:
         if not isinstance(key, str):
-            raise TypeError(f"extra keys must be strings, got {type(key).__name__}")
+            raise _ActionsTypeError(f"extra keys must be strings, got {type(key).__name__}")
     try:
         json.dumps(copied, allow_nan=False)
     except ValueError as exc:
-        raise ValueError(f"extra must be a JSON object without NaN or infinity: {exc}") from exc
+        raise _ActionsValueError(
+            f"extra must be a JSON object without NaN or infinity: {exc}"
+        ) from exc
     except TypeError as exc:
-        raise TypeError(f"extra must be a JSON object: {exc}") from exc
+        raise _ActionsTypeError(f"extra must be a JSON object: {exc}") from exc
     return MappingProxyType(copied)

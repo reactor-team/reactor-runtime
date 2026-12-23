@@ -52,11 +52,14 @@ from reactor_runtime.apps.robot.loop import (
     read_camera,
 )
 from reactor_runtime.apps.robot.messages import (
+    INVALID_ACTIONS,
+    STEP_FAILED,
     ActionsFailed,
     ActionsMessage,
     EpisodeEnded,
     EpisodeStarted,
     FramesRefused,
+    StepFailure,
     actions_data,
     actions_message,
 )
@@ -115,7 +118,13 @@ from reactor_runtime.apps.robot.sync import (
     Pushed,
     SyncStats,
 )
-from reactor_runtime.apps.robot.types import Actions, Observation
+from reactor_runtime.apps.robot.types import (
+    Actions,
+    InvalidActionsError,
+    Observation,
+    _ActionsTypeError,
+    _ActionsValueError,
+)
 from reactor_runtime.apps.robot.views import declare_views, resolve_views
 from reactor_runtime.core.fields import FieldInfo, InputField
 from reactor_runtime.core.model import (
@@ -576,15 +585,19 @@ class ReactorRobotApp(ReactorApp):
     delivery is the class's own: ``process_output()`` cannot replace or
     suppress it, only add to it. Actions whose ``extra`` cannot be written as
     strict JSON, which has no NaN or infinity, are not sent; the step is
-    answered with ``actions_failed`` instead and reported with the error.
-    Every step that ran is reported with :meth:`complete_step`, as on a
+    answered with ``actions_failed`` instead, with the
+    :data:`~reactor_runtime.apps.robot.messages.INVALID_ACTIONS` code, and
+    reported with its reason. Every step that ran is reported with :meth:`complete_step`, as on a
     ``ReactorApp``.
 
     When ``generate()`` raises, the default ``process_output()`` sends
     ``actions_failed``
     (:class:`~reactor_runtime.apps.robot.messages.ActionsFailed`) with the
-    step, the capture stamp and the error, reports the step with that error,
-    and the loop goes on with the next observation.
+    step, the capture stamp, and the ``code`` and ``reason``
+    :meth:`step_failure` gives for the error, reports the step with that
+    reason, and the loop goes on with the next observation. The error itself,
+    with its traceback, goes to the runtime's log only: its text can name
+    paths, shapes or other internal details no client should see.
 
     The class tells its clients how the session goes with ``robot_status``
     (:class:`~reactor_runtime.apps.robot.status.RobotStatus`): the steps run,
@@ -989,7 +1002,8 @@ class ReactorRobotApp(ReactorApp):
         with a ``TypeError``. A class with a ``horizon`` promises that many
         rows, so a chunk with another number fails its step with a
         ``ValueError``. Either fails as a ``generate()`` that raises does, and
-        the robot gets ``actions_failed``.
+        the robot gets ``actions_failed`` with the
+        :data:`~reactor_runtime.apps.robot.messages.INVALID_ACTIONS` code.
         """
         outcome = super()._generate(input)
         result = outcome.result
@@ -999,12 +1013,12 @@ class ReactorRobotApp(ReactorApp):
         declared = cls.__robot_actions__
         error: Exception | None = None
         if declared is not None and type(result) is not declared:
-            error = TypeError(
+            error = _ActionsTypeError(
                 f"generate() returned {type(result).__name__}, but {cls.__qualname__} "
                 f"declares actions: {declared.__name__}"
             )
         elif cls.horizon is not None and result.chunk.shape[0] != cls.horizon:
-            error = ValueError(
+            error = _ActionsValueError(
                 f"generate() returned a chunk of {result.chunk.shape[0]} rows, but "
                 f"{cls.__qualname__}.horizon is {cls.horizon}"
             )
@@ -1273,13 +1287,14 @@ class ReactorRobotApp(ReactorApp):
         :class:`Actions` emit no media; the class sends them as the
         ``actions`` message once this method returns, whatever it returns,
         and in a stepped session also as the ``data`` of the step's result.
-        When ``generate()`` raised, the error is logged, ``actions_failed``
-        is sent to every connection with the step, the capture stamp and the
-        error as ``"<type>: <message>"``, and the step is reported with that
-        error; the policy loop goes on with the next observation. In a
-        stepped session ``actions_failed`` goes to every connection but the
-        requester, whose step result fails with the same reason, and the
-        session takes the next request. Any other result is read as on a
+        When ``generate()`` raised, the error is logged with its traceback,
+        ``actions_failed`` is sent to every connection with the step, the
+        capture stamp, and the ``code`` and ``reason`` :meth:`step_failure`
+        gives for the error, and the step is reported with that reason; the
+        policy loop goes on with the next observation. In a stepped session
+        ``actions_failed`` goes to every connection but the requester, whose
+        step result fails with the same reason, and the session takes the
+        next request. Any other result is read as on a
         ``ReactorApp``.
 
         Override to add effects or recover differently; an override that
@@ -1289,7 +1304,9 @@ class ReactorRobotApp(ReactorApp):
         Returns:
             ``None`` for :class:`Actions`, a :class:`StepCompleted` holding the
             error for a failed ``generate()``, otherwise what
-            :meth:`ReactorApp.process_output` returns.
+            :meth:`ReactorApp.process_output` returns. The error of the
+            :class:`StepCompleted` is the client's ``reason``, never the
+            exception's text.
 
         Raises:
             Exception: The error ``generate()`` raised, when the step has no
@@ -1299,11 +1316,12 @@ class ReactorRobotApp(ReactorApp):
             return None
         capture = self._capture
         if outcome.error is not None and capture is not None:
-            reason = f"{type(outcome.error).__name__}: {outcome.error}"
+            failure = self._step_failure(outcome.error)
             logger.warning(
                 "generate failed",
                 step=capture.step,
                 capture_time_us=capture.capture_time_us,
+                code=failure.code,
                 exc_info=outcome.error,
             )
             self._actions_failed += 1
@@ -1311,11 +1329,66 @@ class ReactorRobotApp(ReactorApp):
                 ActionsFailed(
                     step=capture.step,
                     capture_time_us=capture.capture_time_us,
-                    reason=reason,
+                    code=failure.code,
+                    reason=failure.message,
                 )
             )
-            return StepCompleted(error=reason)
+            return StepCompleted(error=failure.message)
         return await super().process_output(outcome)
+
+    def step_failure(self, error: Exception, /) -> StepFailure:
+        """Return the code and the message ``actions_failed`` sends clients for a failed step.
+
+        Called on the event loop when ``generate()`` raised *error*, or when
+        the actions it returned break the class's ``actions`` type or
+        ``horizon``. The default gives
+        :data:`~reactor_runtime.apps.robot.messages.INVALID_ACTIONS` for an
+        :class:`~reactor_runtime.apps.robot.types.InvalidActionsError`, as
+        when :class:`Actions` refuses a malformed chunk or ``extra`` or the
+        actions break the class's declarations, and
+        :data:`~reactor_runtime.apps.robot.messages.STEP_FAILED` for any
+        other error, each with a fixed message. Override to give the class's
+        own exceptions a code and a message of their own, and call
+        ``super()`` for the rest::
+
+            def step_failure(self, error: Exception, /) -> StepFailure:
+                if isinstance(error, GripperTimeoutError):
+                    return StepFailure("gripper_timeout", "The gripper did not answer in time.")
+                return super().step_failure(error)
+
+        Whatever it returns goes to every connection, so the message must
+        not hold the exception's text. An override that raises, or returns
+        anything but a :class:`~reactor_runtime.apps.robot.messages.StepFailure`
+        of two strings, is logged, and the default is sent instead.
+
+        Args:
+            error: The exception the step failed with.
+
+        Returns:
+            The :class:`~reactor_runtime.apps.robot.messages.StepFailure`.
+        """
+        if isinstance(error, InvalidActionsError):
+            return StepFailure(INVALID_ACTIONS, _INVALID_ACTIONS_MESSAGE)
+        return StepFailure(STEP_FAILED, "The policy failed on this step.")
+
+    def _step_failure(self, error: Exception) -> StepFailure:
+        """Return :meth:`step_failure` for *error*, or the default when it breaks its contract."""
+        try:
+            failure = self.step_failure(error)
+        except Exception:
+            logger.exception("step_failure raised; actions_failed carries the default")
+        else:
+            if (
+                isinstance(failure, StepFailure)
+                and isinstance(failure.code, str)
+                and isinstance(failure.message, str)
+            ):
+                return failure
+            logger.error(
+                "step_failure returned no StepFailure; actions_failed carries the default",
+                returned=type(failure).__name__,
+            )
+        return ReactorRobotApp.step_failure(self, error)
 
     async def _send_step_message(self, message: ModelMessage) -> None:
         """Send what the running step did to every connection, the requester of a stepped one aside.
@@ -2271,12 +2344,20 @@ class ReactorRobotApp(ReactorApp):
         try:
             json.dumps(extra, allow_nan=False)
         except (TypeError, ValueError) as error:
-            reason = f"Actions.extra is not JSON: {error}"
-            logger.warning("actions not sent", step=capture.step, reason=reason)
+            logger.warning(
+                "actions not sent: Actions.extra is not JSON",
+                step=capture.step,
+                code=INVALID_ACTIONS,
+                error=str(error),
+            )
+            reason = "The policy's actions carry an extra that is not JSON."
             self._actions_failed += 1
             await self._send_step_message(
                 ActionsFailed(
-                    step=capture.step, capture_time_us=capture.capture_time_us, reason=reason
+                    step=capture.step,
+                    capture_time_us=capture.capture_time_us,
+                    code=INVALID_ACTIONS,
+                    reason=reason,
                 )
             )
             return reason, None
@@ -2563,6 +2644,10 @@ class _SavedStep:
     files: dict[str, bytes]
     frames: Mapping[str, np.ndarray] | None = None
 
+
+_INVALID_ACTIONS_MESSAGE = (
+    "The policy returned actions that are malformed or do not match the class's declarations."
+)
 
 _UNLOCKED_COMMANDS = frozenset({"executed", GET_ROBOT_STATUS})
 """The built-in commands that change no step and run as they arrive, outside the step lock."""
