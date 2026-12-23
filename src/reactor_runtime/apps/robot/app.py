@@ -91,6 +91,7 @@ from reactor_runtime.apps.robot.roles import (
 )
 from reactor_runtime.apps.robot.roles import command_roles as _command_roles
 from reactor_runtime.apps.robot.status import (
+    GET_ROBOT_STATUS,
     INVALID_POLICY_ENABLED,
     STATUS_INTERVAL_S,
     LatencyWindow,
@@ -225,8 +226,13 @@ class ReactorRobotApp(ReactorApp):
     in a streamed session it runs as soon as it arrives, ahead of the
     commands and events queued before it and without the step lock, as the
     camera frames do, so a state reaches the synchronizer with the frames of
-    its capture however long ``generate()`` takes. One sent as a call of a
-    step request keeps its place in the queue. A stop that lands while
+    its capture however long ``generate()`` takes. ``executed`` and
+    ``get_robot_status`` change no step either, and run the same way in any
+    session. Any of the three sent as a call of a step request keeps its
+    place in the queue. An ``end_episode``, a ``reset`` or a ``set_policy_enabled`` that
+    turns the policy off still waits for the step to end, but the step's
+    actions are not sent once it has arrived: see the ``actions`` message
+    below. A stop that lands while
     ``generate()`` runs waits for that call to return before the loop ends,
     so the model is never left running behind a stopped loop.
 
@@ -558,7 +564,13 @@ class ReactorRobotApp(ReactorApp):
     connection, stamped with the step and the ``capture_time_us`` of its
     observation and with its episode, before the step's media and report.
     Actions whose episode is no longer running when they would leave are
-    not sent: no chunk of an episode that ended reaches a client. This
+    not sent: no chunk of an episode that ended reaches a client. Nor are
+    the actions of a step that was running when an ``end_episode``, a
+    ``reset`` or a ``set_policy_enabled`` turning the policy off arrived from
+    a sender whose role may send it: the command waits for the step, but the
+    robot gets no chunk after it asked to stop. Such a step is logged, and
+    ``robot_status`` leaves it out of its counts: a stop is a normal end, and
+    the steps it leaves without a chunk are expected, not faults. This
     delivery is the class's own: ``process_output()`` cannot replace or
     suppress it, only add to it. Actions whose ``extra`` cannot be written as
     strict JSON, which has no NaN or infinity, are not sent; the step is
@@ -576,7 +588,8 @@ class ReactorRobotApp(ReactorApp):
     (:class:`~reactor_runtime.apps.robot.status.RobotStatus`): the steps run,
     the connections per role, the synchronizer's and the ``observe``
     messages' counts, the frames refused, the steps answered with
-    ``actions_failed``, the ``executed`` waits that timed out, whether the
+    ``actions_failed``, the
+    ``executed`` waits that timed out, whether the
     policy is on, and the latency from a capture on the robot to its
     ``actions`` leaving the runtime, as its median and 95th percentile over the newest
     :data:`~reactor_runtime.apps.robot.status.LATENCY_WINDOW`
@@ -624,8 +637,8 @@ class ReactorRobotApp(ReactorApp):
     takes no observation and calls no ``generate()``, so no ``actions`` go
     out; the readers keep taking frames, and the captures that complete
     meanwhile are skipped, so the first step once it is on again observes the
-    newest capture. The step running when it is turned off ends and sends its
-    actions. Turning it off also drops the wait for an ``executed`` report and
+    newest capture. The step running when it is turned off ends, and its
+    actions are not sent. Turning it off also drops the wait for an ``executed`` report and
     the rows held for the next observation: the chunk in flight is not
     awaited once the policy is on again. The policy is on when a session
     starts and again when it ends; ``robot_status`` carries it as
@@ -708,6 +721,8 @@ class ReactorRobotApp(ReactorApp):
     _requested_last_us: int | None
     _requester: ConnId | None
     _actions_failed: int
+    _stops: dict[int, float]
+    """The stop commands queued and not handled yet, by envelope identity, with their arrival."""
     _executed_timeouts: int
     _latency: LatencyWindow
     _clock_offset_us: int | None
@@ -841,6 +856,7 @@ class ReactorRobotApp(ReactorApp):
         self._requested_last_us = None
         self._requester = None
         self._actions_failed = 0
+        self._stops = {}
         self._executed_timeouts = 0
         self._latency = LatencyWindow()
         self._clock_offset_us = None
@@ -1341,29 +1357,81 @@ class ReactorRobotApp(ReactorApp):
         self._pushed.set()
 
     def _put(self, queue: asyncio.Queue[Inbound], item: Inbound) -> None:
-        """Queue *item* as a ``ReactorApp`` does, but run a streamed ``observe`` now.
+        """Queue *item* as a ``ReactorApp`` does, but run the commands that change no step now.
 
-        An ``observe`` that is not a call of a step request, in a session that
-        is not stepped, skips the queue and the step lock: its handler only
-        hands the state to the synchronizer on the event loop, as a camera
-        reader hands a frame, so it need not wait for a ``generate()`` that
-        holds the lock, nor for the commands queued behind one. The states run
+        An ``executed`` or a ``get_robot_status`` that is not a call of a step
+        request skips the queue and the step lock, and so does such an
+        ``observe`` in a session that is not stepped: their handlers only hand
+        a report or a state over on the event loop, as a camera reader hands a
+        frame, or read the status, so they need not wait for a ``generate()``
+        that holds the lock, nor for the commands queued behind one. They run
         in the order they arrive.
+
+        An ``end_episode``, a ``reset`` or a ``set_policy_enabled`` that turns
+        a streamed session's policy off, from a sender whose role may send it,
+        is queued and noted at once as a stop: until its handler has run, the step running
+        sends no actions (:meth:`_deliver_actions`).
         """
-        if (
-            isinstance(item, CommandEnvelope)
-            and item.step_request_id is None
-            and not self._stepped
-            and type(item.command).name == "observe"
-        ):
-            task = asyncio.get_running_loop().create_task(self._observe_now(item))
-            self._observing.add(task)
-            task.add_done_callback(self._observing.discard)
-            return
+        if isinstance(item, CommandEnvelope):
+            name = type(item.command).name
+            if item.step_request_id is None and (
+                name in _UNLOCKED_COMMANDS or (name == "observe" and not self._stepped)
+            ):
+                task = asyncio.get_running_loop().create_task(self._run_now(item))
+                self._observing.add(task)
+                task.add_done_callback(self._observing.discard)
+                return
+            if self._stops_policy(item):
+                self._stops[id(item)] = time.monotonic()
         super()._put(queue, item)
 
-    async def _observe_now(self, envelope: CommandEnvelope) -> None:
-        """Run one ``observe`` outside the queue and the step lock, timed as any command."""
+    def _stops_policy(self, envelope: CommandEnvelope) -> bool:
+        """Return whether *envelope* asks the policy to stop, from a sender that may send it.
+
+        That is an ``end_episode`` (for the running episode, when it names
+        one), a ``reset`` or, in a streamed session, a ``set_policy_enabled``
+        with ``enabled`` false, from no connection, the runtime's own, or one
+        whose role may send it.
+        A field the handler refuses for another reason ends the stop when the
+        handler runs.
+        """
+        command = envelope.command
+        name = type(command).name
+        if name == "set_policy_enabled":
+            # The policy switch leaves a stepped session's steps alone.
+            if self._stepped or getattr(command, "enabled", None) is not False:
+                return False
+        elif name == "end_episode":
+            wanted = getattr(command, "episode_id", None)
+            running = self._episodes.current if self._episodes.running else None
+            if wanted is not None and (running is None or episode_seed(wanted) != running.index):
+                return False
+        elif name != "reset":
+            return False
+        if envelope.conn_id is None:
+            return True
+        role = self._role_for(envelope.conn_id)
+        if role is None:
+            return False
+        allowed = self.command_roles().get(name, frozenset(self.roles))
+        reason = not_allowed_reason(
+            role,
+            name,
+            allowed,
+            in_step=envelope.step_request_id is not None,
+            steps=self.roles[role].step,
+        )
+        return reason is None
+
+    async def _dispatch_command(self, envelope: CommandEnvelope) -> None:
+        """Run a command as a ``ReactorApp`` does, then end the stop it was noted as, if any."""
+        try:
+            await super()._dispatch_command(envelope)
+        finally:
+            self._stops.pop(id(envelope), None)
+
+    async def _run_now(self, envelope: CommandEnvelope) -> None:
+        """Run one command outside the queue and the step lock, timed as any command."""
         taken = time.monotonic()
         session = self._sessions_started
         try:
@@ -1577,7 +1645,9 @@ class ReactorRobotApp(ReactorApp):
         meanwhile.
 
         The wait for the robot's ``executed`` report and the rows it reported
-        end with the episode, so the next one starts owing none.
+        end with the episode, so the next one starts owing none. The step
+        running when the command arrives ends before it runs, and its actions
+        are not sent.
 
         Raises:
             CommandError: ``invalid_episode``, when ``result`` is not one of
@@ -1621,8 +1691,8 @@ class ReactorRobotApp(ReactorApp):
     async def _reset(self) -> None:
         """End the running episode, if any, and leave the session ``idle``; never refused.
 
-        An episode it ends drops the ``executed`` wait and rows, as
-        ``end_episode`` does.
+        An episode it ends drops the ``executed`` wait and rows, and the
+        actions of the step running when it arrives, as ``end_episode`` does.
         """
         if self._episodes.running:
             await self._finish_episode("reset")
@@ -2154,7 +2224,10 @@ class ReactorRobotApp(ReactorApp):
 
         Sends nothing for a step whose ``generate()`` did not return
         :class:`Actions`, whose capture is unknown, or whose episode is no
-        longer running, as when ``process_output()`` ended it. Only a
+        longer running, as when ``process_output()`` ended it. Nor for a step
+        that ran while an ``end_episode``, a ``reset`` or a
+        ``set_policy_enabled`` turning the policy off waited for it: those
+        actions are dropped and logged. Only a
         streamed step's actions are awaited as the newest chunk sent, for
         the ``executed`` report.
 
@@ -2173,6 +2246,14 @@ class ReactorRobotApp(ReactorApp):
                 "actions not sent: their episode ended",
                 step=capture.step,
                 episode=capture.episode,
+            )
+            return None, None
+        if self._stops:
+            logger.info(
+                "actions not sent: a stop arrived while their step ran",
+                step=capture.step,
+                episode=capture.episode,
+                stop_waited_ms=(time.monotonic() - min(self._stops.values())) * 1000.0,
             )
             return None, None
         extra = dict(actions.extra)
@@ -2464,6 +2545,10 @@ class _SavedStep:
 
     files: dict[str, bytes]
     frames: Mapping[str, np.ndarray] | None = None
+
+
+_UNLOCKED_COMMANDS = frozenset({"executed", GET_ROBOT_STATUS})
+"""The built-in commands that change no step and run as they arrive, outside the step lock."""
 
 
 def _status_key(status: RobotStatus) -> tuple[Any, ...]:
