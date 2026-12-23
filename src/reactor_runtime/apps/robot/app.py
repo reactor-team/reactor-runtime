@@ -352,7 +352,9 @@ class ReactorRobotApp(ReactorApp):
     loop that ran on a capture keeps ``step.json``, what the step did, and
     ``episode.json``, how its episode stood once the step was over, with the
     files ``process_output()`` returned; with ``save_observations`` on, it
-    also keeps ``inputs.mp4`` and ``state.json``, what the policy observed.
+    also keeps ``inputs.mp4`` and ``state.json``, what the policy observed:
+    the :class:`Observation` the default ``process_input()`` built from the
+    capture, even when an override returns another input for ``generate()``.
     :mod:`~reactor_runtime.apps.robot.results` describes each file. These
     names are the class's: a file ``process_output()`` returns under one of
     them is dropped, even when the class builds no file of that name, as
@@ -717,6 +719,8 @@ class ReactorRobotApp(ReactorApp):
     _gate_dropped: asyncio.Event
     """Set when the live gate drops, waking a loop that waits for its next slot."""
     _capture: _StepCapture | None
+    _observation: Observation | None
+    """The observation the default ``process_input()`` built for the running step, if it ran."""
     _requested: RequestedCapture | None
     _requested_last_us: int | None
     _requester: ConnId | None
@@ -852,6 +856,7 @@ class ReactorRobotApp(ReactorApp):
         self._gate_dropped = asyncio.Event()
         self._observing: set[asyncio.Task[None]] = set()
         self._capture = None
+        self._observation = None
         self._requested = None
         self._requested_last_us = None
         self._requester = None
@@ -960,7 +965,7 @@ class ReactorRobotApp(ReactorApp):
             received_at=min(part.at for name, part in parts.items() if name not in taken.repeated),
         )
         episode = self._step_episode()
-        return Observation(
+        self._observation = Observation(
             step=self._policy_steps,
             capture_time_us=taken.capture_time_us,
             frames=observed_frames,
@@ -973,6 +978,7 @@ class ReactorRobotApp(ReactorApp):
             episode=episode,
             proprio=proprio,
         )
+        return self._observation
 
     def _generate(self, input: Any) -> StepOutcome:
         """Call ``generate()``, and fail a step whose actions break the class's declarations.
@@ -1110,7 +1116,7 @@ class ReactorRobotApp(ReactorApp):
             proprio = self._typed_proprio_window(windows[STATE_TRACK])
         self._requested = capture
         episode = self._step_episode()
-        return Observation(
+        self._observation = Observation(
             step=self._policy_steps,
             capture_time_us=capture.capture_time_us,
             frames=observed_frames,
@@ -1120,6 +1126,7 @@ class ReactorRobotApp(ReactorApp):
             episode=episode,
             proprio=proprio,
         )
+        return self._observation
 
     async def _run_requested_step(self, request: StepEnvelope) -> None:
         """Write a step request's frames, show them on the views and run its step.
@@ -1159,6 +1166,7 @@ class ReactorRobotApp(ReactorApp):
                         written.setdefault(track, []).append(frame)
             await self._step_views.emit(written, arrived_at)
             self._requested = None
+            self._observation = None
             try:
                 input = await self.process_input()
             except ApplicationError as refused:
@@ -1212,6 +1220,7 @@ class ReactorRobotApp(ReactorApp):
                 )
             finally:
                 self._capture = None
+                self._observation = None
                 self._requester = None
         report = _step_report(returned, outcome)
         if undelivered is not None:
@@ -2143,6 +2152,7 @@ class ReactorRobotApp(ReactorApp):
             session = self._sessions_started
             input_started = time.perf_counter()
             self._capture = None
+            self._observation = None
             try:
                 try:
                     if not self._episodes.running and self.episodes == "explicit":
@@ -2193,6 +2203,7 @@ class ReactorRobotApp(ReactorApp):
                 )
             finally:
                 self._capture = None
+                self._observation = None
 
         report = _step_report(returned, outcome)
         if undelivered is not None:
@@ -2297,14 +2308,20 @@ class ReactorRobotApp(ReactorApp):
         """Return what the running step keeps in its step result, or ``None`` without a capture.
 
         Called under the step lock once the step's actions went out and its
-        episode ended, if the step ended it. A file whose record JSON cannot
-        hold, such as one with a NaN or an infinite number, is left out and
-        logged; the step and the loop go on.
+        episode ended, if the step ended it. The observation kept is the one
+        the default ``process_input()`` built from the capture, whatever an
+        override returned to ``generate()``; *observation*, the step's input,
+        only when that default did not run and the input is an
+        :class:`Observation`. A file whose record JSON cannot hold, such as
+        one with a NaN or an infinite number, is left out and logged; the
+        step and the loop go on.
         """
         capture = self._capture
         if capture is None:
             return None
-        observed = observation if isinstance(observation, Observation) else None
+        observed = self._observation
+        if observed is None and isinstance(observation, Observation):
+            observed = observation
         actions = outcome.result if isinstance(outcome.result, Actions) else None
         record = step_record(
             step=capture.step,
