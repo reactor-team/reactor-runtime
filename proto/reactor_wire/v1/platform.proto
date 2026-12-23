@@ -66,6 +66,22 @@ message SessionEnded {
   string reason = 1;
 }
 
+// The model submitted an artifact: a closed package of files at a path it
+// selected in the session. Sent once to each connection of the session, as a
+// notification, when the artifact is complete. The files never change after
+// it. `files` names each file, a relative path such as `meta/info.json`; a
+// client reads them through the session's artifact routes. `schema` and
+// `schema_version` name the artifact's type, and are empty and 0 for an
+// artifact without one. `metadata` is what the model gave at submit.
+message ArtifactCreated {
+  string session_id = 1;
+  string path = 2;
+  repeated string files = 3;
+  google.protobuf.Struct metadata = 4;
+  string schema = 5;
+  uint32 schema_version = 6;
+}
+
 // A negotiated video codec. New values need a schema change, so this covers
 // only the codecs currently in use — extend it as new ones are adopted.
 enum VideoCodec {
