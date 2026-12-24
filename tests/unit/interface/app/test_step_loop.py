@@ -204,6 +204,63 @@ async def test_the_default_generate_names_the_class_and_the_two_ways_out() -> No
 # -- process_input -------------------------------------------------------------
 
 
+async def test_a_streamed_refusal_logs_only_its_stage_once_per_change(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class ChangingRefusal(Recording):
+        reason = "paused"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = {"paused": 0, "waiting": 0}
+
+        async def process_input(self) -> None:
+            self.calls[self.reason] += 1
+            raise ApplicationError(self.reason)
+
+        def generate(self, input: None) -> Frame:
+            return _frame()
+
+    app = ChangingRefusal()
+    _ready(app)
+    await _go_live(app)
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.interface.app.reactor_app"):
+        task = asyncio.create_task(app.run())
+
+        async def wait_for_calls(reason: str) -> None:
+            async with asyncio.timeout(2):
+                while app.calls[reason] < 3:  # noqa: ASYNC110 — reason changes only between polls
+                    await asyncio.sleep(0.01)
+
+        await wait_for_calls("paused")
+        app.reason = "waiting"
+        await wait_for_calls("waiting")
+    await _stop(task)
+
+    records = [record for record in caplog.records if record.message == "step refused"]
+    assert [record.levelno for record in records] == [logging.INFO, logging.INFO]
+    for record in records:
+        assert getattr(record, "reactor_fields", {}) == {"stage": "process_input"}
+        assert "paused" not in record.message
+        assert "waiting" not in record.message
+    assert all(calls >= 3 for calls in app.calls.values())
+
+
+async def test_a_requested_refusal_logs_only_its_kind_at_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from reactor_runtime.core.values import ConnId, StepRefusal
+
+    app = OnlyGenerate()
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.interface.app.reactor_app"):
+        app._send_step_refusal(StepRefusal(ConnId(1), "r1", 1, "not now"))
+
+    record = next(record for record in caplog.records if record.message == "requested step refused")
+    assert record.levelno == logging.INFO
+    assert getattr(record, "reactor_fields", {}) == {"kind": "refused"}
+    assert "not now" not in record.message
+
+
 async def test_process_input_reads_the_state_and_the_media_holder_off_self() -> None:
     seen: list[tuple[Any, Any]] = []
 
@@ -633,12 +690,9 @@ async def test_a_refusal_is_logged_once_per_change_of_reason(
         app.state.paused = False
         await asyncio.sleep(0.03)
     await _stop(task)
-    reasons = [
-        getattr(record, "reactor_fields", {}).get("reason")
-        for record in caplog.records
-        if "step refused" in record.getMessage()
-    ]
-    assert reasons == ["paused", "no prompt"]
+    records = [r for r in caplog.records if "step refused" in r.getMessage()]
+    assert len(records) == 2
+    assert all("reason" not in getattr(r, "reactor_fields", {}) for r in records)
 
 
 async def test_a_refusal_is_not_logged_again_when_the_gate_reopens(

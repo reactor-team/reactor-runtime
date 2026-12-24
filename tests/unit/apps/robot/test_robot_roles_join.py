@@ -6,6 +6,7 @@ command dispatch; the replies are what each connection would read back.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from typing import Any, ClassVar
 
@@ -237,6 +238,24 @@ async def test_a_role_that_does_not_exist_is_refused(data: dict[str, Any], said:
     assert said in failure.message
     assert "robot, operator" in failure.message
     assert app.role_of(_client(ARM)) is None
+
+
+async def test_a_refused_join_keeps_the_supplied_role_out_of_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = Policy()
+    replies = _ready(app)
+    await _live(app, ARM)
+    with caplog.at_level(logging.DEBUG):
+        await _join(app, ARM, "bad", role="private-role")
+
+    failure = replies[0][1]
+    assert isinstance(failure, CommandFailure)
+    assert "private-role" in failure.message
+    assert any(record.message == "join refused" for record in caplog.records)
+    for record in caplog.records:
+        assert "private-role" not in record.message
+        assert "private-role" not in str(getattr(record, "reactor_fields", {}))
 
 
 async def test_a_connection_whose_join_was_refused_may_join_again() -> None:

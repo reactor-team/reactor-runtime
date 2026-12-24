@@ -92,6 +92,12 @@ class StepModel(ReactorApp):
     def note(self, text: str) -> None:
         self.notes.append(text)
 
+    @event(name="acknowledge")
+    def acknowledge(self, step: Any) -> None:
+        if type(step) is not int:
+            raise CommandError("invalid_step", "expected an integer step")
+        self.notes.append(f"acknowledged {step}")
+
     @event(name="reject_note")
     def reject_note(self) -> None:
         raise CommandError("no_notes", "notes are closed")
@@ -449,6 +455,24 @@ async def test_a_requested_step_is_answered_with_its_result_on_the_data_channel(
     assert conn.control == []
     assert models[-1].inputs == [("a lake", [], [7, 9])]
     assert conn.media == []
+
+
+async def test_a_model_can_acknowledge_whole_numbers_in_commands_and_step_requests(
+    runner: Runner,
+) -> None:
+    conn = await _stepped(runner)
+    _send(runner, conn, _command("c1", "acknowledge", step=0.0))
+    _send(
+        runner,
+        conn,
+        _request_step("r1", commands=[("acknowledge", {"step": 1.0})]),
+    )
+    await _until(lambda: len(conn.sent) == 2)
+
+    assert models[-1].inputs == [("a forest", ["acknowledged 0", "acknowledged 1"], [])]
+    [result] = [reply.step_result for reply in conn.replies() if reply.HasField("step_result")]
+    assert result.step == 1
+    assert not result.HasField("error")
 
 
 async def test_a_command_sent_before_a_step_is_applied_before_it(runner: Runner) -> None:

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import threading
 import weakref
 from collections.abc import Callable
@@ -585,6 +586,34 @@ async def test_an_encoded_step_goes_up_with_its_pictures_and_nothing_overtakes_i
     assert sorted(step.pictures) == [(0, 0), (0, 1), (0, 2), (0, 3)]
     assert rec.delivered == [command]
     assert rec.replies == []
+
+
+async def test_frame_refusal_keeps_the_reason_in_the_reply_only(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    rec = _Recorder()
+    gate = rec.gate()
+    packets = _encode(_pictures(4))
+    monkeypatch.setattr(
+        step_frames_module,
+        "decode_step_frames",
+        lambda *args: StepFrameRefusal(0, "frame is not accepted"),
+    )
+
+    with caplog.at_level(logging.INFO, logger="reactor_runtime.transport.step_frames"):
+        gate.submit(
+            _wire(_step(*(_h264(p) for p in packets[1:]))), ProtocolVersion.V1, Channel.DATA
+        )
+        await _until(lambda: bool(rec.replies))
+
+    records = [
+        record for record in caplog.records if record.message.startswith("step request refused at ")
+    ]
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    assert records[0].message == "step request refused at media_input[0]"
+    (reply,) = rec.replies
+    assert data_pb2.DataServerMessage.FromString(reply).step_result.error == "frame is not accepted"
 
 
 async def test_a_step_that_does_not_decode_is_refused_and_not_delivered() -> None:
