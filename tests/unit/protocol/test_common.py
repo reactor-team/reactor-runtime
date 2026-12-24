@@ -28,11 +28,15 @@ def test_signed_zero_becomes_the_positive_integer_zero() -> None:
     assert math.copysign(1, float(result)) == 1
 
 
-def test_other_float_numbers_stay_floats() -> None:
-    value = float(2**53 + 2)
-    result = _round_trip({"value": value})["value"]
-    assert isinstance(result, float)
-    assert result == value
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_only_safe_whole_numbers_become_ints(sign: int) -> None:
+    safe = sign * (2**53 - 1)
+    rounded = sign * (2**53 + 1)
+    result = _round_trip({"safe": safe, "rounded": rounded})
+    assert isinstance(result["safe"], int)
+    assert result["safe"] == safe
+    assert isinstance(result["rounded"], float)
+    assert result["rounded"] == sign * 2**53
 
 
 @pytest.mark.parametrize("number", [math.inf, -math.inf, math.nan])

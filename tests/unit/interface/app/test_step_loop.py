@@ -204,7 +204,7 @@ async def test_the_default_generate_names_the_class_and_the_two_ways_out() -> No
 # -- process_input -------------------------------------------------------------
 
 
-async def test_a_streamed_refusal_logs_only_its_kind_once_per_change(
+async def test_a_streamed_refusal_logs_only_its_stage_once_per_change(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     class ChangingRefusal(Recording):
@@ -240,7 +240,7 @@ async def test_a_streamed_refusal_logs_only_its_kind_once_per_change(
     records = [record for record in caplog.records if record.message == "step refused"]
     assert [record.levelno for record in records] == [logging.INFO, logging.INFO]
     for record in records:
-        assert getattr(record, "reactor_fields", {}) == {"kind": "refused"}
+        assert getattr(record, "reactor_fields", {}) == {"stage": "process_input"}
         assert "paused" not in record.message
         assert "waiting" not in record.message
     assert all(calls >= 3 for calls in app.calls.values())

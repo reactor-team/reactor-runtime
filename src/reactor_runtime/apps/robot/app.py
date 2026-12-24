@@ -2075,14 +2075,18 @@ class ReactorRobotApp(ReactorApp):
             self._capture = None
             try:
                 try:
-                    if not self._episodes.running and self.episodes == "explicit":
+                    waiting_for_episode = not self._episodes.running and self.episodes == "explicit"
+                    if waiting_for_episode:
                         raise ApplicationError(NOT_IN_EPISODE)
                     observation = await self.process_input()
                 except ApplicationError as refused:
                     self._report_input_waits(session, report=False)
                     reason = f"{type(refused).__name__}: {refused}"
                     if reason != self._last_refusal:
-                        logger.debug("step refused")
+                        if waiting_for_episode:
+                            logger.info("step refused", code=NOT_IN_EPISODE)
+                        else:
+                            logger.info("step refused", stage="process_input")
                         self._last_refusal = reason
                     return False
                 pacer.started()
