@@ -9,6 +9,7 @@ records every ``generate()`` call with the phase it ran in.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -470,7 +471,10 @@ async def test_a_session_bound_drops_the_episodes(event: Any) -> None:
 # -- generate() only inside an episode: streamed ---------------------------------------
 
 
-async def test_explicit_the_policy_waits_for_start_episode() -> None:
+async def test_explicit_the_policy_waits_for_start_episode(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="reactor_runtime.apps.robot.app")
     app = ExplicitPolicy()
     _ready(app)
     await _live(app, ARM)
@@ -480,6 +484,8 @@ async def test_explicit_the_policy_waits_for_start_episode() -> None:
         assert app.phases == []
         assert app._last_refusal is not None
         assert NOT_IN_EPISODE in app._last_refusal
+        [record] = [r for r in caplog.records if r.message == "step refused"]
+        assert getattr(record, "reactor_fields", {}) == {"code": NOT_IN_EPISODE}
 
         await _send(app, ARM, START_EPISODE)
         await robot.until_generated(app, 2)

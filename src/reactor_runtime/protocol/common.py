@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -16,9 +15,13 @@ from reactor_wire.v1 import model_pb2
 def struct_to_dict(value: Struct) -> dict[str, Any]:
     """Convert a protobuf Struct into a plain JSON-compatible dict.
 
-    Finite integral numbers with an absolute value of at most ``2**53`` become
-    ints, including nested numbers and negative zero, which becomes ``0``.
-    Other finite floats stay floats. A Struct containing Inf or NaN raises ValueError.
+    A Struct stores all numbers as doubles. Decode whole numbers with absolute
+    value below ``2**53`` as ints, including nested values and negative zero.
+    Keep fractions and larger numbers as floats. Strings stay unchanged, even
+    when they contain JSON. This cannot recover precision lost on the wire.
+
+    Raises:
+        ValueError: A number is infinite or NaN.
     """
     return _restore_json_numbers(json_format.MessageToDict(value))
 
@@ -29,12 +32,7 @@ def _restore_json_numbers(value: Any) -> Any:
         return {key: _restore_json_numbers(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_restore_json_numbers(item) for item in value]
-    if (
-        isinstance(value, float)
-        and math.isfinite(value)
-        and value.is_integer()
-        and abs(value) <= 2**53
-    ):
+    if isinstance(value, float) and value.is_integer() and abs(value) < 2**53:
         return int(value)
     return value
 

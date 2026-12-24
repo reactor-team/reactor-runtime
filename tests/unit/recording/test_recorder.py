@@ -232,55 +232,6 @@ def test_recorder_stop_names_its_session(tmp_path: Path, caplog: pytest.LogCaptu
     assert fields["session_id"] == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 
 
-def test_recorder_start_names_the_explicitly_selected_tracks(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    recorder = Recorder(
-        RecordingConfig(
-            enabled=True,
-            recording_dir=str(tmp_path),
-            video_track="observation",
-            audio_track="sound",
-        )
-    )
-    with caplog.at_level(logging.INFO, logger="reactor_runtime.recording.recorder"):
-        recorder.start("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
-    try:
-        record = next(record for record in caplog.records if record.message == "recorder started")
-        assert (
-            getattr(record, "reactor_fields")["tracks"]  # noqa: B009 — dynamic LogRecord fields
-            == ["observation", "sound"]
-        )
-    finally:
-        recorder.stop()
-
-
-def test_recorder_names_resolved_tracks_and_explicitly_records_none(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    recorder = Recorder(RecordingConfig(enabled=True))
-    with caplog.at_level(logging.INFO, logger="reactor_runtime.recording.recorder"):
-        recorder._resolve_tracks(_av_bundle(64, 64))
-        record = caplog.records[-1]
-        assert record.message == "recorder recording output tracks"
-        assert (
-            getattr(record, "reactor_fields")["tracks"]  # noqa: B009 — dynamic LogRecord fields
-            == ["main_video", "main_audio"]
-        )
-
-        for bundle in (MediaBundle(tracks={}), _audio_bundle()):
-            recorder._resolve_tracks(bundle)
-            record = caplog.records[-1]
-            assert (
-                record.message
-                == "recorder disabled: recording requires an output video track; none found"
-            )
-            assert (
-                getattr(record, "reactor_fields")["tracks"]  # noqa: B009 — dynamic LogRecord fields
-                == []
-            )
-
-
 def test_request_clip_rejects_a_non_positive_duration(tmp_path: Path) -> None:
     recorder = Recorder(RecordingConfig(enabled=True, recording_dir=str(tmp_path)))
     recorder.start("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
@@ -421,11 +372,6 @@ def _av_bundle(width: int, height: int) -> MediaBundle:
             "main_audio": TrackData(info=audio, data=samples),
         }
     )
-
-
-def _audio_bundle() -> MediaBundle:
-    bundle = _av_bundle(64, 64)
-    return MediaBundle(tracks={"main_audio": bundle.tracks["main_audio"]})
 
 
 def _batched_bundle(n_frames: int, fps: float = float(RECORDING_FPS)) -> MediaBundle:

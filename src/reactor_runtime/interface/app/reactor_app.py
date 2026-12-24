@@ -434,7 +434,7 @@ class ReactorApp(ReactorCore):
                     reason = f"{type(refused).__name__}: {refused}"
                     if reason != self._last_refusal:
                         # Application errors can contain client input.
-                        logger.info("step refused", kind=StepRefusalKind.REFUSED)
+                        logger.info("step refused", stage="process_input")
                         self._last_refusal = reason
                     returned = None
                     outcome = None

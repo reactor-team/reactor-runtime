@@ -341,19 +341,21 @@ async def test_a_step_request_is_decoded_and_handed_to_the_step_handler() -> Non
     command = model_pb2.Command(type="edit", data=dict_to_struct({"strength": 0.5}))
     command.uploads["image"].upload_id = "u-1"
     track = step_pb2.TrackFrames(track="webcam", frames=[step_pb2.Frame(dtype="uint8")])
+    state = {"step": 0.0, "executed_json": '{"step": 0.0}'}
     message = data_pb2.DataClientMessage(
         request_id="s-1",
         request_step=step_pb2.RequestStep(
-            state=dict_to_struct({"prompt": "hi"}), commands=[command], media_input=[track]
+            state=dict_to_struct(state), commands=[command], media_input=[track]
         ),
     )
     _, frame = V1Codec().encode(message)
     await gateway.handle(ConnId(4), frame, Channel.DATA, ProtocolVersion.V1, received_at=_ARRIVED)
 
     assert commands == []
+    assert isinstance(steps[0].state["step"], int)
     assert steps == [
         InboundStep(
-            state={"prompt": "hi"},
+            state={"step": 0, "executed_json": state["executed_json"]},
             commands=(StepCommand(name="edit", args={"strength": 0.5}, uploads={"image": "u-1"}),),
             media_input=(track,),
             conn_id=ConnId(4),
