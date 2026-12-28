@@ -3,7 +3,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, get_type_hints
 
 import numpy as np
 import pytest
@@ -644,3 +644,9 @@ def test_ingress_lands_on_one_queue_in_the_order_it_was_posted() -> None:
     finally:
         core.stop()
         time.sleep(0.1)
+
+
+def test_every_annotation_of_the_engine_resolves_at_run_time() -> None:
+    # A model's input and output tracks are found through its class's type hints,
+    # and one name that only a type checker can import hides them all.
+    assert get_type_hints(ReactorCore)

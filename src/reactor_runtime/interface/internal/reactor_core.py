@@ -21,7 +21,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, cast, get_type_hints
+from typing import IO, TYPE_CHECKING, Any, ClassVar, TypeVar, cast, get_type_hints
 
 import numpy.typing as npt
 
@@ -174,16 +174,21 @@ class ArtifactOps:
             disk, in the artifact of the given key. The flag asks to move the file
             rather than copy it. The event is set once the caller no longer wants
             the file.
+        open_file: Open the file of the given name for the model to write itself, in
+            the given mode and with what else ``open()`` takes. The file is closed
+            with the artifact.
         submit: Complete an artifact with the given metadata.
-        discard: Delete an artifact that is not submitted.
+        discard: Delete an artifact that is not submitted, and return whether it
+            still was one.
         end_session: Take no more artifacts of a session, and discard those it did
             not submit.
     """
 
     create: Callable[[int, str], str]
     add: Callable[[str, str, bytes | Path, bool, threading.Event], None]
+    open_file: Callable[[str, str, str, Mapping[str, Any]], IO[Any]]
     submit: Callable[[str, dict[str, Any]], None]
-    discard: Callable[[str], None]
+    discard: Callable[[str], bool]
     end_session: Callable[[int], None]
 
 

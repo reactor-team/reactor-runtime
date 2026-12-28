@@ -358,6 +358,141 @@ def test_a_submit_that_cannot_write_leaves_the_artifact_open(
     assert len(submitted) == 1
 
 
+def test_files_the_model_writes_itself_are_listed_with_the_size_they_end_up_with(
+    make_store: Callable[..., ArtifactStore], submitted: list[SubmittedArtifact]
+) -> None:
+    store = make_store()
+    key = store.create(1, "clips/7")
+    store.add(key, "a", b"1")
+    with store.open_file(key, "logs/steps.jsonl", "wb", {}) as log:
+        log.write(b"123")
+    left_open = store.open_file(key, "logs/steps.jsonl", "ab", {})
+    left_open.write(b"45")
+    store.submit(key, {})
+
+    assert left_open.closed
+    assert submitted[0].files == ("a", "logs/steps.jsonl")
+    record = json.loads(_files(store)[f"{key}/artifact.json"])
+    assert record["size"] == 6
+    assert record["files"][1]["size"] == 5
+
+
+def test_a_written_file_and_an_added_one_cannot_share_a_name(
+    make_store: Callable[..., ArtifactStore],
+) -> None:
+    store = make_store()
+    key = store.create(1, "clips/7")
+    store.add(key, "added", b"1")
+    store.open_file(key, "written", "wb", {})
+
+    with pytest.raises(FileExistsError, match="collides with file 'added'"):
+        store.open_file(key, "added", "wb", {})
+    with pytest.raises(FileExistsError, match="collides with file 'written'"):
+        store.add(key, "written", b"1")
+    with pytest.raises(FileExistsError, match="collides with file 'written'"):
+        store.open_file(key, "written/deeper", "wb", {})
+
+
+def test_written_files_over_a_limit_stop_the_submit_and_give_their_room_back(
+    make_store: Callable[..., ArtifactStore], submitted: list[SubmittedArtifact]
+) -> None:
+    for limits, error in (
+        ({"max_artifact_bytes": 4}, ValueError),
+        ({"max_disk_bytes": 4}, OSError),
+    ):
+        store = make_store(**limits)
+        key = store.create(1, "clips/7")
+        store.add(key, "a", b"1")
+        store.open_file(key, "b", "wb", {}).write(b"12345")
+        for _ in range(2):
+            with pytest.raises(error):
+                store.submit(key, {})
+
+        store.open_file(key, "b", "wb", {}).write(b"123")
+        store.submit(key, {})
+        assert store._disk_used == 4
+
+    assert len(submitted) == 2
+
+
+def test_a_file_that_cannot_be_opened_takes_no_name(
+    make_store: Callable[..., ArtifactStore],
+) -> None:
+    store = make_store()
+    key = store.create(1, "clips/7")
+    # open() makes this file, and then fails.
+    with pytest.raises(LookupError, match="unknown encoding"):
+        store.open_file(key, "logs/a", "w", {"encoding": "no-such-encoding"})
+    with pytest.raises(OSError, match="too many open files"):
+        store.open_file(key, "notes/b", "w", {"opener": _refuse})
+    assert _files(store) == {}
+
+    # Neither the names nor their folders stay taken.
+    store.add(key, "logs", b"1")
+    store.add(key, "notes", b"1")
+
+
+def _refuse(path: str, flags: int) -> int:
+    raise OSError(errno.EMFILE, "too many open files")
+
+
+def test_a_file_opened_and_closed_at_every_step_is_not_kept(
+    make_store: Callable[..., ArtifactStore],
+) -> None:
+    store = make_store()
+    key = store.create(1, "clips/7")
+    for step in range(5):
+        with store.open_file(key, "steps.jsonl", "a", {}) as log:
+            log.write(f"{step}\n")
+
+    assert len(store._artifacts[key].handles) == 1
+
+
+@pytest.mark.parametrize("end", ["discard", "end_session", "close", "start_session"])
+def test_whatever_ends_an_artifact_waits_for_a_file_being_opened_and_closes_it(
+    make_store: Callable[..., ArtifactStore], end: str
+) -> None:
+    store = make_store()
+    key = store.create(1, "clips/7")
+    enders: list[threading.Thread] = []
+    ends: dict[str, Callable[[], object]] = {
+        "discard": lambda: store.discard(key),
+        "end_session": lambda: store.end_session(1),
+        "close": store.close,
+        "start_session": lambda: store.start_session(2, _SESSION),
+    }
+
+    def open_while_it_ends(path: str, flags: int) -> int:
+        enders.append(threading.Thread(target=ends[end]))
+        enders[0].start()
+        # Long enough for the other thread to delete the folder, if it could.
+        enders[0].join(timeout=0.05)
+        return os.open(path, flags, 0o600)
+
+    file = store.open_file(key, "logs/a", "w", {"opener": open_while_it_ends})
+    enders[0].join(timeout=10.0)
+
+    assert file.closed
+    assert store.root is not None
+    assert not store.root.exists() or list(store.root.iterdir()) == []
+    with pytest.raises(RuntimeError):
+        store.open_file(key, "logs/b", "w", {})
+
+
+def test_a_discard_says_whether_the_artifact_was_open(
+    make_store: Callable[..., ArtifactStore],
+) -> None:
+    store = make_store()
+    submitted = store.create(1, "submitted")
+    store.add(submitted, "a", b"1")
+    store.submit(submitted, {})
+    unfinished = store.create(1, "unfinished")
+
+    assert not store.discard(submitted)
+    assert store.discard(unfinished)
+    assert not store.discard(unfinished)
+
+
 def test_a_submitted_or_discarded_artifact_takes_no_more_changes(
     make_store: Callable[..., ArtifactStore],
 ) -> None:
@@ -371,6 +506,8 @@ def test_a_submitted_or_discarded_artifact_takes_no_more_changes(
     for key, match in ((done, "already submitted"), (dropped, "was discarded")):
         with pytest.raises(RuntimeError, match=match):
             store.add(key, "more", b"2")
+        with pytest.raises(RuntimeError, match=match):
+            store.open_file(key, "more", "wb", {})
         with pytest.raises(RuntimeError, match=match):
             store.submit(key, {})
         store.discard(key)

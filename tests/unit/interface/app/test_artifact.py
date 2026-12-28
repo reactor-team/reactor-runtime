@@ -1,11 +1,12 @@
 """A model's artifacts, from its own loop down to a real store."""
 
 import asyncio
+import io
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import IO, Any, assert_type, cast
 
 import pytest
 
@@ -93,6 +94,7 @@ class Runtime:
             artifacts=ArtifactOps(
                 create=self.store.create,
                 add=self.store.add,
+                open_file=self.store.open_file,
                 submit=self.store.submit,
                 discard=self.store.discard,
                 end_session=self.store.end_session,
@@ -277,6 +279,157 @@ def test_a_discarded_artifact_frees_its_path(runtime: Runtime) -> None:
 
     runtime.run(script)
 
+    assert runtime.files() == {}
+
+
+@pytest.mark.parametrize(
+    ("mode", "contents"),
+    [("w", "hi"), ("wb", b"hi"), ("a", "hi"), ("ab", b"hi"), ("x", "hi"), ("xb", b"hi")],
+)
+def test_a_model_writes_a_file_with_any_write_mode_of_open(
+    runtime: Runtime, mode: str, contents: Any
+) -> None:
+    async def script() -> None:
+        art = Artifact.create("transcripts/3")
+        art.open_file("transcript.txt", cast(Any, mode)).write(contents)
+        await art.submit()
+
+    runtime.run(script)
+
+    assert runtime.files()["transcript.txt"] == b"hi"
+
+
+@pytest.mark.parametrize("mode", ["r", "rb", "w+", "r+b", "wt", "", "clip"])
+def test_a_mode_that_reads_is_refused(runtime: Runtime, mode: str) -> None:
+    async def script() -> None:
+        Artifact.create("transcripts/3").open_file("transcript.txt", cast(Any, mode))
+
+    with pytest.raises(ValueError, match="opens in one of"):
+        runtime.run(script)
+
+
+def test_the_mode_says_whether_a_file_takes_text_or_bytes(runtime: Runtime) -> None:
+    async def script() -> None:
+        art = Artifact.create("transcripts/3")
+        # Checked by the type checker; at run time it returns its argument.
+        assert_type(art.open_file("text", "w"), IO[str]).write("hi")
+        assert_type(art.open_file("bytes", "ab"), IO[bytes]).write(b"hi")
+        assert_type(art.open_file("default"), IO[bytes]).write(b"hi")
+        await art.submit()
+
+    runtime.run(script)
+
+
+def test_a_file_is_the_one_open_returns_and_submit_closes_it(runtime: Runtime) -> None:
+    async def script() -> None:
+        art = Artifact.create("transcripts/3")
+        log = art.open_file("log/transcript.txt", "w", encoding="utf-16-le", newline="")
+        assert isinstance(log, io.TextIOWrapper)
+        log.write("h\n")
+        log.close()
+        again = art.open_file("log/transcript.txt", "a", encoding="utf-16-le", newline="")
+        again.write("i")
+        with pytest.raises(FileExistsError):
+            art.open_file("log/transcript.txt", "x")
+        await art.submit()
+        assert again.closed
+
+    runtime.run(script)
+
+    assert runtime.files()["transcript.txt"] == "h\ni".encode("utf-16-le")
+
+
+def test_a_block_that_ends_without_a_submit_discards_the_artifact(
+    runtime: Runtime, caplog: pytest.LogCaptureFixture
+) -> None:
+    files: list[Any] = []
+
+    async def fail() -> None:
+        async with Artifact.create("raised") as art:
+            files.append(art.open_file("log.txt", "w"))
+            raise ZeroDivisionError
+
+    async def script() -> None:
+        with pytest.raises(ZeroDivisionError):
+            await fail()
+        assert "not submitted" not in caplog.text
+
+        async with Artifact.create("cancelled") as art:
+            files.append(art.open_file("log.txt", "w"))
+            await art.discard()
+        assert "not submitted" not in caplog.text
+
+        async with Artifact.create("forgotten") as art:
+            files.append(art.open_file("log.txt", "w"))
+        assert "artifact was not submitted, so it was discarded" in caplog.text
+
+        async with Artifact.create("submitted") as art:
+            files.append(art.open_file("log.txt", "w"))
+            await art.submit()
+
+        for path in ("raised", "cancelled", "forgotten"):
+            Artifact.create(path)
+
+    runtime.run(script)
+
+    assert all(file.closed for file in files)
+    assert [artifact.path for artifact in runtime.submitted] == ["submitted"]
+
+
+def test_a_submit_that_fails_in_a_block_discards_the_artifact(runtime: Runtime) -> None:
+    async def script() -> None:
+        async with Artifact.create("clips/7") as art:
+            await art.add(b"hi", name="notes.txt")
+            await art.submit(metadata={"score": float("inf")})
+
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        runtime.run(script)
+
+    assert runtime.files() == {}
+
+
+def test_no_file_can_be_opened_while_the_artifact_is_being_submitted(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writing = threading.Event()
+    release = threading.Event()
+    write = store_module._write_record
+
+    def slow(folder: Path, record: dict[str, Any]) -> None:
+        writing.set()
+        assert release.wait(timeout=10.0)
+        write(folder, record)
+
+    monkeypatch.setattr(store_module, "_write_record", slow)
+
+    async def script() -> None:
+        art = Artifact.create("transcripts/3")
+        art.open_file("log.txt", "w").write("done")
+        submitting = asyncio.create_task(art.submit())
+        assert await asyncio.to_thread(writing.wait, 10.0)
+        with pytest.raises(RuntimeError, match="is being submitted"):
+            art.open_file("log.txt", "w")
+        with pytest.raises(RuntimeError, match="is being submitted"):
+            await art.submit()
+        release.set()
+        await submitting
+
+    runtime.run(script)
+
+    assert runtime.files()["log.txt"] == b"done"
+
+
+def test_a_file_left_open_is_closed_when_the_session_ends(runtime: Runtime) -> None:
+    files: list[Any] = []
+
+    async def script() -> None:
+        files.append(Artifact.create("transcripts/3").open_file("log.txt", "w"))
+
+    runtime.run(script)
+    assert not files[0].closed
+    runtime.end()
+
+    assert files[0].closed
     assert runtime.files() == {}
 
 

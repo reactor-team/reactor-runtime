@@ -128,4 +128,5 @@ class TrackedEcho(Echo):
             for path in ("unfinished", "summary"):
                 artifact = Artifact.create(path)
                 await artifact.add(Path(__file__))
+                artifact.open_file("notes.txt", "w").write(path)
             await artifact.submit()

@@ -544,6 +544,7 @@ class Runner(ServiceComponent, ConnectionSink):
                 artifacts=ArtifactOps(
                     create=self._artifact_store.create,
                     add=self._artifact_store.add,
+                    open_file=self._artifact_store.open_file,
                     submit=self._artifact_store.submit,
                     discard=self._artifact_store.discard,
                     end_session=self._artifact_store.end_session,
