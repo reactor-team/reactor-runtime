@@ -257,11 +257,17 @@ def _input_streams(runner: Runner) -> int:
 
 
 def _open_artifacts(runner: Runner) -> int:
-    """Count what is on disk of artifacts nobody submitted: their folders, and copies under way."""
-    root = getattr(getattr(runner, "artifact_store", None), "root", None)
-    if root is None or not root.exists():
+    """Count what is on disk of artifacts nobody submitted, and the downloads that hold one.
+
+    The first are the folders and the copies under way. A download that never let go
+    would keep its artifact on disk for good.
+    """
+    store = getattr(runner, "artifact_store", None)
+    root = getattr(store, "root", None)
+    if store is None or root is None or not root.exists():
         return 0
-    return sum(path.suffix in {".open", ".copy"} for path in root.iterdir())
+    unsubmitted = sum(path.suffix in {".open", ".copy"} for path in root.iterdir())
+    return unsubmitted + sum(artifact.users for artifact in list(store._artifacts.values()))
 
 
 def _avatar_replies(runner: Runner) -> int:

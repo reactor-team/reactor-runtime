@@ -7,6 +7,13 @@ result, that the runtime builds for each step.
 """
 
 from reactor_runtime.artifacts.names import RECORD_FILE, check_file_name, check_path
-from reactor_runtime.artifacts.store import ArtifactStore, SubmittedArtifact
+from reactor_runtime.artifacts.store import ArtifactStore, HeldFile, SubmittedArtifact
 
-__all__ = ["RECORD_FILE", "ArtifactStore", "SubmittedArtifact", "check_file_name", "check_path"]
+__all__ = [
+    "RECORD_FILE",
+    "ArtifactStore",
+    "HeldFile",
+    "SubmittedArtifact",
+    "check_file_name",
+    "check_path",
+]

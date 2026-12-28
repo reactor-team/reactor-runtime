@@ -110,6 +110,11 @@ def test_probe_counts_the_artifacts_on_disk_that_are_not_submitted(tmp_path: Pat
     store.create(1, "unfinished")
     assert launcher._open_artifacts(runner) == 1
 
+    held = store.hold("endurance", "submitted")
+    assert held is not None
+    assert launcher._open_artifacts(runner) == 2
+    held.release()
+
     store.end_session(1)
     assert launcher._open_artifacts(runner) == 0
     store.close()

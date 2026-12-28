@@ -27,10 +27,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, auto
+from functools import partial
 from pathlib import Path
 from typing import IO, Any
 
 from reactor_runtime.artifacts.names import (
+    MAX_SEGMENTS,
     RECORD_FILE,
     check_file_name,
     check_path,
@@ -71,6 +73,22 @@ class SubmittedArtifact:
     files: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class HeldFile:
+    """A file of a submitted artifact that stays on disk until it is let go.
+
+    Attributes:
+        path: Where the file is.
+        content_type: The media type to serve it with.
+        release: Lets go of it. Call it once, when the file has been read: it
+            deletes an artifact that aged out meanwhile, so it can do disk work.
+    """
+
+    path: Path
+    content_type: str
+    release: Callable[[], None]
+
+
 class _State(Enum):
     OPEN = auto()
     SUBMITTING = auto()
@@ -100,6 +118,8 @@ class _Artifact:
     # submit that fails then discards the artifact instead of leaving it open.
     abandoned: bool = False
     submitted_at: float = 0.0
+    # What artifact.json holds, once it is submitted.
+    record: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(eq=False)
@@ -404,6 +424,7 @@ class ArtifactStore:
                         raise RuntimeError(f"artifact {artifact.path!r} was discarded")
                     artifact.folder = artifact.folder.rename(artifact.folder.with_name(key))
                     artifact.files = by_name
+                    artifact.record = record
                     artifact.submitted_at = now
                     artifact.state = _State.SUBMITTED
             submitted = SubmittedArtifact(
@@ -456,6 +477,71 @@ class ArtifactStore:
         for artifact in artifacts:
             self._close_handles(artifact, quietly=True)
         self._remove_root()
+
+    # -- reading -------------------------------------------------------------------
+
+    def submitted(self, session_id: str) -> list[dict[str, Any]] | None:
+        """Return what ``artifact.json`` holds for each artifact of a session.
+
+        Args:
+            session_id: The session to list.
+
+        Returns:
+            The records of the artifacts that are submitted and not aged out, in
+            the order they were created, or ``None`` when no session of that id is
+            known: none ran, or it ended and nothing it saved is left.
+        """
+        with self._lock:
+            session = self._session(session_id)
+            if session is None:
+                return None
+            return [
+                artifact.record
+                for artifact in session.artifacts.values()
+                if artifact.state is _State.SUBMITTED
+            ]
+
+    def hold(self, session_id: str, address: str) -> HeldFile | None:
+        """Find a submitted artifact's record, or one of its files, and keep it on disk.
+
+        Args:
+            session_id: The session the artifact belongs to.
+            address: The artifact's path, for its ``artifact.json``, or the path
+                followed by ``/`` and a file's name. No artifact's path sits inside
+                another's, so an address names one thing at most.
+
+        Returns:
+            The file, for the caller to release once it is read, or ``None`` when
+            nothing submitted is at *address*.
+        """
+        # A path and a file's name have so many segments at most. A caller writes
+        # the address, so a longer one costs nothing under the lock.
+        segments = address.split("/", 2 * MAX_SEGMENTS)
+        if len(segments) > 2 * MAX_SEGMENTS:
+            return None
+        with self._lock:
+            session = self._session(session_id)
+            if session is None:
+                return None
+            for end in range(1, min(len(segments), MAX_SEGMENTS) + 1):
+                artifact = session.artifacts.get("/".join(segments[:end]))
+                if artifact is None or artifact.state is not _State.SUBMITTED:
+                    continue
+                if end == len(segments):
+                    name, content_type = RECORD_FILE, "application/json"
+                else:
+                    entry = artifact.files.get("/".join(segments[end:]))
+                    if entry is None:
+                        return None
+                    name, content_type = entry["name"], entry["content_type"]
+                artifact.users += 1
+                release = partial(self._release, artifact)
+                return HeldFile(artifact.folder / name, content_type, release)
+        return None
+
+    def _session(self, session_id: str) -> _Session | None:
+        """Return the session of an id. The caller holds the lock."""
+        return next((s for s in self._sessions.values() if s.session_id == session_id), None)
 
     # -- the work under way ----------------------------------------------------------
 
@@ -631,6 +717,7 @@ class ArtifactStore:
                 copy.cancelled.set()
         # The artifact can stay for as long as its session, to keep its path taken.
         artifact.files = {}
+        artifact.record = {}
         return artifact.users == 0
 
     def _forget_if_over(self, session: _Session) -> None:

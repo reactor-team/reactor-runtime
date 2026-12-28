@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import http.client
+import time
 import urllib.error
 from collections.abc import Mapping
 
 from endurance.churn import CycleOutcome, Released, run_cycles
 from endurance.harness import CLOSE_TIMEOUT_S, RuntimeProcess, StreamingV1Client, gray_frame
+
+import reactor_runtime
 
 DESCRIPTION = (
     "Each cycle starts a session under a fresh id, a v1 client joins and streams a "
@@ -14,7 +19,8 @@ DESCRIPTION = (
     "input once a second and leaving one open, and the session is stopped. The stop "
     "rotates: a plain stop, the client leaving first and the orphaned session stopped "
     "after, a stop with a close reason, and a moderated stop, each of the last two "
-    "owing the client its notice before the connection closes. The runtime is read "
+    "owing the client its notice before the connection closes. The artifact the model "
+    "submits as the session ends is then listed and downloaded, and the runtime is read "
     "once the session is ready again."
 )
 
@@ -28,6 +34,40 @@ _BODIES = {
 }
 # How long an owed notice may trail the connection's close on this side.
 _NOTICE_GRACE_S = 2.0
+# How long the model's end hook may take to submit its artifact.
+_ARTIFACT_WAIT_S = 5.0
+
+
+async def _summary_failure(runtime: RuntimeProcess, session_id: str) -> str | None:
+    """Download each file of the one artifact echo submits as a session ends.
+
+    Returns what went wrong, or ``None`` when all of it was served, or when the
+    runtime is from before artifacts and serves none.
+    """
+    if not hasattr(reactor_runtime, "Artifact"):
+        return None
+    artifacts = f"/sessions/{session_id}/artifacts"
+    deadline = time.monotonic() + _ARTIFACT_WAIT_S
+    try:
+        while not (listed := runtime.get(artifacts)["artifacts"]):
+            # The session reads ready while the model still runs its end hook.
+            if time.monotonic() > deadline:
+                return "no artifact was listed"
+            await asyncio.sleep(0.05)
+        paths = [artifact["path"] for artifact in listed]
+        if paths != ["summary"]:
+            return f"the artifacts listed were {paths}"
+        files = runtime.get(f"{artifacts}/summary")["files"]
+        if len(files) != 2:
+            return f"the artifact listed {len(files)} files"
+        for file in files:
+            served = len(runtime.download(f"{artifacts}/summary/{file['name']}"))
+            if served != file["size"]:
+                return f"{file['name']} was served with {served} of its {file['size']} bytes"
+    # An answer that is an error, one that does not come, and one cut short.
+    except (OSError, http.client.HTTPException) as error:
+        return f"it could not be fetched: {error}"
+    return None
 
 
 async def test_session_churn(runtime: RuntimeProcess) -> None:
@@ -71,6 +111,8 @@ async def test_session_churn(runtime: RuntimeProcess) -> None:
             runtime.wait_ready(timeout_s=CLOSE_TIMEOUT_S)
         except TimeoutError:
             failures.append(f"{stop}: the session was not ready {CLOSE_TIMEOUT_S:g}s after it")
+        if failure := await _summary_failure(runtime, f"endurance-{n}"):
+            failures.append(f"{stop}: the artifact submitted as the session ended: {failure}")
         return CycleOutcome(
             received=received,
             unanswered=client.collect_unanswered(),

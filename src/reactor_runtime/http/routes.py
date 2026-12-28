@@ -8,6 +8,7 @@ and connections never surface here.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import AsyncGenerator, Callable, Iterator
 from typing import Annotated, Any, BinaryIO
@@ -15,7 +16,9 @@ from typing import Annotated, Any, BinaryIO
 from fastapi import Body, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.types import Receive, Scope, Send
 
+from reactor_runtime.artifacts import HeldFile
 from reactor_runtime.core import Health, HealthStatus, RuntimeState, SessionState
 from reactor_runtime.http.events import format_sse
 from reactor_runtime.http.step_usage import StepUsage
@@ -484,6 +487,119 @@ class StepRoutes:
                 media_type=found[1],
                 headers={"Content-Length": str(size)},
             )
+
+
+class ArtifactSummary(BaseModel):
+    """What a list says of one artifact, enough to choose what to fetch."""
+
+    path: str = Field(description="The path the model saved it at.")
+    submitted_at: str = Field(description="When it was submitted, in RFC 3339 and UTC.")
+    size: int = Field(description="The size of its files together, in bytes.")
+    metadata: dict[str, Any] = Field(description="What the model said about it.")
+
+
+class ArtifactList(BaseModel):
+    """The artifacts of a session that are submitted, in the order the model created them."""
+
+    artifacts: list[ArtifactSummary]
+
+
+class ArtifactFile(BaseModel):
+    """One file of an artifact."""
+
+    name: str = Field(description="Its name, which can hold folders, as in meta/info.json.")
+    content_type: str
+    size: int = Field(description="Size in bytes.")
+
+
+class ArtifactRecord(ArtifactSummary):
+    """An artifact's ``artifact.json``: what it holds and what the model said about it."""
+
+    session_id: str
+    files: list[ArtifactFile] = Field(description="Its files, sorted by name.")
+
+
+class ArtifactRoutes:
+    """The artifacts a model submitted, over HTTP. Experimental.
+
+    A session is addressed by its own id, as for the step routes, and its
+    artifacts stay readable after it ends, for 30 minutes from their submit. An
+    artifact is served only once it is submitted, so a reader never sees one that
+    is incomplete, and what it read never changes.
+    """
+
+    def __init__(self, runner: Runner) -> None:
+        """Bind the route group to the runner whose artifact store it reads."""
+        self._runner = runner
+
+    def mount(self, app: FastAPI) -> None:
+        """Register the artifact routes against *app*."""
+        store = self._runner.artifact_store
+
+        @app.get(
+            "/sessions/{session_id}/artifacts",
+            response_model=ArtifactList,
+            responses={404: {"model": ErrorDetail}},
+        )
+        async def list_artifacts(session_id: str) -> dict[str, Any]:
+            """List a session's artifacts. Each file is fetched from the artifact's own address.
+
+            Experimental: this route and its response may change in a minor release.
+            """
+            records = store.submitted(session_id)
+            if records is None:
+                raise HTTPException(status_code=404, detail="Session unknown or aged out")
+            return {"artifacts": records}
+
+        @app.get(
+            "/sessions/{session_id}/artifacts/{path:path}",
+            response_class=Response,
+            responses={
+                200: {
+                    "description": (
+                        "The artifact.json of the artifact at the path, or, when the path goes "
+                        "on with a file's name, that file."
+                    ),
+                    "model": ArtifactRecord,
+                    "content": {
+                        "application/octet-stream": {
+                            "schema": {"type": "string", "format": "binary"}
+                        }
+                    },
+                },
+                206: {"description": "The part of the file a Range header asked for."},
+                404: {"model": ErrorDetail},
+                416: {"description": "The Range header asks for a part the file does not have."},
+            },
+        )
+        async def get_artifact(session_id: str, path: str) -> FileResponse:
+            """Fetch an artifact's record, or one of its files, whole or in part.
+
+            Experimental: this route and its response may change in a minor release.
+            """
+            held = store.hold(session_id, path)
+            if held is None:
+                raise HTTPException(status_code=404, detail="Artifact or file not found")
+            return _HeldFileResponse(held)
+
+
+class _HeldFileResponse(FileResponse):
+    """Serve a file of an artifact, and let go of it once it is sent or its client is gone.
+
+    The response opens the file only after the route has returned, and a client can
+    take longer to read it than the artifact has left to live.
+    """
+
+    def __init__(self, held: HeldFile) -> None:
+        super().__init__(held.path, media_type=held.content_type)
+        self._held = held
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # On a worker thread: the last reader of an aged-out artifact deletes it.
+            await asyncio.to_thread(self._held.release)
 
 
 def _read_chunks(handle: BinaryIO, size: int = 1 << 16) -> Iterator[bytes]:

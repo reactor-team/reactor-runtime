@@ -25,6 +25,7 @@ from reactor_runtime.core import (
     ServiceComponent,
 )
 from reactor_runtime.http.routes import (
+    ArtifactRoutes,
     EgressRoutes,
     HealthResponse,
     RecordingRoutes,
@@ -90,6 +91,7 @@ def build_app(
     UploadRoutes(runner).mount(app)
     RecordingRoutes(runner).mount(app)
     StepRoutes(runner).mount(app)
+    ArtifactRoutes(runner).mount(app)
     for transport in transports:
         transport.mount(app, runner)
         # A router that names no transport and version is served, not listed.

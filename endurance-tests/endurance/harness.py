@@ -113,6 +113,11 @@ class RuntimeEndpoint:
         """Return the decoded JSON body of ``GET`` *path*."""
         return self.request("GET", path)[1]
 
+    def download(self, path: str) -> bytes:
+        """Return the bytes ``GET`` *path* answers with."""
+        with urllib.request.urlopen(self.url + path, timeout=10) as resp:
+            return resp.read()
+
 
 class RuntimeProcess(RuntimeEndpoint):
     """The runtime under test, in its own process, with the probe route mounted."""
