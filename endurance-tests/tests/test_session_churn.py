@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import http.client
-import time
 import urllib.error
 from collections.abc import Mapping
 
@@ -34,11 +32,9 @@ _BODIES = {
 }
 # How long an owed notice may trail the connection's close on this side.
 _NOTICE_GRACE_S = 2.0
-# How long the model's end hook may take to submit its artifact.
-_ARTIFACT_WAIT_S = 5.0
 
 
-async def _summary_failure(runtime: RuntimeProcess, session_id: str) -> str | None:
+def _summary_failure(runtime: RuntimeProcess, session_id: str) -> str | None:
     """Download each file of the one artifact echo submits as a session ends.
 
     Returns what went wrong, or ``None`` when all of it was served, or when the
@@ -47,14 +43,8 @@ async def _summary_failure(runtime: RuntimeProcess, session_id: str) -> str | No
     if not hasattr(reactor_runtime, "Artifact"):
         return None
     artifacts = f"/sessions/{session_id}/artifacts"
-    deadline = time.monotonic() + _ARTIFACT_WAIT_S
     try:
-        while not (listed := runtime.get(artifacts)["artifacts"]):
-            # The session reads ready while the model still runs its end hook.
-            if time.monotonic() > deadline:
-                return "no artifact was listed"
-            await asyncio.sleep(0.05)
-        paths = [artifact["path"] for artifact in listed]
+        paths = [artifact["path"] for artifact in runtime.get(artifacts)["artifacts"]]
         if paths != ["summary"]:
             return f"the artifacts listed were {paths}"
         files = runtime.get(f"{artifacts}/summary")["files"]
@@ -111,7 +101,7 @@ async def test_session_churn(runtime: RuntimeProcess) -> None:
             runtime.wait_ready(timeout_s=CLOSE_TIMEOUT_S)
         except TimeoutError:
             failures.append(f"{stop}: the session was not ready {CLOSE_TIMEOUT_S:g}s after it")
-        if failure := await _summary_failure(runtime, f"endurance-{n}"):
+        if failure := _summary_failure(runtime, f"endurance-{n}"):
             failures.append(f"{stop}: the artifact submitted as the session ended: {failure}")
         return CycleOutcome(
             received=received,

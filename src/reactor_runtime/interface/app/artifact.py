@@ -56,9 +56,9 @@ class Artifact:
     running.
 
     An artifact that is not submitted when the ``@session_ended`` hook returns is
-    discarded. Submitting one inside that hook works, except while the runtime
-    shuts down: it then takes no more artifacts, and every method that needs one
-    raises ``RuntimeError``.
+    discarded. Submitting one inside that hook works. A runtime that shuts down
+    gives the hook its grace period, and takes no more artifacts after that: every
+    method that needs one then raises ``RuntimeError``.
 
     The path is 1 to 8 segments joined by ``/``, each of 1 to 128 letters, digits,
     ``.``, ``_`` or ``-``. It names one artifact for the whole session: a path that

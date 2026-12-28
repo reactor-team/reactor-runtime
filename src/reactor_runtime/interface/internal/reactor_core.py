@@ -130,6 +130,9 @@ model thread.
 FailureSink = Callable[[BaseException], None]
 """Receives the exception that ended :meth:`ReactorCore.run`, on the model thread."""
 
+SessionDoneSink = Callable[[], None]
+"""Told that the model is done with the session that ended, on the model thread."""
+
 StepRefusalSink = Callable[[StepRefusal], None]
 """Receives each step a client requested that the model refused, on the model thread."""
 
@@ -508,6 +511,7 @@ class ReactorCore:
     _out_command_timing: CommandTimingSink | None
     _out_frame_timing: FrameTimingSink | None
     _out_step_refusal: StepRefusalSink | None
+    _out_session_done: SessionDoneSink | None
     _step_results: StepResultsConfig
     _artifact_ops: ArtifactOps | None
     _sessions_started: int
@@ -565,6 +569,7 @@ class ReactorCore:
         self._out_command_timing = None
         self._out_frame_timing = None
         self._out_step_refusal = None
+        self._out_session_done = None
         # How the runtime saves each finished step, as the manifest says; off
         # until the bridge binds the runtime's.
         self._step_results = StepResultsConfig()
@@ -803,6 +808,20 @@ class ReactorCore:
         """
         self._out_step_refusal = step_refusal
 
+    def _bind_session_done(self, session_done: SessionDoneSink | None) -> None:
+        """Bind the sink told when the model is done with a session. Called once by the bridge."""
+        self._out_session_done = session_done
+
+    def _has_crashed(self) -> bool:
+        """Return whether :meth:`crash` was called, though the loop can still be unwinding."""
+        with self._crash_lock:
+            return self._crash is not None
+
+    def _report_session_done(self) -> None:
+        """Tell the runtime that no hook of the session that ended is still running."""
+        if self._out_session_done is not None:
+            self._out_session_done()
+
     def _bind_step_results(self, config: StepResultsConfig) -> None:
         """Bind how the runtime saves each finished step. Called once by the bridge.
 
@@ -1038,6 +1057,9 @@ class ReactorCore:
             self._loop.run_until_complete(self._lifecycle())
         finally:
             self._loop.close()
+            # Nothing runs a hook from here on, so the runtime must not wait for
+            # one. Last, so that it learns of a crash first.
+            self._report_session_done()
 
     async def _lifecycle(self) -> None:
         """Bootstrap loop-bound state, start the drain loop, then run the model.

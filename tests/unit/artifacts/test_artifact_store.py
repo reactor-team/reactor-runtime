@@ -697,18 +697,14 @@ def test_an_end_during_a_submit_applies_only_when_the_submit_fails(
     store.add(store.create(3, "lost"), "a", b"1")
 
 
-def test_a_session_takes_artifacts_until_it_ends_and_not_until_the_next_starts(
-    make_store: Callable[..., ArtifactStore], submitted: list[SubmittedArtifact]
+def test_only_the_running_session_takes_artifacts(
+    make_store: Callable[..., ArtifactStore],
 ) -> None:
     store = make_store()
-    store.start_session(2, _SESSION.replace("42", "43"))
-    late = store.create(1, "clips/7")
-    store.add(late, "a", b"1")
-    store.submit(late, {})
-    store.create(2, "clips/7")
+    store.create(1, "clips/7")
     store.end_session(1)
+    store.start_session(2, _SESSION.replace("42", "43"))
 
-    assert [artifact.session_id for artifact in submitted] == [_SESSION]
     for number in (1, 3):
         with pytest.raises(RuntimeError, match="no session is running"):
             store.create(number, "clips/8")

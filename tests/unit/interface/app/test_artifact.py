@@ -443,8 +443,6 @@ def test_the_session_end_hook_can_submit_and_what_it_leaves_is_discarded(runtime
             kept.append(art)
 
     async def at_end() -> None:
-        # A new session can start before the model is done with this one.
-        runtime.store.start_session(2, _SESSION.replace("42", "43"))
         await kept[0].submit()
 
     runtime.model.at_end = at_end

@@ -35,6 +35,7 @@ from reactor_runtime.interface.internal.reactor_core import (
     PushEnvelope,
     ReactorCore,
     RequestId,
+    SessionDoneSink,
     StepEnvelope,
     StepRefusalSink,
     StepSink,
@@ -111,6 +112,11 @@ class ModelBridge:
         cannot tie a failed handler to its step.
         """
         return self._model.supports_stepped()
+
+    @property
+    def handles_events(self) -> bool:
+        """Whether the model's loop can still run a hook: ``False`` once it is over."""
+        return not self._model._loop.is_closed()
 
     # -- inbound: user-authored, validated --------------------------------
 
@@ -306,6 +312,7 @@ class ModelBridge:
         media: MediaSink,
         media_ops: MediaOps | None = None,
         failure: FailureSink | None = None,
+        session_done: SessionDoneSink | None = None,
         step: StepSink | None = None,
         command_timing: CommandTimingSink | None = None,
         frame_timing: FrameTimingSink | None = None,
@@ -325,7 +332,10 @@ class ModelBridge:
         behind the model's ``output`` handle, each a one-way call with plain
         arguments. ``failure`` receives the exception that ends the model's run
         loop, at most once, on the model thread — it is how the owner learns
-        the model died rather than idled. ``step`` receives each
+        the model died rather than idled. ``session_done`` is called on the
+        model thread once the model has handled a session's end, its
+        ``@session_ended`` hook included, and once more when its loop is over.
+        ``step`` receives each
         :class:`~reactor_runtime.core.CompletedStep` the model reports, on the
         model thread. ``step_refusal`` receives, on the model thread, each
         step a client requested that the model refused.
@@ -337,6 +347,7 @@ class ModelBridge:
             media_ops: Operations over the downstream media consumers, for
                 the model's ``output`` handle.
             failure: Sink for an unrecoverable crash of the model's run loop.
+            session_done: Told that the model is done with the session that ended.
             step: Sink for each step the model reports finished.
             command_timing: Sink for how long each command waited and ran.
             frame_timing: Sink for a frame's time in a stage only the model
@@ -361,6 +372,7 @@ class ModelBridge:
         )
         self._model._bind_timing(command_timing=command_timing, frame_timing=frame_timing)
         self._model._bind_step_refusal(step_refusal)
+        self._model._bind_session_done(session_done)
         if step_results is not None:
             self._model._bind_step_results(step_results)
         if artifacts is not None:

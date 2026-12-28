@@ -161,6 +161,12 @@ def session_ended(func: Callable[..., Any]) -> Callable[..., Any]:
     Scoped to the whole session, not a single client: it fires when the session
     itself ends, distinct from a client leaving. Use ``@disconnected`` for
     per-client teardown.
+
+    It runs after the session's connections have closed. The runtime stays
+    ``closing``, and starts no other session, until the hook returns or raises.
+    There is no time limit, so bound any wait in the hook: one that never returns
+    keeps the runtime from serving again. A runtime that is told to shut down
+    waits for the hook for its grace period, 30 seconds by default.
     """
     setattr(func, SESSION_ENDED_ATTR, True)
     return func

@@ -55,7 +55,7 @@ class ClipModel(ReactorApp):
 
 
 async def _until_the_session_ended(harness: Harness) -> list[dict[str, Any]]:
-    """Run a two-step session, and return every fact up to the one its end hook causes."""
+    """Run a two-step session, and return every fact up to the one that frees the runtime."""
     journal = JournalReader(harness.runner)
     seen: list[dict[str, Any]] = []
     try:
@@ -63,7 +63,7 @@ async def _until_the_session_ended(harness: Harness) -> list[dict[str, Any]]:
             "/start_session", json={"session_id": _SESSION_ID, "steps": 2}
         )
         assert response.status_code == 200
-        while not seen or seen[-1]["detail"].get("path") != "summary":
+        while not seen or seen[-1]["event"] != "cleanup_complete":
             seen.append(await journal.next())
     finally:
         await journal.aclose()

@@ -77,7 +77,7 @@ from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.internal.bridge import ModelBridge
 from reactor_runtime.interface.internal.reactor_core import ArtifactOps, CommandTimes, MediaOps
 from reactor_runtime.interface.model.contract import ModelContract
-from reactor_runtime.log import get_logger, set_session_id, set_state
+from reactor_runtime.log import clear_session_id, get_logger, set_session_id, set_state
 from reactor_runtime.manifest import check_livekit_block, import_model_class, resolve_livekit
 from reactor_runtime.message_gateway import InboundCommand, InboundPush, MessageGateway
 from reactor_runtime.metrics import (
@@ -449,10 +449,11 @@ class Runner(ServiceComponent, ConnectionSink):
         # carries the model's own count, so one from an earlier session is
         # recognised and dropped.
         self._sessions_posted = 0
-        # Names the log's current session binding, so the release that follows a
-        # session retires that binding and not a later session's. Zero until the
-        # first session binds one.
-        self._log_binding = 0
+        # Set each time the model is done with the session that is closing.
+        self._model_done = asyncio.Event()
+        # Cleared for good once the process is going down, when a hook that has
+        # not returned must not hold it.
+        self._waits_for_model = True
         self._accepting = True
         # The transports mounted on the HTTP surface, as the descriptor lists them.
         self._transports: list[dict[str, str]] = []
@@ -536,6 +537,7 @@ class Runner(ServiceComponent, ConnectionSink):
                     set_depth=self._set_media_depth,
                 ),
                 failure=self._on_model_failure,
+                session_done=self._on_session_done,
                 step=self._on_step_completed,
                 command_timing=self._on_command_timing,
                 frame_timing=self._on_frame_timing,
@@ -588,8 +590,9 @@ class Runner(ServiceComponent, ConnectionSink):
     async def drain(self) -> None:
         """Stop accepting new sessions and let an active one end on grace.
 
-        A running session is asked to stop and given the grace period to unwind
-        to ready; the model itself stays up until :meth:`stop`. The stop carries
+        A running session is asked to stop. It, or one that was closing already,
+        is given the grace period to unwind to ready, its ``@session_ended`` hook
+        included; the model itself stays up until :meth:`stop`. The stop carries
         a close reason authored here — the runtime initiates this stop, so the
         runtime words it — and the clients are told before their connections
         close, the same notice a platform-reasoned stop sends.
@@ -601,7 +604,7 @@ class Runner(ServiceComponent, ConnectionSink):
                 reason=EndReason.STOPPED,
                 close_reason=_DRAIN_CLOSE_REASON,
             )
-            await self._await_ready(self._cfg.grace_period)
+        await self._await_closed(self._cfg.grace_period)
 
     async def stop(self) -> None:
         """Release the model, bringing its thread down last.
@@ -609,7 +612,10 @@ class Runner(ServiceComponent, ConnectionSink):
         Any session teardown still in flight is awaited first, so connection
         closes finish before the model thread goes down — the model is the last
         thing released even when ``stop`` races a session that is still closing.
+        A ``@session_ended`` hook still running had its time in :meth:`drain`, and
+        is not waited for.
         """
+        self._stop_waiting_for_model()
         self._cancel_orphan_timeout()
         task = self._cancel_runtime_stats()
         if task is not None:
@@ -624,16 +630,16 @@ class Runner(ServiceComponent, ConnectionSink):
         if self._bridge is not None:
             await self._bridge.stop()
 
-    async def _await_ready(self, grace: float) -> None:
-        """Wait up to *grace* seconds for the session to unwind to ready.
+    async def _await_closed(self, grace: float) -> None:
+        """Wait up to *grace* seconds for a closing session to be over, in ready or terminated.
 
         The loop yields to the event loop before testing the deadline, so even a
-        zero grace period gives an already-scheduled cleanup a turn to run rather
-        than returning while the session is still closing.
+        zero grace period gives the clean-up already scheduled a turn to run. A
+        session still closing at the deadline finishes in :meth:`stop`.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + grace
-        while self._sm.current_state is not SessionState.READY:
+        while self._sm.current_state is SessionState.CLOSING:
             await asyncio.sleep(0)
             if loop.time() >= deadline:
                 return
@@ -1421,6 +1427,23 @@ class Runner(ServiceComponent, ConnectionSink):
         if lost_model_server:
             detail["cause"] = EvictionCause.MODEL_SERVER_LOST
         self._sm.send(SessionEvent.EVICTION, **detail)
+
+    def _on_session_done(self) -> None:
+        """End the wait for the model to handle a session's end, hopping onto the loop.
+
+        The hop puts it behind every fact the hook journalled the same way, so
+        those are on the egress stream before the session unwinds to ready.
+        """
+        loop = self._loop
+        if loop is not None:
+            # The model's loop can outlive the runtime's at shutdown.
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._model_done.set)
+
+    def _stop_waiting_for_model(self) -> None:
+        """Let a closing session finish without its hook, now and from here on."""
+        self._waits_for_model = False
+        self._model_done.set()
 
     def _fail_initialization(self, error: BaseException) -> None:
         """End a boot whose model did not come up, carrying the error as its detail."""
@@ -2383,11 +2406,12 @@ class Runner(ServiceComponent, ConnectionSink):
         that changes the state re-arms the orphan timer for the state just
         entered, so a session left without a client closes itself; entering
         ``CLOSING`` clears the session's uploaded files, tears the connections
-        down, and, once they have closed, unwinds the session to ready, carrying
-        the end reason through; and entering ``TERMINATED`` asks the service to
-        bring the process down, as a failure for an eviction that carries an
-        error (a crashed model loop) and clean for any other end (a model that
-        refused to load, or an idle eviction). A crash evicts straight to
+        down, and, once they have closed and the model is done with the session,
+        unwinds it to ready, carrying the end reason through; and entering
+        ``TERMINATED`` asks the service to bring the process down, as a failure
+        for an eviction that carries an error (a crashed model loop) and clean
+        for any other end (a model that refused to load, or an idle eviction). A
+        crash evicts straight to
         ``TERMINATED`` without passing through ``CLOSING``, so that move runs the
         same teardown on its way out — minus the ``CLEANUP_COMPLETE`` unwind,
         which would declare a dead model ready again. Real moves log at info; journal
@@ -2399,12 +2423,9 @@ class Runner(ServiceComponent, ConnectionSink):
         touch them; both the log's
         session context and the recorder's directory read it from there. Binding
         the log context is also part of this boundary, so every record written
-        while a session is live names it, the opening move included. The release
-        travels differently: it rides the ``SessionEnded``
-        event into the model, whose dispatch retires the binding once the
-        ``@session_ended`` hook has returned. A terminal move dispatches no
-        ``SessionEnded`` and releases nothing — the process is exiting, and its
-        last records belong to the session that brought it down. The log's state
+        while a session is live names it, the opening and the closing move
+        included. A terminal move releases nothing — the process is exiting, and
+        its last records belong to the session that brought it down. The log's state
         context re-stamps here too, before the move's own line, so a record
         reads the state the process was in when it was written.
         """
@@ -2412,7 +2433,7 @@ class Runner(ServiceComponent, ConnectionSink):
             params = transition.detail.get("params", {})
             self._recording_id = _recording_id_from(params)
             self._session_start = parse_session_start(params)
-            self._log_binding = set_session_id(self._recording_id)
+            set_session_id(self._recording_id)
             with self._step_messages_lock:
                 self._step_messages.clear()
         if transition.from_state is not transition.to_state:
@@ -2454,6 +2475,7 @@ class Runner(ServiceComponent, ConnectionSink):
             self._client_stats.clear()
             self._spawn_teardown(self._close_session(reason))
         if entered and transition.to_state is SessionState.TERMINATED:
+            self._stop_waiting_for_model()
             if transition.event is SessionEvent.EVICTION and self._loop is not None:
                 self._uploads.clear()
                 self._starting_input_done.set()
@@ -2632,13 +2654,7 @@ class Runner(ServiceComponent, ConnectionSink):
             )
         if transition.is_session_end:
             self._pushed_streams.reset()
-            reason = transition.detail.get("reason", EndReason.STOPPED)
-            bridge.dispatch_reactor_event(
-                # The event carries the log binding so its dispatch — the point
-                # where the @session_ended hook has provably returned — is what
-                # retires it, on the model thread.
-                SessionEnded(self._session_id, reason, self._log_binding)
-            )
+            clear_session_id()
         if transition.event is SessionEvent.CONNECTION_OPENED:
             bridge.dispatch_reactor_event(
                 ClientConnected(
@@ -2745,28 +2761,51 @@ class Runner(ServiceComponent, ConnectionSink):
         )
 
     async def _close_session(self, reason: EndReason) -> None:
-        """Close the session's connections and finish its recording, then mark cleanup complete.
+        """Close the session on every side, then mark cleanup complete.
 
-        Both run side by side, and ``CLEANUP_COMPLETE`` waits for both. Waiting
-        on the wires means the model thread :meth:`stop` releases last cannot go
-        while connection-close coroutines are still in flight. Waiting on the
-        recorder means every ``chunk_ready`` for the session, its final segment
-        included, is journalled before the session unwinds to ready, so a
-        consumer that stops following the session there has seen all of its
-        recording; it also keeps the next session's start from finding the
-        recorder still busy with this one. A wire or a recorder that fails to
-        close is logged rather than left to abort the teardown, so neither can
-        strand the session in ``CLOSING``. A session that was never recorded
-        waits on its wires alone, so its cleanup still completes within the
-        turn of the loop a zero grace period allows. How long closing the wires
-        took is logged before ``CLEANUP_COMPLETE``, with the error when a close
-        failed.
+        Its connections and its recording close first, side by side, and then the
+        model ends it (see :meth:`_end_model_session`). ``CLEANUP_COMPLETE``
+        waits for all three. Waiting on the wires means the model thread
+        :meth:`stop` releases last cannot go while connection-close coroutines
+        are still in flight. Waiting on the recorder means every ``chunk_ready``
+        for the session, its final segment included, is journalled before the
+        session unwinds to ready, so a consumer that stops following the session
+        there has seen all of its recording; it also keeps the next session's
+        start from finding the recorder still busy with this one. A wire or a
+        recorder that fails to close is logged rather than left to abort the
+        teardown, so neither can strand the session in ``CLOSING``. Waiting on
+        the model means no hook of this session runs inside the next one. How
+        long closing the wires took is logged before ``CLEANUP_COMPLETE``, with
+        the error when a close failed.
         """
         if self._recorder.recording:
             await asyncio.gather(self._close_connections(reason), self._finish_recording())
         else:
             await self._close_connections(reason)
+        await self._end_model_session(reason)
         self._sm.send(SessionEvent.CLEANUP_COMPLETE, reason=reason)
+
+    async def _end_model_session(self, reason: EndReason) -> None:
+        """Tell the model its session ended, and wait until it is done with it.
+
+        The model is done once its ``@session_ended`` hook returned or raised. The
+        wait has no limit of its own, as no other hook has one: it ends early only
+        when the process goes down or the model's loop is over. A session evicted
+        while it closed has no model left to tell.
+        """
+        if self._bridge is None or self._sm.current_state is not SessionState.CLOSING:
+            return
+        self._model_done.clear()
+        started = time.monotonic()
+        self._bridge.dispatch_reactor_event(SessionEnded(self._session_id, reason))
+        if not (self._waits_for_model and self._bridge.handles_events):
+            return
+        await self._model_done.wait()
+        hook_s = round(time.monotonic() - started, 3)
+        if self._waits_for_model:
+            logger.info("model finished the session", hook_s=hook_s)
+        elif self._sm.current_state is SessionState.CLOSING:
+            logger.warning("shutting down with @session_ended still running", hook_s=hook_s)
 
     async def _close_connections(self, reason: EndReason) -> None:
         """Close every connection, logging a failure instead of raising it.
