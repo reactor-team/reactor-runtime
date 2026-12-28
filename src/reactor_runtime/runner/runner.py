@@ -70,6 +70,7 @@ from reactor_runtime.core import (
     UploadedFile,
 )
 from reactor_runtime.core.local_file import discard_files
+from reactor_runtime.core.saved_files import is_session_id
 from reactor_runtime.event_stream import EventStream
 from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.internal.bridge import ModelBridge
@@ -159,14 +160,6 @@ def _recording_id_from(params: Mapping[str, Any]) -> str:
     process never overwrite each other.
     """
     return str(params.get("session_id") or uuid.uuid4())
-
-
-def _is_recording_id(session_id: str) -> bool:
-    """Return whether *session_id* is a lowercase UUID, the only id a recording takes."""
-    try:
-        return str(uuid.UUID(session_id)) == session_id
-    except ValueError:
-        return False
 
 
 # The most characters of an error's text the journal carries. A failed load can
@@ -2558,7 +2551,7 @@ class Runner(ServiceComponent, ConnectionSink):
         recorded under a fresh UUID, which ``chunk_ready`` and every clip carry.
         """
         recording_id = self._recording_id
-        if not _is_recording_id(recording_id):
+        if not is_session_id(recording_id):
             recording_id = str(uuid.uuid4())
             logger.info(
                 "session id is not a lowercase UUID; recording it under a fresh id",

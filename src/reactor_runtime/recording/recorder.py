@@ -46,6 +46,7 @@ import numpy as np
 import numpy.typing as npt
 
 from reactor_runtime.core import MediaBundle, MediaChunk, RecordingConfig, TrackKind
+from reactor_runtime.core.saved_files import Reaper, is_session_id
 from reactor_runtime.log import get_logger
 from reactor_runtime.recording.chunk_encoder import (
     ChunkEncoder,
@@ -112,8 +113,6 @@ _HLS_MEDIA_TYPE = "application/vnd.apple.mpegurl"
 # session cannot read an earlier one's bytes. Only a finished recording (one
 # that carries its completion marker) ages out; the live one is never touched.
 _RETENTION_SECONDS = 300.0
-# How often the reaper sweeps the recordings root for aged-out directories.
-_REAP_INTERVAL_SECONDS = 30.0
 # How long the output must sit idle, at least, before a waiting clip's open
 # segment is sealed. The bound that applies is usually the cadence below: a
 # model hands frames over in emissions, and the gap between two of them is not
@@ -128,11 +127,6 @@ _IDLE_CADENCE_FACTOR = 1.5
 # pause is one long gap among regular ones, so a robust middle of a few recent
 # gaps follows the model's cadence without being stretched by a pause.
 _CADENCE_WINDOW = 5
-# A recording id is a lowercase UUID. Validating an id against this shape before
-# joining it onto the recordings root closes the path-traversal vector on
-# ``start`` (which empties the directory) and on ``/clips`` and
-# ``/clips/chunks/{id}/{file}``.
-_SESSION_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 # init plus the zero-padded fMP4 segments the encoder produces; anything else is
 # not a recording artifact. A segment still being written carries a ``.tmp``
 # suffix, so it never matches.
@@ -320,8 +314,7 @@ class Recorder:
         # The process-lifetime reaper that ages finished recordings out of the
         # root. Started once the root is materialised and stopped by close(); it
         # outlives any one session, so it is not reset between them.
-        self._reaper_thread: threading.Thread | None = None
-        self._reaper_stop = threading.Event()
+        self._reaper = Reaper("recording-reaper", self._reap_expired)
         # Orders a start's claim of the active directory against the reaper's
         # decision to delete one, so a sweep already in flight when a session
         # starts cannot remove the directory that session has just claimed.
@@ -413,7 +406,7 @@ class Recorder:
         """
         if not self._config.enabled or self._started:
             return
-        if not _SESSION_ID_RE.match(session_id):
+        if not is_session_id(session_id):
             raise ValueError(f"a recording id must be a lowercase UUID, got {session_id!r}")
         self._reset_session_state()
         if self._root is None:
@@ -423,7 +416,7 @@ class Recorder:
                 else Path(tempfile.mkdtemp(prefix="reactor-recordings-"))
             )
             self._root.mkdir(parents=True, exist_ok=True)
-        self._ensure_reaper()
+        self._reaper.start()
         self._session_id = session_id
         # A session recorded under an id used before would inherit that run's
         # files: its completion marker reads as finished, its part markers
@@ -533,32 +526,9 @@ class Recorder:
         process teardown rather than on each session's stop. Blocks briefly while
         the reaper thread joins, so the runner runs it off the event loop.
         """
-        self._reaper_stop.set()
-        reaper = self._reaper_thread
-        self._reaper_thread = None
-        if reaper is not None:
-            reaper.join(timeout=2.0)
+        self._reaper.stop()
 
     # -- retention ------------------------------------------------------------
-
-    def _ensure_reaper(self) -> None:
-        """Start the retention reaper once the root exists, at most once."""
-        if self._reaper_thread is not None:
-            return
-        self._reaper_stop.clear()
-        self._reaper_thread = threading.Thread(
-            target=self._reap_loop, name="recording-reaper", daemon=True
-        )
-        self._reaper_thread.start()
-
-    def _reap_loop(self) -> None:
-        """Sweep aged-out recordings from the root until close() stops the reaper."""
-        while not self._reaper_stop.is_set():
-            try:
-                self._reap_expired(time.time())
-            except Exception:
-                logger.exception("recording reaper sweep failed")
-            self._reaper_stop.wait(_REAP_INTERVAL_SECONDS)
 
     def _reap_expired(self, now: float) -> None:
         """Delete every finished recording whose retention window has passed.
@@ -1193,7 +1163,7 @@ class Recorder:
         Raises:
             ValueError: If the marker range is malformed.
         """
-        if self._root is None or not _SESSION_ID_RE.match(session_id):
+        if self._root is None or not is_session_id(session_id):
             return Gone()
         if not (math.isfinite(start) and start >= 0):
             raise ValueError("start must be a finite non-negative number")
@@ -1243,7 +1213,7 @@ class Recorder:
         Raises:
             ClipSessionGoneError: If the recording id is malformed or unknown.
         """
-        if self._root is None or not _SESSION_ID_RE.match(session_id):
+        if self._root is None or not is_session_id(session_id):
             raise ClipSessionGoneError(session_id)
         session_dir = self._root / session_id
         if not session_dir.is_dir():

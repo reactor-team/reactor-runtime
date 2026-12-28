@@ -8,8 +8,9 @@ model's own file kept as it is; any extra files the model added; and a
 the runtime encoded.
 """
 
+from reactor_runtime.core.saved_files import content_type_of
 from reactor_runtime.step_results.mp4 import write_mp4
-from reactor_runtime.step_results.store import SavedStep, StepStore, content_type_of
+from reactor_runtime.step_results.store import SavedStep, StepStore
 from reactor_runtime.step_results.usage import VideoUsage
 
 __all__ = ["SavedStep", "StepStore", "VideoUsage", "content_type_of", "write_mp4"]
