@@ -8,9 +8,10 @@ The :class:`ReactorApp` the runtime drives. It declares the client contract
 :class:`WaypointResult` back.
 
 Every public field on :class:`WaypointState` is a command the client can send.
-The app writes two commands by hand: ``set_image`` takes the upload, decodes
-and fits it, and keeps only the fitted frame as the seed, and ``reset``
-restarts the world from the seed it already has.
+The app writes three commands by hand: ``set_image`` takes the upload, decodes
+and fits it, and keeps only the fitted frame as the seed, ``reset`` restarts the
+world from the seed it already has, and ``save_view`` saves the frame on screen
+as an artifact, a file the client downloads.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from waypoint_model import WaypointInput, WaypointModel, WaypointResult
 
 from reactor_runtime import (
     ApplicationError,
+    Artifact,
     ClientInfo,
     CommandError,
     InputField,
@@ -108,6 +110,9 @@ class WaypointState(InputState):
     _seed: np.ndarray | None = None
     _seed_id: int = 0
     _applied_seed_id: int | None = None
+    # What save_view saves: the last frame shown, and how many it saved so far.
+    _view: np.ndarray | None = None
+    _views_saved: int = 0
 
     def button_set(self) -> frozenset[int]:
         """Merge the action's keycodes with the extra buttons."""
@@ -132,6 +137,14 @@ class WaypointStatus(ModelMessage):
     def of(cls, state: WaypointState, step_index: int) -> WaypointStatus:
         """Build the snapshot from the live state and the model's step index."""
         return cls(has_image=state._seed is not None, paused=state.paused, step_index=step_index)
+
+
+class ViewSaved(ModelMessage):
+    """The answer to `save_view`: where to download the view."""
+
+    path: str = MessageField(
+        description="The path of the artifact that holds the view, in the file `view.png`."
+    )
 
 
 class Waypoint(ReactorApp):
@@ -181,6 +194,7 @@ class Waypoint(ReactorApp):
         result: WaypointResult = outcome.result
         self.state._applied_seed_id = result.seed_id
         self.last_index = result.index
+        self.state._view = result.frames[-1]
         if result.index % self.progress_interval == 0:
             await self.send(WaypointStatus.of(self.state, result.index))
         metadata = [{"step": result.index}] * result.frames.shape[0]
@@ -210,6 +224,7 @@ class Waypoint(ReactorApp):
         seed = await asyncio.to_thread(_fit, decoded)
         self.state._seed = seed
         self.state._seed_id += 1
+        self.state._view = None
         self.output.flush()
         logger.info("seed accepted", name=image.name, seed_id=self.state._seed_id)
         return WaypointStatus.of(self.state, -1)
@@ -219,9 +234,29 @@ class Waypoint(ReactorApp):
         """Forget the world. The next step sends the seed again."""
         self.engine.reset()
         self.state._applied_seed_id = None
+        self.state._view = None
         self.output.flush()
         self.last_index = -1
         return WaypointStatus.of(self.state, -1)
+
+    @event(
+        name="save_view",
+        description=(
+            "Save the last frame as a PNG to download. Replies `view_saved` with its "
+            "path. Fails with `no_view` before the world has a frame."
+        ),
+    )
+    async def save_view(self) -> ViewSaved:
+        """Encode the view off the loop and submit it, so it is complete once this replies."""
+        view = self.state._view
+        if view is None:
+            raise CommandError("no_view", "The world has no frame yet.")
+        self.state._views_saved += 1
+        # A block that ends without a submit, on an error say, discards the artifact.
+        async with Artifact.create(f"views/{self.state._views_saved}") as artifact:
+            await artifact.add(await asyncio.to_thread(_encode, view), name="view.png")
+            await artifact.submit(metadata={"step": self.last_index})
+        return ViewSaved(path=artifact.path)
 
     @connected
     async def on_connect(self, client: ClientInfo) -> None:
@@ -250,3 +285,10 @@ def _decode(data: bytes) -> Image.Image:
 def _fit(image: Image.Image) -> np.ndarray:
     """Fit a decoded image to the world's size."""
     return np.asarray(ImageOps.fit(image, (WIDTH, HEIGHT)), dtype=np.uint8)
+
+
+def _encode(frame: np.ndarray) -> bytes:
+    """Encode a frame as PNG."""
+    png = io.BytesIO()
+    Image.fromarray(frame).save(png, format="PNG")
+    return png.getvalue()

@@ -14,7 +14,7 @@ change after it, so the set is fixed.
 | --- | --- |
 | `starter` | One class that writes `generate()` alone, with the default hooks. The model `reactor init` scaffolds. |
 | `echo` | Client media in, the application/model split, a refusal in `process_input()`, batched output, per-frame metadata, and the reference for a stepped session. |
-| `waypoint` | A world model on a GPU: weights, a config file, an upload, hand-written commands, and messages to the client. |
+| `waypoint` | A world model on a GPU: weights, a config file, an upload, hand-written commands, messages to the client, and a file it saves for the client to download. |
 
 All three leave `run()` to the runtime, so each serves a streamed session and
 a stepped one with the same code. Keep it that way.
@@ -26,7 +26,7 @@ manifest block, or a session mode, show it in one example if one fits:
 
 1. Pick the example whose shape the feature belongs to. Client media, step
    behaviour, and stepped sessions go to `echo`. Weights, config, uploads,
-   and messages go to `waypoint`. `starter` takes only a feature that needs
+   messages, and saved files go to `waypoint`. `starter` takes only a feature that needs
    nothing beyond `generate()`: a change that adds `process_input()` or
    `process_output()` to it, or splits it in two files, removes its reason to
    exist.

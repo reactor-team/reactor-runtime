@@ -21,8 +21,11 @@ from PIL import Image
 from waypoint_model import NotSeeded, WaypointInput, WaypointModel, WaypointResult
 
 import waypoint
-from reactor_runtime import ApplicationError, StepOutcome, UploadedFile
+from reactor_runtime import ApplicationError, CommandError, StepOutcome, UploadedFile
+from reactor_runtime.artifacts import ArtifactStore, SubmittedArtifact
+from reactor_runtime.core import ArtifactsConfig
 from reactor_runtime.core.model import EndReason, SessionEnded, SessionStarted
+from reactor_runtime.interface.internal.reactor_core import RUNNING_MODEL, ArtifactOps
 from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.manifest import import_model_class, load_config
 from waypoint import Waypoint, WaypointOutput, WaypointState, WaypointStatus
@@ -113,7 +116,7 @@ def _loaded_model() -> tuple[WaypointModel, FakeEngine]:
 # -- the client contract ------------------------------------------------------
 
 
-def test_commands_are_the_state_setters_plus_reset() -> None:
+def test_commands_are_the_state_setters_plus_the_hand_written_ones() -> None:
     assert set(ModelContract.of(Waypoint).commands) == {
         "set_image",  # hand-written: the upload is decoded, not stored
         "set_paused",
@@ -123,6 +126,7 @@ def test_commands_are_the_state_setters_plus_reset() -> None:
         "set_mouse_y",
         "set_scroll_wheel",
         "reset",
+        "save_view",
     }
 
 
@@ -455,3 +459,46 @@ async def test_reset_and_session_end_reach_the_model_half() -> None:
     assert model.resets == 1
     await app._dispatch_reactor_event(SessionEnded("s", EndReason.STOPPED))
     assert model.resets == 2
+
+
+async def test_save_view_saves_the_last_frame_as_an_artifact(tmp_path: Path) -> None:
+    app, _, _ = _app()
+    submitted: list[SubmittedArtifact] = []
+    store = ArtifactStore(ArtifactsConfig(), submitted.append, root=tmp_path)
+    session_id = "7d9f5c1e-0000-4000-8000-000000000042"
+    store.start_session(1, session_id)
+    app._bind_artifacts(
+        ArtifactOps(
+            create=store.create,
+            add=store.add,
+            open_file=store.open_file,
+            submit=store.submit,
+            discard=store.discard,
+            end_session=store.end_session,
+        )
+    )
+    RUNNING_MODEL.set(app)
+    await app._dispatch_reactor_event(SessionStarted("s"))
+    with pytest.raises(CommandError, match="no frame yet") as refused:
+        await app.save_view()
+    assert refused.value.code == "no_view"
+
+    frames = np.zeros((4, 8, 8, 3), dtype=np.uint8)
+    frames[-1] = 200
+    await app.process_output(StepOutcome(result=WaypointResult(frames, index=5, seed_id=1)))
+    assert [(await app.save_view()).path for _ in range(2)] == ["views/1", "views/2"]
+
+    assert [artifact.path for artifact in submitted] == ["views/1", "views/2"]
+    records = store.submitted(session_id)
+    assert records is not None
+    assert records[0]["metadata"] == {"step": 5}
+    held = store.hold(session_id, "views/1/view.png")
+    assert held is not None
+    with Image.open(held.path) as view:
+        assert np.array_equal(np.asarray(view), frames[-1])
+    held.release()
+    # A new world starts without a view.
+    app.reset()
+    with pytest.raises(CommandError, match="no frame yet"):
+        await app.save_view()
+    store.close()
