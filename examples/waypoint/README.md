@@ -81,8 +81,9 @@ which the engine downloads from Hugging Face when the model loads.
 ## Commands
 
 Every public field on `WaypointState` is a generated `set_<field>` command.
-`set_image` and `reset` are written by hand: the upload is decoded and fitted
-into the seed frame rather than stored, and a reset needs no field.
+`set_image`, `reset` and `save_view` are written by hand: the upload is decoded
+and fitted into the seed frame rather than stored, and the other two need no
+field.
 
 - `set_image` upload the seed frame (PNG or JPEG, fitted to 1280x720). The
   next step starts a new world from it.
@@ -95,15 +96,33 @@ into the seed frame rather than stored, and a reset needs no field.
   keep the view still.
 - `set_scroll_wheel` `-1`, `0`, or `1`, held until changed.
 - `reset` restart the world from the current seed frame.
+- `save_view` save the last frame as a PNG to download (see
+  [Saved views](#saved-views)).
 
 Every control is held: the model reads the current value of each field on
 every step, so a client sends a value once and sends the rest value when the
 input stops, the way a held key or a joystick axis works.
 
-The model sends one message, `waypoint_status`, on connect, as the reply to
+The model sends `waypoint_status` on connect, as the reply to
 `set_image` and `reset`, and every 50 steps: whether a seed is set, whether
 generation is paused, and the index of the last completed step. Each frame on
 `main_video` carries `{"step": n}` as metadata.
+
+## Saved views
+
+`save_view` shows how a model hands a client a file: it saves the last frame with
+`Artifact`, at the path `views/1`, then `views/2`, and so on. The command answers
+with a `view_saved` message once the file is complete, and the client downloads it
+over HTTP, also after the session has ended:
+
+```sh
+curl localhost:8080/sessions/$SESSION/artifacts                      # what was saved
+curl localhost:8080/sessions/$SESSION/artifacts/views/1/view.png -o view.png
+```
+
+`$SESSION` is the `session_id` given to `POST /start_session`. A session started
+without one gets one from the runtime, and the `artifact_submitted` entry on
+`GET /events` carries it. The runtime keeps an artifact for 30 minutes.
 
 ## Stepped session
 
