@@ -97,8 +97,9 @@ class SessionEvent(Enum):
     one phase otherwise silent, since the runner emits nothing until it leaves
     ``CREATED`` on ``INITIALIZATION_SUCCESS``.
 
-    ``CHUNK_READY``, ``CLIP_READY``, ``COMMAND``, ``ERROR``, ``METRIC``,
-    ``STEP_COMPLETED``, and ``STEP_RESULT_READY`` are the journal-only events
+    ``ARTIFACT_SUBMITTED``, ``CHUNK_READY``, ``CLIP_READY``, ``COMMAND``,
+    ``ERROR``, ``METRIC``, ``STEP_COMPLETED``, and ``STEP_RESULT_READY`` are the
+    journal-only events
     (:data:`JOURNAL_EVENTS`): facts recorded for an external consumer rather
     than moves of the lifecycle. Each is a pure
     self-loop legal in **every** state — a journal fact must never be silently
@@ -119,6 +120,7 @@ class SessionEvent(Enum):
     CONNECTION_ANSWERED = auto()
     CLEANUP_COMPLETE = auto()
     EVICTION = auto()
+    ARTIFACT_SUBMITTED = auto()
     CHUNK_READY = auto()
     CLIP_READY = auto()
     COMMAND = auto()
@@ -130,6 +132,7 @@ class SessionEvent(Enum):
 
 JOURNAL_EVENTS: frozenset[SessionEvent] = frozenset(
     {
+        SessionEvent.ARTIFACT_SUBMITTED,
         SessionEvent.CHUNK_READY,
         SessionEvent.CLIP_READY,
         SessionEvent.COMMAND,

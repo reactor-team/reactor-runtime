@@ -372,6 +372,15 @@ Each names the public symbol whose docstring states it.
   `reactor_runtime.LocalFile`, kept byte for byte; a step with no frames can
   supply its `output.mp4` that way. A `LocalFile` returned here is copied after
   `process_output()` returns, so the file must outlive the method.
+- **`reactor_runtime.Artifact` saves files for a client to fetch.** A model
+  creates one at a path, `await`s `add()` for each finished file or its bytes,
+  and `await`s `submit()` once; the artifact is then complete and never changes.
+  `add()` and `submit()` are async, so call them from `process_output()`, a
+  command handler, a session hook or `run()`, never from `generate()`. Use it
+  for an output that spans many steps, and `StepCompleted.files` for one that
+  belongs to a step. `runtime.artifacts` in `reactor.yaml` sets the limits
+  (`reactor_runtime.core.ArtifactsConfig`). This interface is experimental and
+  may change in a minor release.
 - **`reactor_runtime.OutputStream.flush`**: `self.output.flush(hold=True)` drops
   queued frames and keeps the last one on screen instead of cutting to black;
   `flush()` cuts. With `tracks`, only the named output tracks are dropped and

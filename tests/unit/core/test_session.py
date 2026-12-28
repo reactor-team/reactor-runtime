@@ -28,8 +28,9 @@ def test_transition_is_stamped_with_epoch_milliseconds() -> None:
     assert before <= t.ts_ms <= after
 
 
-def test_journal_events_are_the_seven_feature_signals() -> None:
+def test_journal_events_are_the_eight_feature_signals() -> None:
     expected = {
+        SessionEvent.ARTIFACT_SUBMITTED,
         SessionEvent.CHUNK_READY,
         SessionEvent.CLIP_READY,
         SessionEvent.COMMAND,

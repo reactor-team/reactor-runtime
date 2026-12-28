@@ -422,7 +422,7 @@ class ReactorApp(ReactorCore):
             async with self._step_lock:
                 # The step belongs to the session it began in, even if
                 # that session ends while it emits.
-                session = self._sessions_started
+                session = self._enter_session()
                 # 2. The application gate.
                 input_started = time.perf_counter()
                 try:
@@ -554,7 +554,7 @@ class ReactorApp(ReactorCore):
         ``process_output()`` returns, with the request it answers.
         """
         async with self._step_lock:
-            session = self._sessions_started
+            session = self._enter_session()
             self._write_step_media(request, session)
             try:
                 input = await self.process_input()
@@ -894,7 +894,8 @@ class ReactorApp(ReactorCore):
         checks the gate between units of work stops at the next boundary
         instead of waiting for the hook to take the step lock.
         :meth:`_before_session_ended` runs under the same lock acquisition,
-        just before the hook.
+        just before the hook. Artifacts the session did not submit are discarded
+        just after it, so the hook can still submit one.
         """
         hooks = self.__reactor_contract__.lifecycle
         if isinstance(event, ClientConnected):
@@ -909,6 +910,7 @@ class ReactorApp(ReactorCore):
             self._clients.pop(event.conn_id, None)
         elif isinstance(event, SessionStarted):
             self._sessions_started += 1
+            self._enter_session()
             self._session_active = True
             self._starting_input_pending = event.starting_input
             self._stepped = event.stepped
@@ -933,6 +935,8 @@ class ReactorApp(ReactorCore):
             async with self._step_lock:
                 await self._before_session_ended()
                 await self._call_hook(hooks.session_ended, None)
+                if self._artifact_ops is not None:
+                    await asyncio.to_thread(self._artifact_ops.end_session, self._sessions_started)
                 self._clients.clear()
                 if self.__app_state__ is not None:
                     self.state = None

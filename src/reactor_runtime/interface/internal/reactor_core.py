@@ -70,6 +70,25 @@ while the step emits. An emit made outside a step leaves it unset and is
 stamped with the session the model is in when it emits.
 """
 
+RUNNING_MODEL: contextvars.ContextVar[ReactorCore | None] = contextvars.ContextVar(
+    "reactor_running_model", default=None
+)
+"""The model whose loop the code runs on, set for the life of the loop.
+
+A task and an ``asyncio.to_thread()`` call the model starts see it too. It is how
+a model's code reaches the runtime without holding its own model.
+"""
+
+CURRENT_SESSION: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "reactor_current_session", default=None
+)
+"""The session the running code works for, set by each loop that runs the model's hooks.
+
+A task and an ``asyncio.to_thread()`` call a hook starts keep the number of the
+session it ran in, also when they outlive it, so what they save cannot land in the
+next one. It is unset in a ``run()`` the author wrote, which serves every session.
+"""
+
 BroadcastSink = Callable[[ModelMessage], None]
 
 AddressedSink = Callable[[ConnId, "ModelMessage | CommandFailure | None", RequestId | None], None]
@@ -137,6 +156,35 @@ class MediaOps:
     flush: Callable[[bool, frozenset[str] | None], None]
     set_rate: Callable[[float], None]
     set_depth: Callable[[int], None]
+
+
+@dataclass(frozen=True)
+class ArtifactOps:
+    """Operations the runtime exposes over the files a model saves.
+
+    The model reaches them through :class:`~reactor_runtime.Artifact`. They may
+    be called from any thread. ``add`` and ``submit`` do disk work, so the model
+    side calls them from a worker thread, and what they raise reaches the model's
+    own call.
+
+    Attributes:
+        create: Reserve a path in the session of the given number, counted as the
+            model counts session starts, and return the key of the new artifact.
+        add: Put a file, given as its name and its contents or where it is on
+            disk, in the artifact of the given key. The flag asks to move the file
+            rather than copy it. The event is set once the caller no longer wants
+            the file.
+        submit: Complete an artifact with the given metadata.
+        discard: Delete an artifact that is not submitted.
+        end_session: Take no more artifacts of a session, and discard those it did
+            not submit.
+    """
+
+    create: Callable[[int, str], str]
+    add: Callable[[str, str, bytes | Path, bool, threading.Event], None]
+    submit: Callable[[str, dict[str, Any]], None]
+    discard: Callable[[str], None]
+    end_session: Callable[[int], None]
 
 
 class OutputStream:
@@ -456,6 +504,7 @@ class ReactorCore:
     _out_frame_timing: FrameTimingSink | None
     _out_step_refusal: StepRefusalSink | None
     _step_results: StepResultsConfig
+    _artifact_ops: ArtifactOps | None
     _sessions_started: int
     _last_emit_fps: float | None
     _media_ops: MediaOps | None
@@ -514,6 +563,7 @@ class ReactorCore:
         # How the runtime saves each finished step, as the manifest says; off
         # until the bridge binds the runtime's.
         self._step_results = StepResultsConfig()
+        self._artifact_ops = None
         # How many session starts the model has received, kept by the
         # subclass's dispatcher. A step report carries it, so the runtime can
         # set apart a late report from a session that has ended.
@@ -757,6 +807,19 @@ class ReactorCore:
         """
         self._step_results = config
 
+    def _enter_session(self) -> int:
+        """Return the number of the session under way, and have the calling loop work for it.
+
+        A loop calls it each time it takes up work, so the hooks it runs, and all
+        that they start, belong to that session.
+        """
+        CURRENT_SESSION.set(self._sessions_started)
+        return self._sessions_started
+
+    def _bind_artifacts(self, ops: ArtifactOps) -> None:
+        """Bind where the model's artifacts are kept. Called once by the bridge."""
+        self._artifact_ops = ops
+
     def bind_output(
         self,
         *,
@@ -988,6 +1051,7 @@ class ReactorCore:
         anything ``run()`` raised, which is still logged. That read is the
         last: a :meth:`crash` after it changes nothing.
         """
+        RUNNING_MODEL.set(self)
         # start_thread made the queue; a loop run without it makes its own.
         if self._inbound_q is None:
             self._inbound_q = asyncio.Queue()

@@ -135,6 +135,7 @@ def test_exact_metrics_cover_every_count() -> None:
         "live_step_decoders",
         "live_step_encoders",
         "live_local_files",
+        "live_open_artifacts",
         "live_recorder_threads",
         "live_input_streams",
         "live_avatar_replies",

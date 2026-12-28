@@ -167,6 +167,7 @@ class ReactorPipeline(ReactorApp):
             TypeError: The generator yielded something other than an
                 :class:`Output`, :data:`Idle`, or ``None``.
         """
+        self._enter_session()
         start = time.perf_counter()
         try:
             result = await gen.__anext__() if is_async else next(gen)

@@ -1131,7 +1131,7 @@ class ReactorRobotApp(ReactorApp):
         dropped.
         """
         async with self._step_lock:
-            session = self._sessions_started
+            session = self._enter_session()
             arrived_at = time.monotonic()
             written: dict[str, list[InputFrame]] = {}
             for track, frames in request.media_input.items():
@@ -1365,7 +1365,7 @@ class ReactorRobotApp(ReactorApp):
     async def _observe_now(self, envelope: CommandEnvelope) -> None:
         """Run one ``observe`` outside the queue and the step lock, timed as any command."""
         taken = time.monotonic()
-        session = self._sessions_started
+        session = self._enter_session()
         try:
             await self._run_command(envelope)
         finally:
@@ -1980,7 +1980,7 @@ class ReactorRobotApp(ReactorApp):
         self._reports.reset()
         for entry in self._observed.entries():
             self._push_state(entry)
-        served = self._sessions_started
+        served = self._enter_session()
 
         async def emit_views(outputs: Sequence[Output], interval_s: float | None) -> bool:
             # Frames queued before the gate dropped are not shown, and a tick
@@ -2070,7 +2070,7 @@ class ReactorRobotApp(ReactorApp):
             if not self._policy_on.is_set():
                 # Turned off while this step waited for the lock.
                 return True
-            session = self._sessions_started
+            session = self._enter_session()
             input_started = time.perf_counter()
             self._capture = None
             try:

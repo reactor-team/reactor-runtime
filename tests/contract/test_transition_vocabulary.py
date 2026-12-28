@@ -41,6 +41,7 @@ _EVENTS = frozenset(
         "connection_answered",
         "cleanup_complete",
         "eviction",
+        "artifact_submitted",
         "chunk_ready",
         "clip_ready",
         "command",
@@ -52,6 +53,7 @@ _EVENTS = frozenset(
 )
 _JOURNAL_FACTS = frozenset(
     {
+        "artifact_submitted",
         "chunk_ready",
         "clip_ready",
         "command",
@@ -352,6 +354,24 @@ def test_chunk_ready_detail_names_the_recording_and_segment_index() -> None:
         "idx": -1,
     }
     assert isinstance(payload["detail"]["idx"], int)
+
+
+def test_artifact_submitted_detail_names_the_session_path_and_files() -> None:
+    # The session may have ended by the time the model submits.
+    payload = _apply(
+        _machine("ready"),
+        SessionEvent.ARTIFACT_SUBMITTED,
+        session_id="7d9f5c1e-0000-0000-0000-000000000042",
+        path="clips/7",
+        files=["clip.mp4", "meta/info.json"],
+    )
+    assert payload is not None
+    assert payload["event"] == "artifact_submitted"
+    assert payload["detail"] == {
+        "session_id": "7d9f5c1e-0000-0000-0000-000000000042",
+        "path": "clips/7",
+        "files": ["clip.mp4", "meta/info.json"],
+    }
 
 
 def test_step_result_ready_detail_names_the_session_step_files_and_usage() -> None:
