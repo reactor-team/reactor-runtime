@@ -48,9 +48,12 @@ class Artifact:
 
     Nothing can be read before :meth:`submit`. After it the artifact is complete
     and never changes, and ``GET /events`` carries an ``artifact_submitted`` fact
-    with the session's id, the path and the names of the files. The files are kept
-    beside an ``artifact.json`` that lists them with the metadata, for 30 minutes,
-    whether or not the session is still running.
+    with the session's id, the path and the names of the files.
+    ``GET /sessions/{session_id}/artifacts`` lists the session's artifacts, and
+    ``GET /sessions/{session_id}/artifacts/{path}`` returns the ``artifact.json``
+    of one, with its files and metadata, or one file when its name follows the
+    path. They are kept for 30 minutes, whether or not the session is still
+    running.
 
     An artifact that is not submitted when the ``@session_ended`` hook returns is
     discarded. Submitting one inside that hook works, except while the runtime

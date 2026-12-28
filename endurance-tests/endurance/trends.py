@@ -129,8 +129,8 @@ class Sample:
     # Step file copies the runtime made and never released through close():
     # copies a step still holds, and copies garbage collection removed.
     live_local_files: int = 0
-    # What is still on disk of artifacts the model did not submit, with no client
-    # connected.
+    # What is still on disk of artifacts the model did not submit, and downloads that
+    # still hold a submitted one, with no client connected.
     live_open_artifacts: int = 0
     # The recorder's per-session threads still alive while no session is
     # being recorded: a recording that did not unwind with its session.

@@ -912,3 +912,116 @@ def test_a_callback_that_fails_does_not_undo_the_submit(tmp_path: Path) -> None:
 
     assert f"{key}/artifact.json" in _files(store)
     store.close()
+
+
+def test_a_session_lists_what_it_submitted_as_the_record_says(
+    make_store: Callable[..., ArtifactStore],
+) -> None:
+    store = make_store()
+    assert store.submitted(_SESSION) == []
+    assert store.submitted("another") is None
+    metadata = {"tags": ["x"]}
+    for path in ("b", "a"):
+        key = store.create(1, path)
+        store.add(key, "file", b"1")
+        store.submit(key, metadata)
+    metadata["tags"].append("changed later")
+    store.add(store.create(1, "open"), "file", b"1")
+
+    records = store.submitted(_SESSION)
+    assert records is not None
+    assert [record["path"] for record in records] == ["b", "a"]
+    held = store.hold(_SESSION, "b")
+    assert held is not None
+    assert json.loads(held.path.read_text()) == records[0]
+    assert records[0]["metadata"] == {"tags": ["x"]}
+
+
+def test_only_what_an_artifact_lists_is_found(make_store: Callable[..., ArtifactStore]) -> None:
+    store = make_store()
+    key = store.create(1, "clips/7")
+    store.add(key, "meta/info.json", b"{}")
+    store.add(store.create(1, "clips/8"), "file", b"1")
+    assert store.hold(_SESSION, "clips/7") is None
+    store.submit(key, {})
+
+    info = store.hold(_SESSION, "clips/7/meta/info.json")
+    assert info is not None
+    assert (info.path.read_bytes(), info.content_type) == (b"{}", "application/json")
+    for address in (
+        "",
+        "clips",
+        "clips/7/",
+        "clips/7/meta",
+        "clips/7/artifact.json",
+        "clips/7/../../secret",
+        "clips/8",
+        "clips/8/file",
+        "/clips/7",
+        "clips/7/" + "a/" * 100_000,
+    ):
+        assert store.hold(_SESSION, address) is None, address
+    assert store.hold("another", "clips/7") is None
+
+
+def test_the_longest_path_and_file_name_are_found(
+    make_store: Callable[..., ArtifactStore],
+) -> None:
+    longest = "/".join("a" * 8)
+    store = make_store()
+    key = store.create(1, longest)
+    store.add(key, longest, b"1")
+    store.submit(key, {})
+
+    held = store.hold(_SESSION, f"{longest}/{longest}")
+    assert held is not None
+    assert held.path.read_bytes() == b"1"
+    assert store.hold(_SESSION, f"{longest}/{longest}/a") is None
+
+
+@pytest.mark.parametrize("end", ["age_out", "start_session"])
+def test_a_file_being_read_stays_on_disk_until_its_last_reader_lets_go(
+    make_store: Callable[..., ArtifactStore], end: str
+) -> None:
+    store = make_store(max_disk_bytes=1)
+    key = store.create(1, "clips/7")
+    store.add(key, "a", b"1")
+    store.submit(key, {})
+    readers = [store.hold(_SESSION, "clips/7/a") for _ in range(2)]
+    if end == "age_out":
+        store._reap_expired(store._artifacts[key].submitted_at + 1801)
+    else:
+        store.start_session(2, _SESSION)
+
+    assert store.hold(_SESSION, "clips/7/a") is None
+    for reader in readers:
+        assert reader is not None
+        assert reader.path.read_bytes() == b"1"
+        reader.release()
+    assert _files(store) == {}
+    # Its bytes were on disk until then, so they counted until then.
+    assert store._disk_used == 0
+
+
+def test_an_aged_out_artifact_is_neither_listed_nor_found(
+    make_store: Callable[..., ArtifactStore],
+) -> None:
+    store = make_store()
+    key = store.create(1, "clips/7")
+    store.add(key, "a", b"1")
+    store.submit(key, {})
+    store._reap_expired(store._artifacts[key].submitted_at + 1801)
+
+    assert store.submitted(_SESSION) == []
+    assert store.hold(_SESSION, "clips/7/a") is None
+    store.end_session(1)
+    assert store.submitted(_SESSION) is None
+
+
+def test_a_session_that_saved_nothing_is_unknown_as_soon_as_it_ends(
+    make_store: Callable[..., ArtifactStore],
+) -> None:
+    store = make_store()
+    assert store.submitted(_SESSION) == []
+    store.end_session(1)
+    assert store.submitted(_SESSION) is None

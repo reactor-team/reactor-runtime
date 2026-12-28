@@ -380,9 +380,10 @@ Each names the public symbol whose docstring states it.
   file that grows over many steps, `open_file()` returns a plain Python file, and
   `submit()` closes it; the client then downloads one file. Use an artifact
   for an output that spans many steps, and `StepCompleted.files` for one that
-  belongs to a step. `runtime.artifacts` in `reactor.yaml` sets the limits
-  (`reactor_runtime.core.ArtifactsConfig`). This interface is experimental and
-  may change in a minor release.
+  belongs to a step. A client reads both over HTTP, artifacts from
+  `GET /sessions/{session_id}/artifacts`. `runtime.artifacts` in `reactor.yaml`
+  sets the limits (`reactor_runtime.core.ArtifactsConfig`). This interface is
+  experimental and may change in a minor release.
 - **`reactor_runtime.OutputStream.flush`**: `self.output.flush(hold=True)` drops
   queued frames and keeps the last one on screen instead of cutting to black;
   `flush()` cuts. With `tracks`, only the named output tracks are dropped and

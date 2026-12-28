@@ -8,7 +8,9 @@ from collections.abc import Iterable
 RECORD_FILE = "artifact.json"
 """The file that describes an artifact, written by the runtime."""
 
-_MAX_SEGMENTS = 8
+MAX_SEGMENTS = 8
+"""The most segments an artifact's path has, and a file's name too."""
+
 _SEGMENT_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
 
 
@@ -53,11 +55,11 @@ def overlapping(name: str, taken: Iterable[str]) -> str | None:
 def _check(what: str, value: str) -> None:
     segments = value.split("/") if isinstance(value, str) else []
     if (
-        not 1 <= len(segments) <= _MAX_SEGMENTS
+        not 1 <= len(segments) <= MAX_SEGMENTS
         or any(_SEGMENT_RE.fullmatch(segment) is None for segment in segments)
         or not {".", ".."}.isdisjoint(segments)
     ):
         raise ValueError(
-            f"{what} {value!r} must be 1 to {_MAX_SEGMENTS} segments joined by '/', "
+            f"{what} {value!r} must be 1 to {MAX_SEGMENTS} segments joined by '/', "
             "each of 1 to 128 letters, digits, '.', '_' or '-', and not '.' or '..'"
         )

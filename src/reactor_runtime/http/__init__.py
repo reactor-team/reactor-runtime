@@ -8,6 +8,7 @@ directly.
 """
 
 from reactor_runtime.http.routes import (
+    ArtifactRoutes,
     EgressRoutes,
     RecordingRoutes,
     SessionRoutes,
@@ -17,6 +18,7 @@ from reactor_runtime.http.routes import (
 from reactor_runtime.http.server import HealthServer, HttpServer
 
 __all__ = [
+    "ArtifactRoutes",
     "EgressRoutes",
     "HealthServer",
     "HttpServer",
