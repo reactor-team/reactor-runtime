@@ -5,6 +5,7 @@ The ``reactor.yaml`` manifest is the runtime's one configuration file:
 ``runtime.config`` points at the model's own config file, the
 ``runtime.recording`` block configures the recorder, the
 ``runtime.step_results`` block says how each finished step is saved, the
+``runtime.artifacts`` block limits what a model's artifacts hold, the
 ``runtime.livekit`` block says how a LiveKit room reaches the model, the
 ``runtime.webrtc`` block sizes the largest message a WebRTC connection carries,
 the ``runtime.model_server`` block names the model half of a model split in two,
@@ -36,6 +37,7 @@ from reactor_runtime.core import (
     MANIFEST_LIVEKIT,
     MAX_MAX_MESSAGE_BYTES,
     MIN_MAX_MESSAGE_BYTES,
+    ArtifactsConfig,
     LiveKitConfig,
     ModelServerConfig,
     RecordingConfig,
@@ -70,6 +72,7 @@ def load_config(manifest: Path) -> RuntimeConfig:
     model, ``model.name`` is the name it is published under, the
     ``runtime.recording`` block configures the recorder, the
     ``runtime.step_results`` block configures step results, the
+    ``runtime.artifacts`` block limits artifacts, the
     ``runtime.livekit`` block configures room sessions, the ``runtime.webrtc``
     block sizes WebRTC messages, and the
     ``runtime.model_server`` block with ``model.resources.sessions.shared_memory``
@@ -84,8 +87,8 @@ def load_config(manifest: Path) -> RuntimeConfig:
     Returns:
         A configuration naming the model the manifest points at, the name it
         publishes under, the path to its config file when present, the
-        recorder's settings, the step-results settings, the room settings, the
-        largest WebRTC message, and a split model's model server and
+        recorder's settings, the step-results settings, the artifact limits,
+        the room settings, the largest WebRTC message, and a split model's model server and
         shared-memory settings.
 
     Raises:
@@ -93,6 +96,7 @@ def load_config(manifest: Path) -> RuntimeConfig:
             carries no ``runtime.import``.
         ValueError: If a block the runtime refuses to guess about has the
             wrong shape: a ``step_results.queue`` below 1, a malformed
+            ``artifacts`` block, a malformed
             ``livekit`` block, a malformed ``webrtc`` block, a malformed
             ``model_server`` block, or a malformed
             ``model.resources.sessions.shared_memory`` block, or a
@@ -116,6 +120,7 @@ def load_config(manifest: Path) -> RuntimeConfig:
         config_path=_resolve_config_path(runtime, manifest),
         recording=_recording_from_manifest(runtime, document),
         step_results=_step_results_from_manifest(runtime),
+        artifacts=_artifacts_from_manifest(runtime),
         livekit=_livekit_from_manifest(runtime),
         model_server=_model_server_from_manifest(runtime),
         shared_memory=_shared_memory_from_manifest(document.get("model")),
@@ -522,6 +527,66 @@ def _step_results_from_manifest(runtime: dict[str, Any]) -> StepResultsConfig:
         audio_codec=str(audio.get("codec", defaults.audio_codec)),
         audio_bitrate_kbps=int(audio.get("bitrate_kbps", defaults.audio_bitrate_kbps)),
         queue=queue,
+    )
+
+
+_ARTIFACTS = "runtime.artifacts"
+_ARTIFACT_KEYS = ("max_artifact_size", "max_artifacts_per_session", "max_disk_size")
+
+
+def _artifacts_from_manifest(runtime: dict[str, Any]) -> ArtifactsConfig:
+    """Parse the manifest's ``runtime.artifacts`` block into an :class:`ArtifactsConfig`.
+
+    Each key is optional, and the sizes are Kubernetes resource quantities (see
+    :func:`_byte_quantity`)::
+
+        runtime:
+          artifacts:
+            max_artifact_size: 2Gi
+            max_artifacts_per_session: 1000
+            max_disk_size: 20Gi
+
+    An unknown key is refused rather than ignored: a misspelt limit would
+    otherwise stay at its default without a word.
+
+    Args:
+        runtime: The manifest's ``runtime`` section.
+
+    Returns:
+        The limits, each at its default when the manifest does not set it.
+
+    Raises:
+        ValueError: ``artifacts`` is not a mapping (an empty ``artifacts:``
+            included), names an unknown key, or holds a size that is not a
+            quantity of whole bytes or a count that is not an integer from 1.
+    """
+    if "artifacts" not in runtime:
+        return ArtifactsConfig()
+    block = runtime["artifacts"]
+    if not isinstance(block, dict):
+        raise ValueError(
+            f"{_ARTIFACTS} must be a block with any of {', '.join(_ARTIFACT_KEYS)}, got {block!r}"
+        )
+    unknown = sorted(set(block) - set(_ARTIFACT_KEYS), key=str)
+    if unknown:
+        raise ValueError(
+            f"{_ARTIFACTS} has unknown keys {unknown}; it takes {', '.join(_ARTIFACT_KEYS)}"
+        )
+    defaults = ArtifactsConfig()
+    count = block.get("max_artifacts_per_session", defaults.max_artifacts_per_session)
+    if type(count) is not int or count < 1:
+        raise ValueError(
+            f"{_ARTIFACTS}.max_artifacts_per_session must be an integer, at least 1, got {count!r}"
+        )
+    return ArtifactsConfig(
+        max_artifact_bytes=_byte_quantity(
+            f"{_ARTIFACTS}.max_artifact_size",
+            block.get("max_artifact_size", defaults.max_artifact_bytes),
+        ),
+        max_artifacts_per_session=count,
+        max_disk_bytes=_byte_quantity(
+            f"{_ARTIFACTS}.max_disk_size", block.get("max_disk_size", defaults.max_disk_bytes)
+        ),
     )
 
 

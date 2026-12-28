@@ -11,6 +11,7 @@ from reactor_runtime.core import (
     DEFAULT_MAX_MESSAGE_BYTES,
     DEFAULT_SHM_INPUT_BYTES,
     DEFAULT_SHM_OUTPUT_BYTES,
+    ArtifactsConfig,
     LiveKitBlockError,
     LiveKitConfig,
     LiveKitRpcMethod,
@@ -1037,6 +1038,54 @@ def test_load_config_refuses_a_webrtc_block_of_the_wrong_shape(
     manifest.write_text(_with_webrtc(block))
 
     with pytest.raises(ValueError, match=rf"^runtime\.{match}"):
+        load_config(manifest)
+
+
+def _with_artifacts(block: str) -> str:
+    return f"runtime:\n  import: world:World\n  {block}\n"
+
+
+def test_artifact_limits_default_to_2_gib_1000_and_20_gib(tmp_path: Path) -> None:
+    manifest = tmp_path / "reactor.yaml"
+    for text in (_MANIFEST, _with_artifacts("artifacts: {}")):
+        manifest.write_text(text)
+
+        assert load_config(manifest).artifacts == ArtifactsConfig(
+            max_artifact_bytes=2 << 30, max_artifacts_per_session=1000, max_disk_bytes=20 << 30
+        )
+
+
+def test_artifact_limits_are_read_from_the_manifest(tmp_path: Path) -> None:
+    manifest = tmp_path / "reactor.yaml"
+    manifest.write_text(
+        _with_artifacts(
+            "artifacts: {max_artifact_size: 512Mi, max_artifacts_per_session: 5, max_disk_size: 1G}"
+        )
+    )
+
+    assert load_config(manifest).artifacts == ArtifactsConfig(
+        max_artifact_bytes=512 << 20, max_artifacts_per_session=5, max_disk_bytes=10**9
+    )
+
+
+@pytest.mark.parametrize(
+    ("block", "match"),
+    [
+        ("artifacts:", r"must be a block with any of max_artifact_size, .*, got None"),
+        ("artifacts: {max_size: 1Gi}", r"has unknown keys \['max_size'\]"),
+        ("artifacts: {max_artifact_size: 0}", r"\.max_artifact_size must be a quantity"),
+        ("artifacts: {max_disk_size: 2GB}", r"\.max_disk_size must be a quantity"),
+        ("artifacts: {max_artifacts_per_session: 0}", r"\.max_artifacts_per_session must be"),
+        ("artifacts: {max_artifacts_per_session: true}", r"\.max_artifacts_per_session must be"),
+    ],
+)
+def test_load_config_refuses_an_artifacts_block_of_the_wrong_shape(
+    tmp_path: Path, block: str, match: str
+) -> None:
+    manifest = tmp_path / "reactor.yaml"
+    manifest.write_text(_with_artifacts(block))
+
+    with pytest.raises(ValueError, match=rf"^runtime\.artifacts ?{match}"):
         load_config(manifest)
 
 
