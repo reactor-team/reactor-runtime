@@ -376,7 +376,9 @@ Each names the public symbol whose docstring states it.
   creates one at a path, `await`s `add()` for each finished file or its bytes,
   and `await`s `submit()` once; the artifact is then complete and never changes.
   `add()` and `submit()` are async, so call them from `process_output()`, a
-  command handler, a session hook or `run()`, never from `generate()`. Use it
+  command handler, a session hook or `run()`, never from `generate()`. For a
+  file that grows over many steps, `open_file()` returns a plain Python file, and
+  `submit()` closes it; the client then downloads one file. Use an artifact
   for an output that spans many steps, and `StepCompleted.files` for one that
   belongs to a step. `runtime.artifacts` in `reactor.yaml` sets the limits
   (`reactor_runtime.core.ArtifactsConfig`). This interface is experimental and

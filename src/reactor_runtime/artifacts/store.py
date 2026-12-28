@@ -22,13 +22,13 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, auto
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from reactor_runtime.artifacts.names import (
     RECORD_FILE,
@@ -88,6 +88,10 @@ class _Artifact:
     state: _State = _State.OPEN
     # The entry of each file, by name, as artifact.json lists it.
     files: dict[str, FileEntry] = field(default_factory=dict)
+    # The names of the files the model writes itself, and those it has open. Their
+    # size is known, and counted, once it submits.
+    written: set[str] = field(default_factory=set)
+    handles: list[IO[Any]] = field(default_factory=list)
     # The bytes of its files that count against the limits.
     size: int = 0
     # How many calls need the folder to stay, whatever becomes of the artifact.
@@ -306,6 +310,46 @@ class ArtifactStore:
         if move and isinstance(source, Path):
             source.unlink(missing_ok=True)
 
+    def open_file(self, key: str, name: str, mode: str, options: Mapping[str, Any]) -> IO[Any]:
+        """Open a file of an artifact for the model to write itself.
+
+        The file belongs to the artifact: whatever ends the artifact closes it, and
+        nothing can come between the check that the artifact is open and the file.
+
+        Args:
+            key: The artifact.
+            name: The file's name in the artifact. A name opened before can be opened
+                again.
+            mode: The mode, as the built-in ``open()`` takes it.
+            options: What else ``open()`` takes.
+
+        Raises:
+            ValueError: *name* breaks the rules of
+                :func:`~reactor_runtime.artifacts.names.check_file_name`.
+            FileExistsError: The artifact has another file that *name* equals,
+                sits inside, or contains.
+            RuntimeError: The artifact was submitted or discarded.
+            OSError: The file cannot be opened.
+        """
+        check_file_name(name)
+        artifact = self._artifact(key)
+        with self._lock:
+            self._check_open(artifact)
+            self._check_free(artifact, name, artifact.written - {name})
+            with _place_for(artifact, name) as target:
+                try:
+                    file = open(target, mode, **options)  # noqa: SIM115 - closed with the artifact
+                except BaseException:
+                    # open() can make the file and then fail, on an encoding say.
+                    if name not in artifact.written:
+                        target.unlink(missing_ok=True)
+                    raise
+            artifact.written.add(name)
+            # A model can open one file at every step, so forget those it closed.
+            artifact.handles = [handle for handle in artifact.handles if not handle.closed]
+            artifact.handles.append(file)
+        return file
+
     def submit(self, key: str, metadata: dict[str, Any]) -> None:
         """Complete an artifact, so that it can be read and never changes again.
 
@@ -319,11 +363,13 @@ class ArtifactStore:
         Raises:
             TypeError: *metadata* is not a dict, or holds a value JSON has no
                 form for.
-            ValueError: The artifact has no files, or *metadata* holds a number
-                JSON has no form for, such as NaN.
+            ValueError: The artifact has no files, the files the model wrote make it
+                larger than it may be, or *metadata* holds a number JSON has no
+                form for, such as NaN.
             RuntimeError: The artifact was submitted or discarded, one of its
                 files is still being added, or the runtime is shutting down.
-            OSError: The artifact cannot be written.
+            OSError: The artifact cannot be written, or the files the model wrote
+                take more room than there is left for artifacts.
         """
         if not isinstance(metadata, dict):
             raise TypeError(f"artifact metadata must be a dict, got {type(metadata).__name__}")
@@ -331,7 +377,13 @@ class ArtifactStore:
         metadata = json.loads(json.dumps(metadata, allow_nan=False))
         artifact = self._artifact(key)
         with self._work(), self._submitting(artifact):
-            by_name = artifact.files
+            self._close_handles(artifact)
+            written = {
+                name: file_entry(artifact.folder / name, name)
+                for name in artifact.written
+                if (artifact.folder / name).is_file()
+            }
+            by_name = artifact.files | written
             if not by_name:
                 raise ValueError(f"artifact {artifact.path!r} has no files")
             files = [by_name[name] for name in sorted(by_name)]
@@ -344,14 +396,16 @@ class ArtifactStore:
                 "files": files,
                 "metadata": metadata,
             }
-            _write_record(artifact.folder, record)
-            with self._lock:
-                # A later session under the same id can have deleted the artifact.
-                if artifact.state is _State.GONE:
-                    raise RuntimeError(f"artifact {artifact.path!r} was discarded")
-                artifact.folder = artifact.folder.rename(artifact.folder.with_name(key))
-                artifact.submitted_at = now
-                artifact.state = _State.SUBMITTED
+            with self._room_for(artifact, sum(entry["size"] for entry in written.values())):
+                _write_record(artifact.folder, record)
+                with self._lock:
+                    # A later session under the same id can have deleted the artifact.
+                    if artifact.state is _State.GONE:
+                        raise RuntimeError(f"artifact {artifact.path!r} was discarded")
+                    artifact.folder = artifact.folder.rename(artifact.folder.with_name(key))
+                    artifact.files = by_name
+                    artifact.submitted_at = now
+                    artifact.state = _State.SUBMITTED
             submitted = SubmittedArtifact(
                 session_id=artifact.session.session_id,
                 path=artifact.path,
@@ -362,17 +416,21 @@ class ArtifactStore:
             except Exception:
                 logger.exception("artifact callback failed", path=artifact.path)
 
-    def discard(self, key: str) -> None:
+    def discard(self, key: str) -> bool:
         """Delete an artifact that is not submitted, and free its path.
 
         Does nothing to one that is submitted or already discarded. One being
         submitted is deleted if its submit fails.
+
+        Returns:
+            Whether the artifact was open, and is deleted now.
         """
         with self._lock:
             artifact = self._artifacts.get(key)
             if artifact is None or not self._discard(artifact):
-                return
+                return False
         self._delete([artifact])
+        return True
 
     def close(self, drain_seconds: float = _DRAIN_SECONDS) -> None:
         """Take nothing more, let submits under way finish, and delete every artifact.
@@ -393,7 +451,10 @@ class ArtifactStore:
                     "shutting down with artifacts still being written", running=self._work_running
                 )
                 self._root_left = True
+            artifacts = list(self._artifacts.values())
         self._reaper.stop()
+        for artifact in artifacts:
+            self._close_handles(artifact, quietly=True)
         self._remove_root()
 
     # -- the work under way ----------------------------------------------------------
@@ -421,7 +482,7 @@ class ArtifactStore:
         copy = _Copy(artifact, name, size, cancelled)
         with self._lock:
             self._check_open(artifact)
-            self._check_free(artifact, name)
+            self._check_free(artifact, name, artifact.written)
             self._check_room(artifact, size)
             self._copies.add(copy)
         try:
@@ -493,6 +554,19 @@ class ArtifactStore:
         if last:
             self._delete([artifact])
 
+    def _close_handles(self, artifact: _Artifact, *, quietly: bool = False) -> None:
+        """Close the files the model has open. *quietly* ignores what cannot be written."""
+        while True:
+            with self._lock:
+                if not artifact.handles:
+                    return
+                handle = artifact.handles.pop()
+            try:
+                handle.close()
+            except OSError:
+                if not quietly:
+                    raise
+
     # -- the state of one artifact, under the lock ---------------------------------
 
     def _artifact(self, key: str) -> _Artifact:
@@ -513,10 +587,13 @@ class ArtifactStore:
         if artifact.state is _State.SUBMITTED:
             raise RuntimeError(f"artifact {artifact.path!r} was already submitted")
 
-    def _check_free(self, artifact: _Artifact, name: str) -> None:
-        """Refuse a name that meets a file of the artifact. The caller holds the lock."""
+    def _check_free(self, artifact: _Artifact, name: str, written: Iterable[str]) -> None:
+        """Refuse a name that meets a file of the artifact, or one of *written*.
+
+        The caller holds the lock.
+        """
         arriving = [copy.name for copy in self._wanted_copies() if copy.artifact is artifact]
-        taken = overlapping(name, (*artifact.files, *arriving))
+        taken = overlapping(name, (*artifact.files, *arriving, *written))
         if taken is not None:
             raise FileExistsError(f"artifact file {name!r} collides with file {taken!r}")
 
@@ -583,6 +660,19 @@ class ArtifactStore:
         artifact.size += size
         self._disk_used += size
 
+    @contextmanager
+    def _room_for(self, artifact: _Artifact, size: int) -> Iterator[None]:
+        """Count *size* more bytes against the limits, and give them back if the block raises."""
+        with self._lock:
+            self._check_room(artifact, size)
+            self._count(artifact, size)
+        try:
+            yield
+        except BaseException:
+            with self._lock:
+                self._count(artifact, -size)
+            raise
+
     # -- where the folders are, and how long they stay --------------------------------
 
     def _ensure_root(self) -> Path:
@@ -600,6 +690,7 @@ class ArtifactStore:
     def _delete(self, artifacts: Iterable[_Artifact]) -> None:
         """Delete the folders of retired artifacts, and give their bytes back."""
         for artifact in artifacts:
+            self._close_handles(artifact, quietly=True)
             shutil.rmtree(artifact.folder, ignore_errors=True)
             with self._lock:
                 self._count(artifact, -artifact.size)

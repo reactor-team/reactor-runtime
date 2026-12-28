@@ -6,13 +6,21 @@ import asyncio
 import os
 import threading
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import IO, Any, Literal, get_args, overload
 
 from reactor_runtime.interface.internal.reactor_core import (
     CURRENT_SESSION,
     RUNNING_MODEL,
     ArtifactOps,
 )
+from reactor_runtime.log import get_logger
+
+logger = get_logger(__name__)
+
+_TextMode = Literal["w", "a", "x"]
+_BinaryMode = Literal["wb", "ab", "xb"]
+_WRITE_MODES = (*get_args(_TextMode), *get_args(_BinaryMode))
 
 
 class Artifact:
@@ -26,6 +34,17 @@ class Artifact:
             await art.add(outcome.result.clip_path)
             await art.submit(metadata={"language": "en"})
             return outcome.to_output()
+
+    A file the model writes piece by piece comes from :meth:`open_file`. One file
+    kept open across many steps is one download for the client, where a file for
+    each step is many. In an ``async with`` block, an artifact that is not
+    submitted, because the block raised or forgot to, is discarded::
+
+        async with Artifact.create("transcripts/3") as art:
+            log = art.open_file("transcript.jsonl", "w")
+            async for line in self.transcribe():
+                log.write(line)
+            await art.submit()
 
     Nothing can be read before :meth:`submit`. After it the artifact is complete
     and never changes, and ``GET /events`` carries an ``artifact_submitted`` fact
@@ -52,8 +71,8 @@ class Artifact:
     own code: a step hook, a command handler, a lifecycle hook, ``run()``, or a
     task or ``asyncio.to_thread()`` call one of them started. :meth:`add`,
     :meth:`submit` and :meth:`discard` do their disk work on a worker thread and are
-    awaited, so
-    ``generate()``, which is not async, cannot call them.
+    awaited, so ``generate()``, which is not async, cannot call them. It can write to
+    a file :meth:`open_file` returned.
 
     An artifact belongs to the session its caller was started in. A task that
     outlives its session is refused, rather than saving into the next one. A
@@ -156,13 +175,49 @@ class Artifact:
             cancelled.set()
             raise
 
+    @overload
+    def open_file(self, name: str, mode: _BinaryMode = "wb", **kwargs: Any) -> IO[bytes]: ...
+
+    @overload
+    def open_file(self, name: str, mode: _TextMode, **kwargs: Any) -> IO[str]: ...
+
+    def open_file(self, name: str, mode: str = "wb", **kwargs: Any) -> IO[Any]:
+        """Open a file of the artifact, for the model to write over time.
+
+        The file is the one the built-in ``open()`` returns, so it works with any
+        library that writes to a file object. It is closed with the artifact, by
+        :meth:`submit`, :meth:`discard` or the session's end, when the model has not
+        closed it. Its size counts toward the limits once it is submitted.
+
+        Args:
+            name: The file's name in the artifact, under the rules of :meth:`add`.
+                A name opened before can be opened again, to append to it for
+                example.
+            mode: ``w``, ``wb``, ``a``, ``ab``, ``x`` or ``xb``, as ``open()``
+                takes them.
+            **kwargs: What else ``open()`` takes, such as ``encoding``.
+
+        Raises:
+            ValueError: *name* breaks the rules, or *mode* is not one of these.
+            FileExistsError: The artifact has another file that *name* equals,
+                sits inside, or contains, or *mode* is ``x`` or ``xb`` and the
+                file exists.
+            OSError: The file cannot be opened.
+            RuntimeError: The artifact was submitted or discarded, or is being
+                submitted, or the runtime is shutting down.
+        """
+        if mode not in _WRITE_MODES:
+            raise ValueError(f"an artifact file opens in one of {_WRITE_MODES}, got {mode!r}")
+        return self._ops.open_file(self._key, name, mode, kwargs)
+
     async def submit(self, metadata: dict[str, Any] | None = None) -> None:
         """Complete the artifact, so that it can be read and never changes again.
 
-        Returns once the artifact is on disk. ``GET /events`` carries its fact right
-        after, and before the one of a step the model completes later. A call that
-        raises leaves the artifact open: the model can correct it and submit again,
-        or discard it. A call that is cancelled may still complete.
+        Closes the files :meth:`open_file` returned, and returns once the artifact
+        is on disk. ``GET /events`` carries its fact right after, and before the one
+        of a step the model completes later. A call that raises leaves the artifact
+        open: the model can correct it and submit again, or discard it. A call that
+        is cancelled may still complete.
 
         Args:
             metadata: What to say about the artifact in its ``artifact.json``, so
@@ -172,17 +227,33 @@ class Artifact:
         Raises:
             TypeError: *metadata* is not a dict, or holds a value that is not one
                 of those.
-            ValueError: The artifact has no files, or *metadata* holds NaN or an
-                infinity.
-            OSError: The artifact cannot be written.
+            ValueError: The artifact has no files, the files the model wrote make it
+                larger than it may be, or *metadata* holds NaN or an infinity.
+            OSError: The artifact cannot be written, or there is no room left on
+                disk for the files the model wrote.
             RuntimeError: The artifact was submitted or discarded, one of its files
                 is still being added, or the runtime is shutting down.
         """
         await asyncio.to_thread(self._ops.submit, self._key, {} if metadata is None else metadata)
 
     async def discard(self) -> None:
-        """Delete the artifact and free its path.
+        """Delete the artifact, close its files, and free its path.
 
         Does nothing to an artifact that is submitted or already discarded.
         """
         await asyncio.to_thread(self._ops.discard, self._key)
+
+    async def __aenter__(self) -> Artifact:
+        """Return the artifact, to be discarded at the end of the block unless it is submitted."""
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Discard the artifact unless the block submitted or discarded it."""
+        discarded = await asyncio.to_thread(self._ops.discard, self._key)
+        if discarded and exc_type is None:
+            logger.warning("artifact was not submitted, so it was discarded", path=self.path)
