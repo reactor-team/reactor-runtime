@@ -91,6 +91,12 @@ from reactor_runtime.recording import ClipResult, Recorder, RecorderError
 from reactor_runtime.runner import client_stats, runtime_stats
 from reactor_runtime.runner.client_stats import ClientStatsGate
 from reactor_runtime.runner.connection_manager import ConnectionManager
+from reactor_runtime.runner.first_times import (
+    FIRST_COMMAND,
+    FIRST_INPUT_FRAME,
+    FIRST_MEDIA,
+    FirstTimes,
+)
 from reactor_runtime.runner.offer_epochs import OfferEpochs
 from reactor_runtime.runner.pushed_streams import PushedStreams
 from reactor_runtime.runner.runtime_stats import ModelInput, ModelOutput
@@ -107,6 +113,7 @@ from reactor_runtime.runner.stepped import EncodedResult, StepHost, StepRequests
 from reactor_runtime.runner.system_client import SYSTEM_CONN_ID, SystemConnection
 from reactor_runtime.runner.upload_resolution import declares_upload, resolve_uploads
 from reactor_runtime.service import ShutdownHook, no_shutdown
+from reactor_runtime.startup import StartupTimeline
 from reactor_runtime.step_results import SavedStep, StepStore
 from reactor_runtime.transport.router import (
     SessionNotRunningError,
@@ -322,6 +329,9 @@ class Runner(ServiceComponent, ConnectionSink):
         # The stages the runtime times itself, per connection, which a report
         # adds to each connection's reading beside its transport's.
         self._stages = RunnerStages()
+        # When the session reached its first events, which a report adds to each
+        # connection's metrics.
+        self._first_times = FirstTimes()
         self._output_kinds: dict[str, TrackKind] = {}
         self._model_input = ModelInput()
         self._input_kinds: dict[str, TrackKind] = {}
@@ -491,6 +501,8 @@ class Runner(ServiceComponent, ConnectionSink):
         responsive throughout: a client subscribed to ``/events`` observes the
         ``initializing`` self-loop journalled before the load, then the
         ``initialization_success``/``initialization_fail`` transition when it ends.
+        A success carries where the time went in ``detail.startup``, as
+        :meth:`~reactor_runtime.startup.StartupTimeline.detail` shapes it.
         """
         self._loop = asyncio.get_running_loop()
         logger.info("loading model", model=self._cfg.model_ref)
@@ -500,6 +512,7 @@ class Runner(ServiceComponent, ConnectionSink):
         # state change, no side effect (the bridge is not built yet).
         self._sm.send(SessionEvent.INITIALIZING)
         started_at = time.monotonic()
+        startup = StartupTimeline()
 
         def load_failed(error: Exception) -> None:
             self._model_metrics.load_failed(since=started_at)
@@ -507,9 +520,10 @@ class Runner(ServiceComponent, ConnectionSink):
             self._fail_initialization(error)
 
         try:
-            model_cls = import_model_class(self._cfg.model_ref)
-            contract = ModelContract.of(model_cls)
-            livekit = resolve_livekit(model_cls, self._cfg.livekit)
+            with startup.phase("import"):
+                model_cls = import_model_class(self._cfg.model_ref)
+                contract = ModelContract.of(model_cls)
+                livekit = resolve_livekit(model_cls, self._cfg.livekit)
         except Exception as error:
             load_failed(error)
             return
@@ -526,8 +540,9 @@ class Runner(ServiceComponent, ConnectionSink):
             return
         self._livekit = livekit
         try:
-            model = model_cls()
-            await asyncio.to_thread(model.load, self._cfg.config_path)
+            with startup.phase("load"):
+                model = model_cls()
+                await asyncio.to_thread(model.load, self._cfg.config_path)
             bridge = ModelBridge(model, contract)
             bridge.bind_outbound(
                 broadcast=self._broadcast_message,
@@ -572,7 +587,7 @@ class Runner(ServiceComponent, ConnectionSink):
                 if info.direction is TrackDirection.IN
             }
         )
-        self._sm.send(SessionEvent.INITIALIZATION_SUCCESS)
+        self._sm.send(SessionEvent.INITIALIZATION_SUCCESS, startup=startup.detail())
         logger.info(
             "model loaded; session ready",
             model=type(model).__name__,
@@ -683,6 +698,7 @@ class Runner(ServiceComponent, ConnectionSink):
         self._forget_unclaimed_media(conn.id)
         self._wires[conn.id] = next(self._wire_numbers)
         self._connections.register(conn)
+        self._first_times.connected(conn.id)
         if self._media_depth is not None:
             conn.set_media_depth(self._media_depth)
         if self._media_rate is not None:
@@ -695,6 +711,7 @@ class Runner(ServiceComponent, ConnectionSink):
         self._forget_unclaimed_media(conn_id)
         self._pushed_streams.end_from(conn_id)
         self._connections.drop(conn_id)
+        self._first_times.forget(conn_id)
         self._client_stats.forget(conn_id)
         self._steps.connection_closed(conn_id)
 
@@ -828,6 +845,7 @@ class Runner(ServiceComponent, ConnectionSink):
             dropped = self._bridge.push_media(
                 track, frame, source=conn_id, session=self._sessions_posted
             )
+            self._first_times.reached(conn_id, FIRST_INPUT_FRAME)
             if track in self._input_kinds:
                 self._model_input.received(track, dropped)
 
@@ -1249,6 +1267,8 @@ class Runner(ServiceComponent, ConnectionSink):
             if step.request is not None:
                 self._steps.end_request(step.request.conn_id, step.request.request_id, encoded)
             return
+        if step.error is None:
+            self._first_times.step_finished(step.elapsed)
         saved = self._save_step(step, messages)
         if step.stages and step.bundle is not None:
             self._stages.add_step(
@@ -1809,6 +1829,8 @@ class Runner(ServiceComponent, ConnectionSink):
         upload does not run before it.
         """
         held_from = time.monotonic()
+        if command.conn_id is not None:
+            self._first_times.reached(command.conn_id, FIRST_COMMAND, command.received_at)
         if command.conn_id is None or self._session_start.generation is not Generation.STEPPED:
             await self._starting_input_done.wait()
             await self._submit_command(command, held_ms=(time.monotonic() - held_from) * 1000.0)
@@ -2047,6 +2069,8 @@ class Runner(ServiceComponent, ConnectionSink):
         if chunk.session is None or chunk.session == self._sessions_posted:
             with self._step_recipients_lock:
                 self._step_recipients.update(sent)
+            for conn_id in sent:
+                self._first_times.reached(conn_id, FIRST_MEDIA)
         # The archive takes the whole chunk even when a flush cut the broadcast
         # short: a playout cut is not an archive boundary.
         self._recorder.on_chunk(chunk)
@@ -2581,6 +2605,7 @@ class Runner(ServiceComponent, ConnectionSink):
             # can emit, and every frame it emits for this session counts.
             self._model_output.reset(self._sessions_posted)
             self._stages.reset()
+            self._first_times.reset()
             with self._step_recipients_lock:
                 self._step_recipients.clear()
             self._model_input.reset()
@@ -2687,7 +2712,8 @@ class Runner(ServiceComponent, ConnectionSink):
         The fact is a self-loop named ``runtime_stats``, the runtime's
         counterpart to a client's ``client_stats``: what the model emitted on
         each output track over the last window, and each connection's latest
-        transport reading, in the metrics its transport names. Shaped by
+        transport reading, in the metrics its transport names, beside when the
+        session reached its first events (:mod:`.first_times`). Shaped by
         :func:`runtime_stats.to_detail`.
         """
         if self._sm.current_state not in _RUNNING_STATES:
@@ -2700,7 +2726,9 @@ class Runner(ServiceComponent, ConnectionSink):
                 observed_at_ms=int(time.time() * 1000),
                 model_output=self._model_output.take(),
                 output_kinds=self._output_kinds,
-                readings=self._stages.merge(self._connections.take_stages()),
+                readings=self._first_times.merge(
+                    self._stages.merge(self._connections.take_stages())
+                ),
                 model_input=self._model_input.take(),
                 input_kinds=self._input_kinds,
             ),

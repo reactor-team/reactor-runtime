@@ -71,6 +71,7 @@ from reactor_runtime.interface.pipeline import Idle as _Idle
 from reactor_runtime.interface.pipeline import ReactorPipeline as _ReactorPipeline
 from reactor_runtime.log import get_logger
 from reactor_runtime.paths import get_weights_path
+from reactor_runtime.startup import load_phase
 
 __version__ = version("reactor-runtime")
 
@@ -114,6 +115,7 @@ __all__ = [
     "file_uploaded",
     "get_logger",
     "get_weights_path",
+    "load_phase",
     "session_ended",
     "session_started",
 ]

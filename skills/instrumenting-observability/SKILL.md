@@ -249,6 +249,20 @@ runner stamped when it arrived, a frame keeps the connection that sent it,
 and a step reports its stages on its step report. A new path that drops one
 of them drops the stages after it, silently.
 
+### First events and startup
+
+A time that happens once is no stage: it has no window. When a session reached
+its first connection, command, input frame, media and step goes in the
+connection's metrics of every `runtime_stats` reading after it, timed from the
+start of the session by `FirstTimes`, and a track's first emission in its
+`model_output` metrics. A reader takes one value per connection rather than a
+sum.
+
+Bringing the model up is timed before any session, so its phases ride the
+`initialization_success` transition under `detail.startup`. The runtime times
+`import` and `load`, and a model splits its `load` with
+`reactor_runtime.load_phase`.
+
 ### A new transport
 
 A transport that times its own stages implements `FrameStageSource`,

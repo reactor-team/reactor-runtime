@@ -25,6 +25,7 @@ from reactor_runtime import (
     Video,
     event,
     file_uploaded,
+    load_phase,
     log,
     protocol,
     session_ended,
@@ -4916,6 +4917,83 @@ async def test_runtime_stats_are_journalled_while_a_session_runs(
     (connection,) = first.detail["connection_stats"]
     assert connection["conn_id"] == 4
     assert connection["metrics"]["connection_rtt_ms"] == pytest.approx(40.0)
+
+
+async def test_runtime_stats_carry_when_the_session_reached_its_first_events(
+    started_runner: Runner,
+) -> None:
+    started_runner._runtime_stats_interval = 0.01
+    conn = MeasuredConnection(4, TransportReading(metrics={"connection_rtt_ms": 40.0}))
+    started_runner.start_session({})
+    await asyncio.sleep(0.02)
+    started_runner.connection_opened(conn)
+    started_runner.command_received(conn.id, "no_such_command", {}, "r1")
+    started_runner._emit_media(
+        MediaChunk(
+            bundle=_video_bundle(), fps=30.0, n_frames=1, session=started_runner._sessions_posted
+        )
+    )
+    started_runner._record_step(
+        CompletedStep(bundle=None, elapsed=0.25, session=started_runner._sessions_posted)
+    )
+    await asyncio.sleep(0.05)
+
+    detail = _runtime_stats_facts(started_runner)[-1].detail
+    (connection,) = detail["connection_stats"]
+    metrics = connection["metrics"]
+    assert metrics["connection_rtt_ms"] == pytest.approx(40.0)
+    assert metrics["first_step_ms"] == pytest.approx(250.0)
+    connected = metrics["time_to_connection_ms"]
+    assert connected >= 15.0
+    for later in ("time_to_first_command_ms", "time_to_first_media_ms", "time_to_first_step_ms"):
+        assert metrics[later] >= connected, later
+    (output,) = detail["model_output"]
+    assert output["metrics"]["time_to_first_emit_ms"] >= connected
+
+
+async def test_a_session_reports_its_own_first_events_and_not_the_last_ones(
+    started_runner: Runner,
+) -> None:
+    started_runner._runtime_stats_interval = 0.01
+    started_runner.start_session({})
+    started_runner._record_step(
+        CompletedStep(bundle=None, elapsed=0.25, session=started_runner._sessions_posted)
+    )
+    started_runner.stop_session()
+    await started_runner._drain_teardown()
+    started_runner.start_session({})
+    started_runner.connection_opened(MeasuredConnection(4, TransportReading()))
+    await asyncio.sleep(0.05)
+
+    (connection,) = _runtime_stats_facts(started_runner)[-1].detail["connection_stats"]
+    assert set(connection["metrics"]) == {"time_to_connection_ms"}
+
+
+async def test_the_ready_transition_says_where_the_startup_went(
+    monkeypatch: pytest.MonkeyPatch, register_model: Callable[[type], None]
+) -> None:
+    class PhasedModel(FakeModel):
+        def load(self, config_path: Path | None) -> None:
+            with load_phase("weights"):
+                super().load(config_path)
+
+    register_model(PhasedModel)
+    monkeypatch.setattr("reactor_runtime.runner.runner.import_model_class", lambda ref: PhasedModel)
+    runner = _runner()
+    await runner.start()
+    try:
+        (ready,) = _moves(runner, SessionEvent.INITIALIZATION_SUCCESS)
+        startup = ready.detail["startup"]
+        assert [(p["name"], p["part_of"]) for p in startup["phases"]] == [
+            ("import", ""),
+            ("load", ""),
+            ("weights", "load"),
+        ]
+        assert startup["total_ms"] >= sum(
+            p["duration_ms"] for p in startup["phases"] if not p["part_of"]
+        )
+    finally:
+        await runner.stop()
 
 
 async def test_runtime_stats_carry_the_model_output_past_a_connection_that_measures_nothing(

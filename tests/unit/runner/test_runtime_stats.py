@@ -115,6 +115,22 @@ def test_reset_starts_the_session_from_zero_without_a_gap_across_it(clock: _Cloc
     assert "max_emit_interval_ms" not in video
 
 
+def test_the_first_emission_is_timed_from_the_session_start(clock: _Clock) -> None:
+    output = ModelOutput(clock)
+    output.declare(["main", "aux"])
+    output.reset()
+    clock.now += 3.0
+    output.emitted("main", 1)
+    clock.now += 1.0
+    output.emitted("main", 1)
+    for _ in range(2):
+        readings = output.take()
+        assert readings["main"]["time_to_first_emit_ms"] == pytest.approx(3_000.0)
+        assert "time_to_first_emit_ms" not in readings["aux"]
+    output.reset()
+    assert "time_to_first_emit_ms" not in output.take()["main"]
+
+
 def test_emissions_from_several_threads_are_all_counted() -> None:
     output = ModelOutput()
     threads = [

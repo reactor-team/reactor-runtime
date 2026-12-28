@@ -45,6 +45,8 @@ class ModelOutput:
         self._last_emit: dict[str, float] = {}
         self._longest_gap: dict[str, float] = {}
         self._window_start = clock()
+        self._session_start = self._window_start
+        self._first_emit: dict[str, float] = {}
         self._session: int | None = None
 
     def declare(self, tracks: Iterable[str]) -> None:
@@ -74,7 +76,9 @@ class ModelOutput:
             self._window_frames.clear()
             self._last_emit.clear()
             self._longest_gap.clear()
+            self._first_emit.clear()
             self._window_start = self._clock()
+            self._session_start = self._window_start
 
     def emitted(self, track: str, frames: int, session: int | None = None) -> None:
         """Count one emission of *frames* frames on *track*.
@@ -106,6 +110,7 @@ class ModelOutput:
                 if gap > self._longest_gap.get(track, 0.0):
                     self._longest_gap[track] = gap
             self._last_emit[track] = now
+            self._first_emit.setdefault(track, now)
             self._frames[track] = self._frames.get(track, 0) + frames
             self._window_frames[track] = self._window_frames.get(track, 0) + frames
 
@@ -116,8 +121,10 @@ class ModelOutput:
             Per track name, its metrics: ``frames_emitted`` (the session's
             total), ``frames_per_second`` (over the window), and, once the track
             has emitted, ``max_emit_interval_ms`` (the longest gap the window
-            saw, when it saw two emissions) and ``ms_since_last_emit``, which
-            shows a stall that is still going before the next emission ends it.
+            saw, when it saw two emissions), ``ms_since_last_emit``, which
+            shows a stall that is still going before the next emission ends it,
+            and ``time_to_first_emit_ms``, from the start of the session to the
+            track's first emission, the same in every reading after it.
         """
         with self._lock:
             now = self._clock()
@@ -135,6 +142,8 @@ class ModelOutput:
                 last = self._last_emit.get(name)
                 if last is not None:
                     metrics["ms_since_last_emit"] = (now - last) * 1000.0
+                    first = self._first_emit[name] - self._session_start
+                    metrics["time_to_first_emit_ms"] = first * 1000.0
                 readings[name] = metrics
             self._window_frames.clear()
             self._longest_gap.clear()
