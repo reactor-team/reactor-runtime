@@ -30,6 +30,7 @@ from collections.abc import Callable, Coroutine, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
 
+from reactor_runtime.artifacts import ArtifactStore, SubmittedArtifact
 from reactor_runtime.codes import INVALID_COMMAND, STREAM_REFUSED, UNRESOLVED_UPLOAD
 from reactor_runtime.core import (
     JOURNAL_EVENTS,
@@ -74,7 +75,7 @@ from reactor_runtime.core.saved_files import is_session_id
 from reactor_runtime.event_stream import EventStream
 from reactor_runtime.interface.events.messages import ModelMessage
 from reactor_runtime.interface.internal.bridge import ModelBridge
-from reactor_runtime.interface.internal.reactor_core import CommandTimes, MediaOps
+from reactor_runtime.interface.internal.reactor_core import ArtifactOps, CommandTimes, MediaOps
 from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.log import get_logger, set_session_id, set_state
 from reactor_runtime.manifest import check_livekit_block, import_model_class, resolve_livekit
@@ -332,6 +333,9 @@ class Runner(ServiceComponent, ConnectionSink):
         self._step_store = (
             StepStore(cfg.step_results, self._on_step_saved) if cfg.step_results.enabled else None
         )
+        # Keeps the artifacts a model submits. It makes nothing on disk until the
+        # model creates one.
+        self._artifact_store = ArtifactStore(cfg.artifacts, self._on_artifact_submitted)
         # The messages the model broadcast since its last step report, kept for
         # the next saved step's result.json. The model thread appends and takes
         # them; the lock orders that against the reset at a session start.
@@ -537,6 +541,13 @@ class Runner(ServiceComponent, ConnectionSink):
                 frame_timing=self._on_frame_timing,
                 step_refusal=self._steps.on_refusal,
                 step_results=self._cfg.step_results,
+                artifacts=ArtifactOps(
+                    create=self._artifact_store.create,
+                    add=self._artifact_store.add,
+                    submit=self._artifact_store.submit,
+                    discard=self._artifact_store.discard,
+                    end_session=self._artifact_store.end_session,
+                ),
             )
             bridge.start()
         except Exception as error:
@@ -606,6 +617,7 @@ class Runner(ServiceComponent, ConnectionSink):
             await asyncio.wait([task])
         await self._drain_teardown()
         await asyncio.to_thread(self._recorder.close)
+        await asyncio.to_thread(self._artifact_store.close)
         if self._step_store is not None:
             await asyncio.to_thread(self._step_store.close)
         if self._bridge is not None:
@@ -1364,6 +1376,31 @@ class Runner(ServiceComponent, ConnectionSink):
             generate_s=saved.generate_s,
         )
 
+    def _on_artifact_submitted(self, artifact: SubmittedArtifact) -> None:
+        """Journal an artifact that is complete on disk, hopping onto the loop.
+
+        The store fires this from the worker thread the model submitted it on, so
+        the emit is scheduled on the runtime loop where the egress journal is
+        single-writer.
+        """
+        loop = self._loop
+        if loop is not None:
+            loop.call_soon_threadsafe(self._emit_artifact_submitted, artifact)
+
+    def _emit_artifact_submitted(self, artifact: SubmittedArtifact) -> None:
+        """Journal an artifact-submitted fact as a self-loop move on the session machine.
+
+        The detail names the session, because the model can submit an artifact
+        while it finishes a session that has ended. It leaves out the metadata,
+        which the model sizes: the journal keeps its history in memory.
+        """
+        self._sm.send(
+            SessionEvent.ARTIFACT_SUBMITTED,
+            session_id=artifact.session_id,
+            path=artifact.path,
+            files=list(artifact.files),
+        )
+
     def _on_model_failure(self, error: BaseException) -> None:
         """End the session for a model that crashed, hopping onto the loop.
 
@@ -1695,6 +1732,11 @@ class Runner(ServiceComponent, ConnectionSink):
     def step_store(self) -> StepStore | None:
         """The store saved steps are kept in, or ``None`` when step results are off."""
         return self._step_store
+
+    @property
+    def artifact_store(self) -> ArtifactStore:
+        """The store the artifacts a model submits are kept in."""
+        return self._artifact_store
 
     def descriptor(self) -> dict[str, Any]:
         """Describe the session in the shape the client validates against.
@@ -2571,7 +2613,9 @@ class Runner(ServiceComponent, ConnectionSink):
         if transition.is_session_start:
             self._sessions_posted += 1
             # Before the model hears of the session: from then on its thread
-            # can emit, and every frame it emits for this session counts.
+            # can emit and save files, and every frame it emits for this session
+            # counts.
+            self._artifact_store.start_session(self._sessions_posted, self._recording_id)
             self._model_output.reset(self._sessions_posted)
             self._stages.reset()
             with self._step_recipients_lock:

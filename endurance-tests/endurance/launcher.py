@@ -256,6 +256,14 @@ def _input_streams(runner: Runner) -> int:
     return streams.open_count if streams is not None else 0
 
 
+def _open_artifacts(runner: Runner) -> int:
+    """Count what is on disk of artifacts nobody submitted: their folders, and copies under way."""
+    root = getattr(getattr(runner, "artifact_store", None), "root", None)
+    if root is None or not root.exists():
+        return 0
+    return sum(path.suffix in {".open", ".copy"} for path in root.iterdir())
+
+
 def _avatar_replies(runner: Runner) -> int:
     """Count the replies, calls and cut replies a talking avatar holds, if the model is one."""
     model = runner._bridge._model if runner._bridge is not None else None
@@ -415,7 +423,10 @@ def build_app(
             "pacers_holding_after_stop": _holding_after_stop,
             "stopped_pacers_holding_now": stopped_holding,
             "live_batches": tracked_echo.alive_batches(),
-            "live": _live_transport_objects(),
+            "live": {
+                **_live_transport_objects(),
+                "open_artifacts": _open_artifacts(runner),
+            },
             "topic_commands": dict(_topic_commands),
             "input_frames": _input_frames(runner),
             "step_requests": _step_requests(runner),

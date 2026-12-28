@@ -23,8 +23,12 @@ from pathlib import Path
 
 import numpy as np
 
+import reactor_runtime
 from echo import Echo
 from reactor_runtime import LocalFile, StepCompleted, StepOutcome, TrackPayload
+
+# None on a runtime_ref from before artifacts.
+Artifact = getattr(reactor_runtime, "Artifact", None)
 
 BURST = int(os.environ.get("ENDURANCE_BURST", "30"))
 
@@ -109,6 +113,19 @@ class TrackedEcho(Echo):
             track(video.data)
         elif isinstance(video, np.ndarray):
             track(video)
+        if Artifact is not None:
+            scratch = Artifact.create("scratch")
+            await scratch.add(Path(__file__))
+            await scratch.discard()
         return StepCompleted(
             output=output, data=data, files={"source.txt": LocalFile(Path(__file__))}
         )
+
+    async def on_session_ended(self) -> None:
+        """Submit one artifact as the session ends, and leave one for the runtime to discard."""
+        super().on_session_ended()
+        if Artifact is not None:
+            for path in ("unfinished", "summary"):
+                artifact = Artifact.create(path)
+                await artifact.add(Path(__file__))
+            await artifact.submit()

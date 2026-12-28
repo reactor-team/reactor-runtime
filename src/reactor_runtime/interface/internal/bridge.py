@@ -24,6 +24,7 @@ from reactor_runtime.core.service import StepResultsConfig
 from reactor_runtime.core.values import ConnId, InputFrame
 from reactor_runtime.interface.internal.reactor_core import (
     AddressedSink,
+    ArtifactOps,
     BroadcastSink,
     CommandTimingSink,
     FailureSink,
@@ -310,6 +311,7 @@ class ModelBridge:
         frame_timing: FrameTimingSink | None = None,
         step_refusal: StepRefusalSink | None = None,
         step_results: StepResultsConfig | None = None,
+        artifacts: ArtifactOps | None = None,
     ) -> None:
         """Wire the model's outbound paths down into the runner. Call once.
 
@@ -342,6 +344,8 @@ class ModelBridge:
             step_refusal: Sink for each requested step the model refused.
             step_results: How the runtime saves each finished step, for the
                 model to read; ``None`` leaves step results off.
+            artifacts: Operations over the files the model saves, for its
+                :class:`~reactor_runtime.Artifact`; ``None`` leaves it none.
 
         Raises:
             RuntimeError: If outbound has already been bound.
@@ -359,6 +363,8 @@ class ModelBridge:
         self._model._bind_step_refusal(step_refusal)
         if step_results is not None:
             self._model._bind_step_results(step_results)
+        if artifacts is not None:
+            self._model._bind_artifacts(artifacts)
         if failure is not None:
             self._model.bind_failure(failure)
         self._outbound_bound = True

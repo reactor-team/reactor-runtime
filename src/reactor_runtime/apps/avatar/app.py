@@ -335,11 +335,12 @@ class ReactorAvatarApp(ReactorApp):
 
     async def _run_streamed(self) -> None:
         drops = self._gate_drops
+        self._enter_session()
         await self._avatar.stream(lambda: self._live.is_set() and self._gate_drops == drops)
 
     async def _run_requested_step(self, request: StepEnvelope) -> None:
         async with self._step_lock:
-            session = self._sessions_started
+            session = self._enter_session()
             self._write_step_media(request, session)
             clip = self._avatar.take_clip()
             refusal = self._avatar.clip_refusal(clip)

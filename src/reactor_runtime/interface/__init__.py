@@ -27,7 +27,13 @@ from reactor_runtime.core import (
     UploadedFile,
 )
 from reactor_runtime.core.local_file import LocalFile
-from reactor_runtime.interface.app import InputState, ReactorApp, StepCompleted, StepOutcome
+from reactor_runtime.interface.app import (
+    Artifact,
+    InputState,
+    ReactorApp,
+    StepCompleted,
+    StepOutcome,
+)
 from reactor_runtime.interface.client import ClientInfo
 from reactor_runtime.interface.events import (
     EVENT_REGISTRY,
@@ -79,6 +85,7 @@ __all__ = [
     "MESSAGE_REGISTRY",
     "OUTPUT_REGISTRY",
     "ApplicationError",
+    "Artifact",
     "Audio",
     "BufferClosed",
     "ClientInfo",

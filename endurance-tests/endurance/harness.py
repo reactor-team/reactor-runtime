@@ -1487,6 +1487,7 @@ class ResourceSampler:
                 live_step_decoders=reading["live"].get("step_decoders", 0),
                 live_step_encoders=reading["live"].get("step_encoders", 0),
                 live_local_files=reading["live"].get("local_files", 0),
+                live_open_artifacts=reading["live"].get("open_artifacts", 0),
                 live_recorder_threads=reading.get("recorder_threads", 0),
                 live_input_streams=reading.get("input_streams", 0),
                 live_avatar_replies=reading.get("avatar_replies", 0),

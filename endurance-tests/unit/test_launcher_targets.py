@@ -15,6 +15,7 @@ from endurance import launcher
 
 import reactor_runtime.http.server as http_server
 from reactor_runtime import serve
+from reactor_runtime.core import RuntimeConfig
 from reactor_runtime.core.local_file import LocalFile, OwnedLocalFile
 from reactor_runtime.runner.client_stats import ClientStatsGate
 from reactor_runtime.runner.connection_manager import ConnectionManager
@@ -94,3 +95,21 @@ def test_probe_does_not_count_a_copy_that_failed(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         OwnedLocalFile(LocalFile(tmp_path / "missing"))
     assert _local_files() == before
+
+
+def test_probe_counts_the_artifacts_on_disk_that_are_not_submitted(tmp_path: Path) -> None:
+    runner = Runner(RuntimeConfig(model_ref="fake:Model"))
+    store = runner.artifact_store
+    store._root = tmp_path
+    assert launcher._open_artifacts(runner) == 0
+
+    store.start_session(1, "endurance")
+    submitted = store.create(1, "submitted")
+    store.add(submitted, "file", b"1")
+    store.submit(submitted, {})
+    store.create(1, "unfinished")
+    assert launcher._open_artifacts(runner) == 1
+
+    store.end_session(1)
+    assert launcher._open_artifacts(runner) == 0
+    store.close()
