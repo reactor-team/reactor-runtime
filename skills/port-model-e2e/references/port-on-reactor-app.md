@@ -423,7 +423,10 @@ Each names the public symbol whose docstring states it.
 - **Session hooks, not connection hooks, for per-session work.**
   `reactor_runtime.session_started` and `reactor_runtime.session_ended` fire
   once per session; `reactor_runtime.disconnected` does not fire when the
-  session itself ends (§5).
+  session itself ends (§5). No other session starts until
+  `reactor_runtime.session_ended` returns or raises. It has no time limit, so
+  bound every wait in it: a hook that never returns keeps the model from serving
+  again. At shutdown it has the grace period, 30 seconds by default.
 - **Posted order.** Commands, step requests, pushed input frames and
   lifecycle events are handled one at a time in the order posted, so a handler
   or hook must never wait for a later event — it is queued behind the wait.

@@ -5,7 +5,8 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -246,6 +247,10 @@ class FakeConnection:
 
     async def close(self) -> None:
         self.closed = True
+
+
+_FIRST_SID = "11111111-1111-1111-1111-111111111111"
+_SECOND_SID = "22222222-2222-2222-2222-222222222222"
 
 
 def _runner() -> Runner:
@@ -1178,14 +1183,6 @@ async def test_sessions_without_a_session_id_get_distinct_recording_ids(
     assert minted[0] != minted[1]
 
 
-async def _await_log_release() -> None:
-    """Wait for the model thread to retire the log binding, which it does off-loop."""
-    deadline = time.monotonic() + 2.0
-    while log.get_session_id() is not None:
-        assert time.monotonic() < deadline, f"binding never released: {log.get_session_id()}"
-        await asyncio.sleep(0.01)
-
-
 async def test_a_live_session_stamps_its_id_on_the_logs(started_runner: Runner) -> None:
     supplied = "11111111-2222-3333-4444-555555555555"
     assert log.get_session_id() is None
@@ -1255,84 +1252,12 @@ async def test_closing_a_session_releases_the_stamped_id(started_runner: Runner)
     await _until_ready(started_runner)
     _expect_state(started_runner, SessionState.READY)
     # The process may host another session, so a stale id would misattribute it.
-    await started_runner._drain_teardown()
-    await _await_log_release()
-
-
-async def _two_sessions_with_a_started_barrier(
-    monkeypatch: pytest.MonkeyPatch, first_sid: str, second_sid: str
-) -> None:
-    """Run two sessions back to back and prove the first's release spared the second.
-
-    The reactor loop dispatches in order, so once the second session's
-    ``@session_started`` hook has run, the first session's ``SessionEnded`` — and
-    with it the release of its binding — has already been dispatched. Waiting on
-    the hook is the deterministic barrier that makes the assertion meaningful: it
-    asserts only after the late release has provably happened.
-    """
-    started = threading.Event()
-
-    class BarrierModel(FakeModel):
-        @session_started
-        def on_session_started(self) -> None:
-            started.set()
-
-    monkeypatch.setattr(
-        "reactor_runtime.runner.runner.import_model_class", lambda ref: BarrierModel
-    )
-    runner = _runner()
-    await runner.start()
-    try:
-        # The model thread creates its queue on its own loop, and an event
-        # enqueued before then is deliberately dropped. Production start_session
-        # calls arrive long after boot; this test's arrives instantly, so wait
-        # for the loop before opening the first session.
-        model = created_models[-1]
-        deadline = time.monotonic() + 2.0
-        while model._inbound_q is None:
-            assert time.monotonic() < deadline, "model loop never became ready"
-            await asyncio.sleep(0.01)
-        runner.start_session({"session_id": first_sid})
-        assert await asyncio.to_thread(started.wait, 2.0), "first session_started never ran"
-        started.clear()
-        runner.stop_session()
-        await _until_ready(runner)
-        _expect_state(runner, SessionState.READY)
-        runner.start_session({"session_id": second_sid})
-        assert await asyncio.to_thread(started.wait, 2.0), "second session_started never ran"
-        assert log.get_session_id() == second_sid
-    finally:
-        await runner.stop()
-
-
-async def test_a_late_release_cannot_strip_the_session_that_followed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The release rides the first session's SessionEnded, so the next session is
-    # live before it runs; the binding token is what keeps it from unbinding her.
-    await _two_sessions_with_a_started_barrier(
-        monkeypatch,
-        "11111111-1111-1111-1111-111111111111",
-        "22222222-2222-2222-2222-222222222222",
-    )
-
-
-async def test_a_session_reusing_the_previous_id_keeps_its_own_binding(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A caller may start two sessions under one id; the first session's release
-    # must not unbind the second, which would leave its whole run unstamped.
-    reused = "11111111-1111-1111-1111-111111111111"
-    await _two_sessions_with_a_started_barrier(monkeypatch, reused, reused)
+    assert log.get_session_id() is None
 
 
 async def test_session_ended_hook_records_are_stamped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The release rides the reactor queue behind SessionEnded, so the hook has
-    # returned — its records stamped — before the binding is retired. Recording
-    # is off here, so teardown is immediate and only the queue order protects
-    # the hook; this is the case a teardown-only wait loses.
     seen: list[str | None] = []
 
     class HookedModel(FakeModel):
@@ -1348,21 +1273,19 @@ async def test_session_ended_hook_records_are_stamped(
         runner.start_session({"session_id": sid})
         runner.stop_session()
         await _until_ready(runner)
-        _expect_state(runner, SessionState.READY)
-        await runner._drain_teardown()
-        # Released only after the hook, so the release doubles as its barrier.
-        await _await_log_release()
         assert seen == [sid]
+        assert log.get_session_id() is None
     finally:
         await runner.stop()
 
 
-async def test_a_second_session_stamps_its_own_id(started_runner: Runner) -> None:
-    started_runner.start_session({"session_id": "11111111-1111-1111-1111-111111111111"})
+@pytest.mark.parametrize("second", [_FIRST_SID, _SECOND_SID], ids=["reused", "fresh"])
+async def test_a_second_session_stamps_its_own_id(started_runner: Runner, second: str) -> None:
+    started_runner.start_session({"session_id": _FIRST_SID})
     started_runner.stop_session()
     await _until_ready(started_runner)
-    started_runner.start_session({"session_id": "22222222-2222-2222-2222-222222222222"})
-    assert log.get_session_id() == "22222222-2222-2222-2222-222222222222"
+    started_runner.start_session({"session_id": second})
+    assert log.get_session_id() == second
 
 
 async def test_an_eviction_leaves_the_binding_for_the_process_exit(
@@ -2777,7 +2700,13 @@ async def test_schema_falls_back_to_the_class_when_no_name_is_published(
 def _record_reactor_events(runner: Runner, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     assert runner._bridge is not None
     events: list[Any] = []
-    monkeypatch.setattr(runner._bridge, "dispatch_reactor_event", events.append)
+    dispatch = runner._bridge.dispatch_reactor_event
+
+    def record(event: Any) -> None:
+        events.append(event)
+        dispatch(event)
+
+    monkeypatch.setattr(runner._bridge, "dispatch_reactor_event", record)
     return events
 
 
@@ -3070,6 +2999,189 @@ async def test_cleanup_completes_only_after_connections_close(started_runner: Ru
     assert conn.closed is True
 
 
+class SlowEndModel(FakeModel):
+    """A model whose ``@session_ended`` hook runs until a test lets it go."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ending = threading.Event()
+        self.release = threading.Event()
+        self.fails = False
+        self.starts_seen = 0
+
+    @session_started
+    def on_session_started(self) -> None:
+        self.starts_seen += 1
+
+    @session_ended
+    async def on_session_ended(self) -> None:
+        self.ending.set()
+        await asyncio.to_thread(self.release.wait)
+        if self.fails:
+            raise RuntimeError("the hook failed")
+
+
+@asynccontextmanager
+async def _streaming_with_a_slow_hook(
+    monkeypatch: pytest.MonkeyPatch, **config: Any
+) -> AsyncIterator[tuple[Runner, SlowEndModel]]:
+    """Run a session whose end hook will run until it is let go."""
+    monkeypatch.setattr(
+        "reactor_runtime.runner.runner.import_model_class", lambda ref: SlowEndModel
+    )
+    runner = Runner(RuntimeConfig(model_ref="fake:Model", **config))
+    await runner.start()
+    model = created_models[-1]
+    assert isinstance(model, SlowEndModel)
+    try:
+        runner.start_session({})
+        runner.connection_opened(FakeConnection(1))
+        yield runner, model
+    finally:
+        model.release.set()
+        await runner.stop()
+
+
+@asynccontextmanager
+async def _closing_with_a_slow_hook(
+    monkeypatch: pytest.MonkeyPatch, **config: Any
+) -> AsyncIterator[tuple[Runner, SlowEndModel]]:
+    """Run a session up to the point where it closes and its end hook is running."""
+    async with _streaming_with_a_slow_hook(monkeypatch, **config) as (runner, model):
+        runner.stop_session()
+        assert await asyncio.to_thread(model.ending.wait, 5.0)
+        yield runner, model
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_no_session_starts_until_the_end_hook_of_the_last_one_is_over(
+    monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    async with _closing_with_a_slow_hook(monkeypatch) as (runner, model):
+        model.fails = fails
+        await asyncio.sleep(0.05)
+        _expect_state(runner, SessionState.CLOSING)
+        with pytest.raises(SessionTransitionError):
+            runner.start_session({})
+        assert model.starts_seen == 1
+
+        model.release.set()
+        await _until_ready(runner)
+        runner.start_session({})
+        _expect_state(runner, SessionState.WAITING)
+
+
+async def test_a_crash_while_the_end_hook_runs_never_makes_the_runtime_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _closing_with_a_slow_hook(monkeypatch) as (runner, model):
+        model.crash(RuntimeError("the vendor link died"))
+        await _until_journalled(runner, SessionEvent.EVICTION, 1)
+        await runner._drain_teardown()
+        _expect_state(runner, SessionState.TERMINATED)
+        assert _moves(runner, SessionEvent.CLEANUP_COMPLETE) == []
+
+
+async def test_a_crash_from_the_end_hook_is_known_before_the_hook_is_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unwinding = threading.Event()
+
+    class CrashingEndModel(FakeModel):
+        async def run(self) -> None:
+            try:
+                await asyncio.sleep(60)
+            finally:
+                # Long enough for the hook to return while the crash still waits
+                # for this loop to end.
+                unwinding.set()
+                await asyncio.sleep(0.05)
+
+        @session_ended
+        async def on_session_ended(self) -> None:
+            self.crash(RuntimeError("the vendor link died"))
+
+    monkeypatch.setattr(
+        "reactor_runtime.runner.runner.import_model_class", lambda ref: CrashingEndModel
+    )
+    runner = _runner()
+    await runner.start()
+    try:
+        runner.start_session({})
+        runner.stop_session()
+        await _until_journalled(runner, SessionEvent.EVICTION, 1)
+        await runner._drain_teardown()
+        assert unwinding.is_set()
+        _expect_state(runner, SessionState.TERMINATED)
+        assert _moves(runner, SessionEvent.CLEANUP_COMPLETE) == []
+    finally:
+        await runner.stop()
+
+
+async def test_a_model_whose_loop_is_over_does_not_hold_the_session_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ReturningModel(FakeModel):
+        async def run(self) -> None: ...
+
+    monkeypatch.setattr(
+        "reactor_runtime.runner.runner.import_model_class", lambda ref: ReturningModel
+    )
+    runner = _runner()
+    await runner.start()
+    try:
+        runner.start_session({})
+        runner.stop_session()
+        await _until_ready(runner)
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.parametrize("closing", [False, True], ids=["running", "already_closing"])
+async def test_a_shutdown_waits_for_the_end_hook(
+    monkeypatch: pytest.MonkeyPatch, closing: bool
+) -> None:
+    session = _closing_with_a_slow_hook if closing else _streaming_with_a_slow_hook
+    async with session(monkeypatch, grace_period=10.0) as (runner, model):
+        draining = asyncio.create_task(runner.drain())
+        assert await asyncio.to_thread(model.ending.wait, 5.0)
+        await asyncio.sleep(0.05)
+        assert not draining.done()
+
+        model.release.set()
+        await asyncio.wait_for(draining, timeout=5.0)
+        _expect_state(runner, SessionState.READY)
+
+
+async def test_a_shutdown_leaves_an_end_hook_that_outlasts_its_grace_period(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with _closing_with_a_slow_hook(monkeypatch, grace_period=0.2) as (runner, _):
+        started = time.monotonic()
+        await asyncio.wait_for(runner.drain(), timeout=5.0)
+        assert time.monotonic() - started >= 0.2
+        _expect_state(runner, SessionState.CLOSING)
+
+        await asyncio.wait_for(runner.stop(), timeout=5.0)
+        assert runner._teardown == set()
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert "shutting down with @session_ended still running" in messages
+    assert "model finished the session" not in messages
+
+
+async def test_a_shutdown_does_not_wait_out_the_grace_period_of_a_crashed_model(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with _closing_with_a_slow_hook(monkeypatch, grace_period=60.0) as (runner, model):
+        draining = asyncio.create_task(runner.drain())
+        model.crash(RuntimeError("the vendor link died"))
+        await asyncio.wait_for(draining, timeout=5.0)
+        _expect_state(runner, SessionState.TERMINATED)
+
+    assert "still running" not in caplog.text
+
+
 async def test_teardown_logs_how_long_the_connections_took_to_close(
     started_runner: Runner, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -3130,46 +3242,26 @@ async def test_stop_awaits_outstanding_teardown(monkeypatch: pytest.MonkeyPatch)
     assert runner._teardown == set()
 
 
-async def test_drain_with_zero_grace_still_unwinds_to_ready(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("recorded", [True, False])
+async def test_a_session_drained_with_zero_grace_unwinds_by_the_stop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, recorded: bool
 ) -> None:
-    # A session that is not recorded closes its wires alone, within the one
-    # turn of the loop a zero grace period allows.
-    created_models.clear()
-    monkeypatch.setattr("reactor_runtime.runner.runner.import_model_class", lambda ref: FakeModel)
-    runner = Runner(
-        RuntimeConfig(
-            model_ref="fake:Model", grace_period=0, recording=RecordingConfig(enabled=False)
-        )
-    )
-    await runner.start()
-    try:
-        runner.start_session({})
-        _expect_state(runner, SessionState.WAITING)
-        await runner.drain()
-        _expect_state(runner, SessionState.READY)
-    finally:
-        await runner.stop()
-
-
-async def test_a_recorded_session_drained_with_zero_grace_unwinds_by_the_stop(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # Finishing a recording runs off the loop, so a zero grace period can end
-    # the drain while the session is still closing; the stop then waits for it.
+    # Finishing a recording and ending the model's session both run off the
+    # loop, so a zero grace period can end the drain while the session is still
+    # closing; the stop then finishes it.
     created_models.clear()
     monkeypatch.setattr("reactor_runtime.runner.runner.import_model_class", lambda ref: FakeModel)
     runner = Runner(
         RuntimeConfig(
             model_ref="fake:Model",
             grace_period=0,
-            recording=RecordingConfig(recording_dir=str(tmp_path)),
+            recording=RecordingConfig(enabled=recorded, recording_dir=str(tmp_path)),
         )
     )
     await runner.start()
     try:
         runner.start_session({})
-        assert runner.recorder.recording
+        assert runner.recorder.recording is recorded
         await runner.drain()
     finally:
         await runner.stop()

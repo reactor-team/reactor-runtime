@@ -100,7 +100,7 @@ from reactor_runtime.interface.internal.reactor_core import (
 )
 from reactor_runtime.interface.model.contract import ModelContract
 from reactor_runtime.interface.tracks import Output
-from reactor_runtime.log import get_logger, release_session_id
+from reactor_runtime.log import get_logger
 
 logger = get_logger(__name__)
 
@@ -679,7 +679,15 @@ class ReactorApp(ReactorCore):
             elif isinstance(item, PushEnvelope):
                 await self._dispatch_push(item)
             else:
-                await self._dispatch_reactor_event(item)
+                try:
+                    await self._dispatch_reactor_event(item)
+                finally:
+                    # Here and not in the dispatch, which a subclass extends with
+                    # work of its own for the session's end. After a crash the end
+                    # of the loop reports it, once the runtime knows of the crash,
+                    # so that a dead model never looks ready.
+                    if isinstance(item, SessionEnded) and not self._has_crashed():
+                        self._report_session_done()
 
     async def _dispatch_step(self, request: StepEnvelope) -> None:
         """Hand a step request to the step loop and wait until the step is over.
@@ -946,10 +954,6 @@ class ReactorApp(ReactorCore):
                     for buffer in self._input_buffers.values():
                         buffer.reset()
                 self._stepped = False
-            # The hook has returned, so its records were written while the
-            # session's log binding was live; the session's last ambient writer
-            # is done and the binding retires here, on the model thread.
-            release_session_id(event._log_binding)
         elif isinstance(event, FileUploaded):
             await self._invoke_hook(hooks.file_uploaded, event.conn_id, uploaded_file=event.file)
 

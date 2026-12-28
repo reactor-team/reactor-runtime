@@ -193,8 +193,7 @@ class ArtifactStore:
     def start_session(self, number: int, session_id: str) -> None:
         """Take the artifacts of a new session from here on.
 
-        The session before it still takes artifacts until :meth:`end_session`: a
-        new session can start while the model is finishing the last one. An
+        The session before it has ended by then (see :meth:`end_session`). An
         earlier session that ran under the same id is forgotten, and its
         artifacts deleted, so its paths are free again.
 
