@@ -153,6 +153,24 @@ class StepResultsConfig:
 
 
 @dataclass(frozen=True)
+class ArtifactsConfig:
+    """How much a model's artifacts may hold, drawn from the manifest's ``artifacts:`` block.
+
+    Attributes:
+        max_artifact_bytes: The most one artifact's files may hold together:
+            2 GiB by default.
+        max_artifacts_per_session: The most artifacts one session may have. One
+            that was discarded does not count; one that aged out does.
+        max_disk_bytes: The most every artifact on disk may hold together, of
+            any session, submitted or not: 20 GiB by default.
+    """
+
+    max_artifact_bytes: int = 2 << 30
+    max_artifacts_per_session: int = 1000
+    max_disk_bytes: int = 20 << 30
+
+
+@dataclass(frozen=True)
 class LiveKitRpcMethod:
     """One LiveKit RPC method a room session connects to the model.
 
@@ -607,6 +625,7 @@ class RuntimeConfig:
         recording: The recorder's configuration; streamed sessions are
             recorded by default.
         step_results: How each finished step is saved; disabled by default.
+        artifacts: How much the artifacts a model submits may hold.
         livekit: How a LiveKit room reaches the model; empty by default.
         model_server: The model half of a model split in two, from
             ``runtime.model_server``; ``None`` for a model that does not split.
@@ -629,6 +648,7 @@ class RuntimeConfig:
     orphan_timeout: float = 60.0
     recording: RecordingConfig = field(default_factory=RecordingConfig)
     step_results: StepResultsConfig = field(default_factory=StepResultsConfig)
+    artifacts: ArtifactsConfig = field(default_factory=ArtifactsConfig)
     livekit: LiveKitConfig = field(default_factory=LiveKitConfig)
     model_server: ModelServerConfig | None = None
     shared_memory: SharedMemoryConfig = field(default_factory=SharedMemoryConfig)
