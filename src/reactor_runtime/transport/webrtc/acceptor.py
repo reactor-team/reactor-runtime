@@ -96,6 +96,10 @@ class WebRTCAcceptor(ConnectionAcceptor):
     offer. A connection is announced to the sink only on its connected event, so
     an offer that never completes ICE is reaped here and the session never
     advances for it.
+
+    A re-offer on a live connection closes the wire it replaces. The sink keeps
+    the connection open across that swap, and hears that it closed only if the
+    new wire ends without opening.
     """
 
     def __init__(
@@ -139,6 +143,11 @@ class WebRTCAcceptor(ConnectionAcceptor):
         self._session_epoch = session_epoch
         self._conns: dict[ConnId, WebRTCConnection] = {}
         self._live: set[ConnId] = set()
+        # The connections the sink holds open while a re-offer replaces their
+        # wire: the old wire is closed and the new one has not opened. An id
+        # leaves when the new wire opens, or when the latest offer ends without
+        # one and the connection is reported closed.
+        self._replaced: set[ConnId] = set()
         # Candidates that arrived before their connection's offer was negotiated,
         # replayed once it exists. Trickle ICE can race ahead of the answer.
         self._pending_ice: dict[ConnId, list[IceCandidate]] = {}
@@ -277,6 +286,8 @@ class WebRTCAcceptor(ConnectionAcceptor):
             self._pending_ice.pop(conn_id, None)
             self._answers.pop(conn_id, None)
             self._pinned_ports.pop(conn_id, None)
+            # The sink dropped the ended session's connections itself.
+            self._replaced.discard(conn_id)
             negotiating = self._negotiating.pop(conn_id, None)
             if negotiating is not None:
                 negotiating.cancel()
@@ -436,8 +447,9 @@ class WebRTCAcceptor(ConnectionAcceptor):
             # connection exists to close; clear what the offer left behind.
             self._pending_ice.pop(conn_id, None)
             self._answers.pop(conn_id, None)
-            self._drop_offer(conn_id, offered_at)
             self._release_pinned_port(conn_id, offered_at)
+            if self._drop_offer(conn_id, offered_at):
+                self._report_replaced(conn_id)
         finally:
             entry = self._deadlines.get(conn_id)
             if entry is not None and entry[1] is asyncio.current_task():
@@ -484,7 +496,9 @@ class WebRTCAcceptor(ConnectionAcceptor):
             await self._await_retiring()
             previous = self._conns.pop(conn_id, None)
             if previous is not None:
-                self._live.discard(conn_id)
+                if conn_id in self._live:
+                    self._live.discard(conn_id)
+                    self._replaced.add(conn_id)
                 # No drain: the client this connection served is the one
                 # reconnecting, and the new connection waits on this close.
                 await previous.close(drain=False)
@@ -538,10 +552,12 @@ class WebRTCAcceptor(ConnectionAcceptor):
             self._metrics.negotiation_failed(since=offered_at)
             # No connection was built, so nothing else will ever reap this id;
             # its deadline has nothing left to guard either.
-            self._drop_offer(conn_id, offered_at)
+            current = self._drop_offer(conn_id, offered_at)
             self._cancel_deadline(conn_id, offered_at)
             self._release_pinned_port(conn_id, offered_at)
             logger.exception("WebRTC negotiation failed for connection %s", conn_id)
+            if current:
+                self._report_replaced(conn_id)
         finally:
             # Only clear our own entry: a superseding offer may have already
             # installed a newer task under this id.
@@ -593,50 +609,81 @@ class WebRTCAcceptor(ConnectionAcceptor):
         self._drop_offer(conn_id, offered_at)
         self._metrics.connected(since=offered_at)
         self._live.add(conn_id)
+        self._replaced.discard(conn_id)
         self._sink.connection_opened(conn)
 
     def _closed(self, conn_id: ConnId, offered_at: float) -> None:
-        """Drop a connection, reporting the loss only if it had opened.
+        """Drop a connection, reporting the loss only if the sink holds it open.
 
         A connection lost before it ever connected is reaped here and never
         reaches the sink — the session must not advance for an offer that never
-        completed.
+        completed. The exception is one that was replacing a live wire: the
+        sink still holds that connection open, so its loss is reported.
         """
         self._cancel_deadline(conn_id, offered_at)
         self._conns.pop(conn_id, None)
         self._pending_ice.pop(conn_id, None)
         self._answers.pop(conn_id, None)
-        self._drop_offer(conn_id, offered_at)
+        current = self._drop_offer(conn_id, offered_at)
         self._release_pinned_port(conn_id, offered_at)
         if conn_id in self._live:
             self._live.discard(conn_id)
             self._sink.connection_closed(conn_id)
+        elif current:
+            self._report_replaced(conn_id)
 
     def _forget(self, conn_id: ConnId, offered_at: float) -> None:
-        """Drop a connection torn down on command, without reporting it upward.
+        """Drop a connection torn down on command, without reporting that close upward.
 
         The mirror of :meth:`_closed` for a commanded close (session teardown):
         the connection's owner already drove the close and knows it is gone, so
         the acceptor clears its own bookkeeping but does not notify the sink.
         Without this the acceptor would hold a dead connection for the life of
         the process, since a commanded close is silent.
+
+        The negotiation deadline also closes on command. When the connection it
+        reaps was replacing a live wire, the sink still holds that connection
+        open and is told it closed.
         """
         self._cancel_deadline(conn_id, offered_at)
         self._conns.pop(conn_id, None)
         self._pending_ice.pop(conn_id, None)
         self._answers.pop(conn_id, None)
-        self._drop_offer(conn_id, offered_at)
+        current = self._drop_offer(conn_id, offered_at)
         self._release_pinned_port(conn_id, offered_at)
         self._live.discard(conn_id)
+        if current:
+            self._report_replaced(conn_id)
 
-    def _drop_offer(self, conn_id: ConnId, offered_at: float) -> None:
+    def _report_replaced(self, conn_id: ConnId) -> None:
+        """Report a connection closed when the wire replacing its own never opened.
+
+        Called when the latest offer on the id ends without a live wire. Does
+        nothing when that offer was not replacing one, since the sink never
+        heard of the connection.
+        """
+        if conn_id not in self._replaced:
+            return
+        self._replaced.discard(conn_id)
+        logger.warning(
+            "the new wire of WebRTC connection %s never opened; reporting the connection closed",
+            conn_id,
+        )
+        self._sink.connection_closed(conn_id)
+
+    def _drop_offer(self, conn_id: ConnId, offered_at: float) -> bool:
         """Forget when an offer arrived, unless a newer offer replaced it.
 
         A reconnect installs its timestamp and then tears the old connection
         down, so the old connection's own teardown runs while the new offer is
         already waiting. Dropping by id alone would take the new offer's
         timestamp with it and leave the reconnect unmeasured.
+
+        Returns:
+            Whether the offer was still waiting, and the latest on its id.
         """
-        if self._offered_at.get(conn_id) == offered_at:
-            del self._offered_at[conn_id]
-            self._offer_epochs.pop(conn_id, None)
+        if self._offered_at.get(conn_id) != offered_at:
+            return False
+        del self._offered_at[conn_id]
+        self._offer_epochs.pop(conn_id, None)
+        return True

@@ -34,7 +34,9 @@ TIMEOUT_S = 25.0
 
 
 @asynccontextmanager
-async def serve(model: type[ReactorApp], model_ref: str) -> AsyncIterator[httpx.AsyncClient]:
+async def serve(
+    model: type[ReactorApp], model_ref: str, *, negotiation_timeout: float = 30.0
+) -> AsyncIterator[httpx.AsyncClient]:
     """Serve the full HTTP surface over a real runner of *model* and a real libwebrtc peer."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr("reactor_runtime.runner.runner.import_model_class", lambda ref: model)
@@ -42,7 +44,11 @@ async def serve(model: type[ReactorApp], model_ref: str) -> AsyncIterator[httpx.
         runner = Runner(RuntimeConfig(model_ref=model_ref), metrics)
         await runner.start()
         router = WebRtcRouter(
-            WebRtcConfig(ping_timeout=0.0, ice_gathering_timeout_ms=4000),
+            WebRtcConfig(
+                ping_timeout=0.0,
+                ice_gathering_timeout_ms=4000,
+                negotiation_timeout=negotiation_timeout,
+            ),
             libwebrtc_peer_factory,
             metrics,
         )
