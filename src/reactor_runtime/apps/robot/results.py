@@ -35,7 +35,9 @@ is built, and no frame is encoded:
     ``episode_ended`` message carries its final figures.
 
 With the class's ``save_observations`` on, the step also keeps what the
-policy observed:
+policy observed, read from the :class:`~reactor_runtime.apps.robot.Observation`
+the default ``process_input()`` built from the capture, so an override that
+calls ``super()`` and returns another input for ``generate()`` keeps them too:
 
 ``inputs.mp4``
     One video stream per camera of the observation, in the order the class
@@ -45,7 +47,7 @@ policy observed:
     with the manifest's ``step_results:`` codec settings.
 
 ``state.json``
-    The observation's ``state``, as ``generate()`` read it.
+    The observation's ``state``, as the default ``process_input()`` built it.
 
 A step reported with an error, as when ``generate()`` raised, keeps no file.
 """
@@ -100,8 +102,9 @@ def step_record(
     """Return the contents of a step's ``step.json``.
 
     The actions' fields are ``null`` when ``generate()`` returned something
-    other than :class:`Actions`; the observation's, when the step's input
-    was not an :class:`Observation`.
+    other than :class:`Actions`; the observation's, when the step has no
+    :class:`Observation`, neither from the default ``process_input()`` nor
+    as its input.
     """
     return {
         "step": step,

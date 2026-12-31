@@ -185,6 +185,7 @@ def test_the_package_exports_the_app_its_step_types_role_and_episode_hooks() -> 
         "Embodiment",
         "Episode",
         "InputField",
+        "InvalidActionsError",
         "Observation",
         "Proprio",
         "ReactorRobotApp",
@@ -192,6 +193,7 @@ def test_the_package_exports_the_app_its_step_types_role_and_episode_hooks() -> 
         "RobotFieldInfo",
         "RobotState",
         "Role",
+        "StepFailure",
         "episode_ended",
         "episode_started",
         "event",
@@ -281,7 +283,7 @@ async def test_an_error_from_generate_is_reported_and_the_robot_loop_goes_on() -
     await _run_for(app, 0.05)
 
     assert len(steps) >= 2
-    assert all(step.error == "RuntimeError: no policy here" for step in steps)
+    assert all(step.error == "The policy failed on this step." for step in steps)
 
 
 async def test_the_inherited_process_output_reports_actions_with_no_media() -> None:

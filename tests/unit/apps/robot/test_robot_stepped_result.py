@@ -23,6 +23,8 @@ import pytest
 from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
 from reactor_runtime.apps.robot.messages import (
+    INVALID_ACTIONS,
+    STEP_FAILED,
     ActionsFailed,
     ActionsMessage,
     EpisodeEnded,
@@ -292,11 +294,12 @@ async def test_a_raising_generate_fails_the_result_tells_the_operator_and_goes_o
         await harness.stop()
 
     failed, ran = harness.steps
-    assert failed.error == "RuntimeError: no grip"
+    assert failed.error == "The policy failed on this step."
     assert failed.data is None
     [notice] = harness.to(OPERATOR, ActionsFailed)
     assert (notice.step, notice.capture_time_us) == (0, 50_000)
-    assert notice.reason == "RuntimeError: no grip"
+    assert notice.code == STEP_FAILED
+    assert notice.reason == failed.error
     assert harness.to(ARM, ActionsFailed) == []
     assert ran.error is None
     assert _data(ran)["step"] == 1
@@ -313,9 +316,10 @@ async def test_an_extra_that_is_not_json_fails_the_result() -> None:
 
     [step] = harness.steps
     assert step.error is not None
-    assert "extra must be a JSON object" in step.error
+    assert "handle" not in step.error
     assert step.data is None
     [notice] = harness.to(OPERATOR, ActionsFailed)
+    assert notice.code == INVALID_ACTIONS
     assert notice.reason == step.error
     assert harness.to(OPERATOR, ActionsMessage) == []
 
@@ -365,7 +369,7 @@ async def test_a_stepped_chunk_is_not_awaited_for_an_executed_report() -> None:
 
 def test_send_to_others_skips_the_requester() -> None:
     sent: list[tuple[ConnId, Any, Any]] = []
-    message = ActionsFailed(step=0, capture_time_us=1, reason="x")
+    message = ActionsFailed(step=0, capture_time_us=1, code=STEP_FAILED, reason="x")
 
     send_to_others(
         lambda conn, msg, request: sent.append((conn, msg, request)),

@@ -52,11 +52,14 @@ from reactor_runtime.apps.robot.loop import (
     read_camera,
 )
 from reactor_runtime.apps.robot.messages import (
+    INVALID_ACTIONS,
+    STEP_FAILED,
     ActionsFailed,
     ActionsMessage,
     EpisodeEnded,
     EpisodeStarted,
     FramesRefused,
+    StepFailure,
     actions_data,
     actions_message,
 )
@@ -91,6 +94,7 @@ from reactor_runtime.apps.robot.roles import (
 )
 from reactor_runtime.apps.robot.roles import command_roles as _command_roles
 from reactor_runtime.apps.robot.status import (
+    GET_ROBOT_STATUS,
     INVALID_POLICY_ENABLED,
     STATUS_INTERVAL_S,
     LatencyWindow,
@@ -114,7 +118,13 @@ from reactor_runtime.apps.robot.sync import (
     Pushed,
     SyncStats,
 )
-from reactor_runtime.apps.robot.types import Actions, Observation
+from reactor_runtime.apps.robot.types import (
+    Actions,
+    InvalidActionsError,
+    Observation,
+    _ActionsTypeError,
+    _ActionsValueError,
+)
 from reactor_runtime.apps.robot.views import declare_views, resolve_views
 from reactor_runtime.core.fields import FieldInfo, InputField
 from reactor_runtime.core.model import (
@@ -225,8 +235,13 @@ class ReactorRobotApp(ReactorApp):
     in a streamed session it runs as soon as it arrives, ahead of the
     commands and events queued before it and without the step lock, as the
     camera frames do, so a state reaches the synchronizer with the frames of
-    its capture however long ``generate()`` takes. One sent as a call of a
-    step request keeps its place in the queue. A stop that lands while
+    its capture however long ``generate()`` takes. ``executed`` and
+    ``get_robot_status`` change no step either, and run the same way in any
+    session. Any of the three sent as a call of a step request keeps its
+    place in the queue. An ``end_episode``, a ``reset`` or a ``set_policy_enabled`` that
+    turns the policy off still waits for the step to end, but the step's
+    actions are not sent once it has arrived: see the ``actions`` message
+    below. A stop that lands while
     ``generate()`` runs waits for that call to return before the loop ends,
     so the model is never left running behind a stopped loop.
 
@@ -346,7 +361,9 @@ class ReactorRobotApp(ReactorApp):
     loop that ran on a capture keeps ``step.json``, what the step did, and
     ``episode.json``, how its episode stood once the step was over, with the
     files ``process_output()`` returned; with ``save_observations`` on, it
-    also keeps ``inputs.mp4`` and ``state.json``, what the policy observed.
+    also keeps ``inputs.mp4`` and ``state.json``, what the policy observed:
+    the :class:`Observation` the default ``process_input()`` built from the
+    capture, even when an override returns another input for ``generate()``.
     :mod:`~reactor_runtime.apps.robot.results` describes each file. These
     names are the class's: a file ``process_output()`` returns under one of
     them is dropped, even when the class builds no file of that name, as
@@ -558,25 +575,36 @@ class ReactorRobotApp(ReactorApp):
     connection, stamped with the step and the ``capture_time_us`` of its
     observation and with its episode, before the step's media and report.
     Actions whose episode is no longer running when they would leave are
-    not sent: no chunk of an episode that ended reaches a client. This
+    not sent: no chunk of an episode that ended reaches a client. Nor are
+    the actions of a step that was running when an ``end_episode``, a
+    ``reset`` or a ``set_policy_enabled`` turning the policy off arrived from
+    a sender whose role may send it: the command waits for the step, but the
+    robot gets no chunk after it asked to stop. Such a step is logged, and
+    ``robot_status`` leaves it out of its counts: a stop is a normal end, and
+    the steps it leaves without a chunk are expected, not faults. This
     delivery is the class's own: ``process_output()`` cannot replace or
     suppress it, only add to it. Actions whose ``extra`` cannot be written as
     strict JSON, which has no NaN or infinity, are not sent; the step is
-    answered with ``actions_failed`` instead and reported with the error.
-    Every step that ran is reported with :meth:`complete_step`, as on a
+    answered with ``actions_failed`` instead, with the
+    :data:`~reactor_runtime.apps.robot.messages.INVALID_ACTIONS` code, and
+    reported with its reason. Every step that ran is reported with :meth:`complete_step`, as on a
     ``ReactorApp``.
 
     When ``generate()`` raises, the default ``process_output()`` sends
     ``actions_failed``
     (:class:`~reactor_runtime.apps.robot.messages.ActionsFailed`) with the
-    step, the capture stamp and the error, reports the step with that error,
-    and the loop goes on with the next observation.
+    step, the capture stamp, and the ``code`` and ``reason``
+    :meth:`step_failure` gives for the error, reports the step with that
+    reason, and the loop goes on with the next observation. The error itself,
+    with its traceback, goes to the runtime's log only: its text can name
+    paths, shapes or other internal details no client should see.
 
     The class tells its clients how the session goes with ``robot_status``
     (:class:`~reactor_runtime.apps.robot.status.RobotStatus`): the steps run,
     the connections per role, the synchronizer's and the ``observe``
     messages' counts, the frames refused, the steps answered with
-    ``actions_failed``, the ``executed`` waits that timed out, whether the
+    ``actions_failed``, the
+    ``executed`` waits that timed out, whether the
     policy is on, and the latency from a capture on the robot to its
     ``actions`` leaving the runtime, as its median and 95th percentile over the newest
     :data:`~reactor_runtime.apps.robot.status.LATENCY_WINDOW`
@@ -624,8 +652,8 @@ class ReactorRobotApp(ReactorApp):
     takes no observation and calls no ``generate()``, so no ``actions`` go
     out; the readers keep taking frames, and the captures that complete
     meanwhile are skipped, so the first step once it is on again observes the
-    newest capture. The step running when it is turned off ends and sends its
-    actions. Turning it off also drops the wait for an ``executed`` report and
+    newest capture. The step running when it is turned off ends, and its
+    actions are not sent. Turning it off also drops the wait for an ``executed`` report and
     the rows held for the next observation: the chunk in flight is not
     awaited once the policy is on again. The policy is on when a session
     starts and again when it ends; ``robot_status`` carries it as
@@ -704,10 +732,14 @@ class ReactorRobotApp(ReactorApp):
     _gate_dropped: asyncio.Event
     """Set when the live gate drops, waking a loop that waits for its next slot."""
     _capture: _StepCapture | None
+    _observation: Observation | None
+    """The observation the default ``process_input()`` built for the running step, if it ran."""
     _requested: RequestedCapture | None
     _requested_last_us: int | None
     _requester: ConnId | None
     _actions_failed: int
+    _stops: dict[int, float]
+    """The stop commands queued and not handled yet, by envelope identity, with their arrival."""
     _executed_timeouts: int
     _latency: LatencyWindow
     _clock_offset_us: int | None
@@ -837,10 +869,12 @@ class ReactorRobotApp(ReactorApp):
         self._gate_dropped = asyncio.Event()
         self._observing: set[asyncio.Task[None]] = set()
         self._capture = None
+        self._observation = None
         self._requested = None
         self._requested_last_us = None
         self._requester = None
         self._actions_failed = 0
+        self._stops = {}
         self._executed_timeouts = 0
         self._latency = LatencyWindow()
         self._clock_offset_us = None
@@ -944,7 +978,7 @@ class ReactorRobotApp(ReactorApp):
             received_at=min(part.at for name, part in parts.items() if name not in taken.repeated),
         )
         episode = self._step_episode()
-        return Observation(
+        self._observation = Observation(
             step=self._policy_steps,
             capture_time_us=taken.capture_time_us,
             frames=observed_frames,
@@ -957,6 +991,7 @@ class ReactorRobotApp(ReactorApp):
             episode=episode,
             proprio=proprio,
         )
+        return self._observation
 
     def _generate(self, input: Any) -> StepOutcome:
         """Call ``generate()``, and fail a step whose actions break the class's declarations.
@@ -967,7 +1002,8 @@ class ReactorRobotApp(ReactorApp):
         with a ``TypeError``. A class with a ``horizon`` promises that many
         rows, so a chunk with another number fails its step with a
         ``ValueError``. Either fails as a ``generate()`` that raises does, and
-        the robot gets ``actions_failed``.
+        the robot gets ``actions_failed`` with the
+        :data:`~reactor_runtime.apps.robot.messages.INVALID_ACTIONS` code.
         """
         outcome = super()._generate(input)
         result = outcome.result
@@ -977,12 +1013,12 @@ class ReactorRobotApp(ReactorApp):
         declared = cls.__robot_actions__
         error: Exception | None = None
         if declared is not None and type(result) is not declared:
-            error = TypeError(
+            error = _ActionsTypeError(
                 f"generate() returned {type(result).__name__}, but {cls.__qualname__} "
                 f"declares actions: {declared.__name__}"
             )
         elif cls.horizon is not None and result.chunk.shape[0] != cls.horizon:
-            error = ValueError(
+            error = _ActionsValueError(
                 f"generate() returned a chunk of {result.chunk.shape[0]} rows, but "
                 f"{cls.__qualname__}.horizon is {cls.horizon}"
             )
@@ -1094,7 +1130,7 @@ class ReactorRobotApp(ReactorApp):
             proprio = self._typed_proprio_window(windows[STATE_TRACK])
         self._requested = capture
         episode = self._step_episode()
-        return Observation(
+        self._observation = Observation(
             step=self._policy_steps,
             capture_time_us=capture.capture_time_us,
             frames=observed_frames,
@@ -1104,6 +1140,7 @@ class ReactorRobotApp(ReactorApp):
             episode=episode,
             proprio=proprio,
         )
+        return self._observation
 
     async def _run_requested_step(self, request: StepEnvelope) -> None:
         """Write a step request's frames, show them on the views and run its step.
@@ -1143,6 +1180,7 @@ class ReactorRobotApp(ReactorApp):
                         written.setdefault(track, []).append(frame)
             await self._step_views.emit(written, arrived_at)
             self._requested = None
+            self._observation = None
             try:
                 input = await self.process_input()
             except ApplicationError as refused:
@@ -1196,6 +1234,7 @@ class ReactorRobotApp(ReactorApp):
                 )
             finally:
                 self._capture = None
+                self._observation = None
                 self._requester = None
         report = _step_report(returned, outcome)
         if undelivered is not None:
@@ -1248,13 +1287,14 @@ class ReactorRobotApp(ReactorApp):
         :class:`Actions` emit no media; the class sends them as the
         ``actions`` message once this method returns, whatever it returns,
         and in a stepped session also as the ``data`` of the step's result.
-        When ``generate()`` raised, the error is logged, ``actions_failed``
-        is sent to every connection with the step, the capture stamp and the
-        error as ``"<type>: <message>"``, and the step is reported with that
-        error; the policy loop goes on with the next observation. In a
-        stepped session ``actions_failed`` goes to every connection but the
-        requester, whose step result fails with the same reason, and the
-        session takes the next request. Any other result is read as on a
+        When ``generate()`` raised, the error is logged with its traceback,
+        ``actions_failed`` is sent to every connection with the step, the
+        capture stamp, and the ``code`` and ``reason`` :meth:`step_failure`
+        gives for the error, and the step is reported with that reason; the
+        policy loop goes on with the next observation. In a stepped session
+        ``actions_failed`` goes to every connection but the requester, whose
+        step result fails with the same reason, and the session takes the
+        next request. Any other result is read as on a
         ``ReactorApp``.
 
         Override to add effects or recover differently; an override that
@@ -1264,7 +1304,9 @@ class ReactorRobotApp(ReactorApp):
         Returns:
             ``None`` for :class:`Actions`, a :class:`StepCompleted` holding the
             error for a failed ``generate()``, otherwise what
-            :meth:`ReactorApp.process_output` returns.
+            :meth:`ReactorApp.process_output` returns. The error of the
+            :class:`StepCompleted` is the client's ``reason``, never the
+            exception's text.
 
         Raises:
             Exception: The error ``generate()`` raised, when the step has no
@@ -1274,11 +1316,12 @@ class ReactorRobotApp(ReactorApp):
             return None
         capture = self._capture
         if outcome.error is not None and capture is not None:
-            reason = f"{type(outcome.error).__name__}: {outcome.error}"
+            failure = self._step_failure(outcome.error)
             logger.warning(
                 "generate failed",
                 step=capture.step,
                 capture_time_us=capture.capture_time_us,
+                code=failure.code,
                 exc_info=outcome.error,
             )
             self._actions_failed += 1
@@ -1286,11 +1329,66 @@ class ReactorRobotApp(ReactorApp):
                 ActionsFailed(
                     step=capture.step,
                     capture_time_us=capture.capture_time_us,
-                    reason=reason,
+                    code=failure.code,
+                    reason=failure.message,
                 )
             )
-            return StepCompleted(error=reason)
+            return StepCompleted(error=failure.message)
         return await super().process_output(outcome)
+
+    def step_failure(self, error: Exception, /) -> StepFailure:
+        """Return the code and the message ``actions_failed`` sends clients for a failed step.
+
+        Called on the event loop when ``generate()`` raised *error*, or when
+        the actions it returned break the class's ``actions`` type or
+        ``horizon``. The default gives
+        :data:`~reactor_runtime.apps.robot.messages.INVALID_ACTIONS` for an
+        :class:`~reactor_runtime.apps.robot.types.InvalidActionsError`, as
+        when :class:`Actions` refuses a malformed chunk or ``extra`` or the
+        actions break the class's declarations, and
+        :data:`~reactor_runtime.apps.robot.messages.STEP_FAILED` for any
+        other error, each with a fixed message. Override to give the class's
+        own exceptions a code and a message of their own, and call
+        ``super()`` for the rest::
+
+            def step_failure(self, error: Exception, /) -> StepFailure:
+                if isinstance(error, GripperTimeoutError):
+                    return StepFailure("gripper_timeout", "The gripper did not answer in time.")
+                return super().step_failure(error)
+
+        Whatever it returns goes to every connection, so the message must
+        not hold the exception's text. An override that raises, or returns
+        anything but a :class:`~reactor_runtime.apps.robot.messages.StepFailure`
+        of two strings, is logged, and the default is sent instead.
+
+        Args:
+            error: The exception the step failed with.
+
+        Returns:
+            The :class:`~reactor_runtime.apps.robot.messages.StepFailure`.
+        """
+        if isinstance(error, InvalidActionsError):
+            return StepFailure(INVALID_ACTIONS, _INVALID_ACTIONS_MESSAGE)
+        return StepFailure(STEP_FAILED, "The policy failed on this step.")
+
+    def _step_failure(self, error: Exception) -> StepFailure:
+        """Return :meth:`step_failure` for *error*, or the default when it breaks its contract."""
+        try:
+            failure = self.step_failure(error)
+        except Exception:
+            logger.exception("step_failure raised; actions_failed carries the default")
+        else:
+            if (
+                isinstance(failure, StepFailure)
+                and isinstance(failure.code, str)
+                and isinstance(failure.message, str)
+            ):
+                return failure
+            logger.error(
+                "step_failure returned no StepFailure; actions_failed carries the default",
+                returned=type(failure).__name__,
+            )
+        return ReactorRobotApp.step_failure(self, error)
 
     async def _send_step_message(self, message: ModelMessage) -> None:
         """Send what the running step did to every connection, the requester of a stepped one aside.
@@ -1341,29 +1439,81 @@ class ReactorRobotApp(ReactorApp):
         self._pushed.set()
 
     def _put(self, queue: asyncio.Queue[Inbound], item: Inbound) -> None:
-        """Queue *item* as a ``ReactorApp`` does, but run a streamed ``observe`` now.
+        """Queue *item* as a ``ReactorApp`` does, but run the commands that change no step now.
 
-        An ``observe`` that is not a call of a step request, in a session that
-        is not stepped, skips the queue and the step lock: its handler only
-        hands the state to the synchronizer on the event loop, as a camera
-        reader hands a frame, so it need not wait for a ``generate()`` that
-        holds the lock, nor for the commands queued behind one. The states run
+        An ``executed`` or a ``get_robot_status`` that is not a call of a step
+        request skips the queue and the step lock, and so does such an
+        ``observe`` in a session that is not stepped: their handlers only hand
+        a report or a state over on the event loop, as a camera reader hands a
+        frame, or read the status, so they need not wait for a ``generate()``
+        that holds the lock, nor for the commands queued behind one. They run
         in the order they arrive.
+
+        An ``end_episode``, a ``reset`` or a ``set_policy_enabled`` that turns
+        a streamed session's policy off, from a sender whose role may send it,
+        is queued and noted at once as a stop: until its handler has run, the step running
+        sends no actions (:meth:`_deliver_actions`).
         """
-        if (
-            isinstance(item, CommandEnvelope)
-            and item.step_request_id is None
-            and not self._stepped
-            and type(item.command).name == "observe"
-        ):
-            task = asyncio.get_running_loop().create_task(self._observe_now(item))
-            self._observing.add(task)
-            task.add_done_callback(self._observing.discard)
-            return
+        if isinstance(item, CommandEnvelope):
+            name = type(item.command).name
+            if item.step_request_id is None and (
+                name in _UNLOCKED_COMMANDS or (name == "observe" and not self._stepped)
+            ):
+                task = asyncio.get_running_loop().create_task(self._run_now(item))
+                self._observing.add(task)
+                task.add_done_callback(self._observing.discard)
+                return
+            if self._stops_policy(item):
+                self._stops[id(item)] = time.monotonic()
         super()._put(queue, item)
 
-    async def _observe_now(self, envelope: CommandEnvelope) -> None:
-        """Run one ``observe`` outside the queue and the step lock, timed as any command."""
+    def _stops_policy(self, envelope: CommandEnvelope) -> bool:
+        """Return whether *envelope* asks the policy to stop, from a sender that may send it.
+
+        That is an ``end_episode`` (for the running episode, when it names
+        one), a ``reset`` or, in a streamed session, a ``set_policy_enabled``
+        with ``enabled`` false, from no connection, the runtime's own, or one
+        whose role may send it.
+        A field the handler refuses for another reason ends the stop when the
+        handler runs.
+        """
+        command = envelope.command
+        name = type(command).name
+        if name == "set_policy_enabled":
+            # The policy switch leaves a stepped session's steps alone.
+            if self._stepped or getattr(command, "enabled", None) is not False:
+                return False
+        elif name == "end_episode":
+            wanted = getattr(command, "episode_id", None)
+            running = self._episodes.current if self._episodes.running else None
+            if wanted is not None and (running is None or episode_seed(wanted) != running.index):
+                return False
+        elif name != "reset":
+            return False
+        if envelope.conn_id is None:
+            return True
+        role = self._role_for(envelope.conn_id)
+        if role is None:
+            return False
+        allowed = self.command_roles().get(name, frozenset(self.roles))
+        reason = not_allowed_reason(
+            role,
+            name,
+            allowed,
+            in_step=envelope.step_request_id is not None,
+            steps=self.roles[role].step,
+        )
+        return reason is None
+
+    async def _dispatch_command(self, envelope: CommandEnvelope) -> None:
+        """Run a command as a ``ReactorApp`` does, then end the stop it was noted as, if any."""
+        try:
+            await super()._dispatch_command(envelope)
+        finally:
+            self._stops.pop(id(envelope), None)
+
+    async def _run_now(self, envelope: CommandEnvelope) -> None:
+        """Run one command outside the queue and the step lock, timed as any command."""
         taken = time.monotonic()
         session = self._sessions_started
         try:
@@ -1577,7 +1727,9 @@ class ReactorRobotApp(ReactorApp):
         meanwhile.
 
         The wait for the robot's ``executed`` report and the rows it reported
-        end with the episode, so the next one starts owing none.
+        end with the episode, so the next one starts owing none. The step
+        running when the command arrives ends before it runs, and its actions
+        are not sent.
 
         Raises:
             CommandError: ``invalid_episode``, when ``result`` is not one of
@@ -1621,8 +1773,8 @@ class ReactorRobotApp(ReactorApp):
     async def _reset(self) -> None:
         """End the running episode, if any, and leave the session ``idle``; never refused.
 
-        An episode it ends drops the ``executed`` wait and rows, as
-        ``end_episode`` does.
+        An episode it ends drops the ``executed`` wait and rows, and the
+        actions of the step running when it arrives, as ``end_episode`` does.
         """
         if self._episodes.running:
             await self._finish_episode("reset")
@@ -2073,6 +2225,7 @@ class ReactorRobotApp(ReactorApp):
             session = self._sessions_started
             input_started = time.perf_counter()
             self._capture = None
+            self._observation = None
             try:
                 try:
                     if not self._episodes.running and self.episodes == "explicit":
@@ -2123,6 +2276,7 @@ class ReactorRobotApp(ReactorApp):
                 )
             finally:
                 self._capture = None
+                self._observation = None
 
         report = _step_report(returned, outcome)
         if undelivered is not None:
@@ -2154,7 +2308,10 @@ class ReactorRobotApp(ReactorApp):
 
         Sends nothing for a step whose ``generate()`` did not return
         :class:`Actions`, whose capture is unknown, or whose episode is no
-        longer running, as when ``process_output()`` ended it. Only a
+        longer running, as when ``process_output()`` ended it. Nor for a step
+        that ran while an ``end_episode``, a ``reset`` or a
+        ``set_policy_enabled`` turning the policy off waited for it: those
+        actions are dropped and logged. Only a
         streamed step's actions are awaited as the newest chunk sent, for
         the ``executed`` report.
 
@@ -2175,16 +2332,32 @@ class ReactorRobotApp(ReactorApp):
                 episode=capture.episode,
             )
             return None, None
+        if self._stops:
+            logger.info(
+                "actions not sent: a stop arrived while their step ran",
+                step=capture.step,
+                episode=capture.episode,
+                stop_waited_ms=(time.monotonic() - min(self._stops.values())) * 1000.0,
+            )
+            return None, None
         extra = dict(actions.extra)
         try:
             json.dumps(extra, allow_nan=False)
         except (TypeError, ValueError) as error:
-            reason = f"Actions.extra is not JSON: {error}"
-            logger.warning("actions not sent", step=capture.step, reason=reason)
+            logger.warning(
+                "actions not sent: Actions.extra is not JSON",
+                step=capture.step,
+                code=INVALID_ACTIONS,
+                error=str(error),
+            )
+            reason = "The policy's actions carry an extra that is not JSON."
             self._actions_failed += 1
             await self._send_step_message(
                 ActionsFailed(
-                    step=capture.step, capture_time_us=capture.capture_time_us, reason=reason
+                    step=capture.step,
+                    capture_time_us=capture.capture_time_us,
+                    code=INVALID_ACTIONS,
+                    reason=reason,
                 )
             )
             return reason, None
@@ -2216,14 +2389,20 @@ class ReactorRobotApp(ReactorApp):
         """Return what the running step keeps in its step result, or ``None`` without a capture.
 
         Called under the step lock once the step's actions went out and its
-        episode ended, if the step ended it. A file whose record JSON cannot
-        hold, such as one with a NaN or an infinite number, is left out and
-        logged; the step and the loop go on.
+        episode ended, if the step ended it. The observation kept is the one
+        the default ``process_input()`` built from the capture, whatever an
+        override returned to ``generate()``; *observation*, the step's input,
+        only when that default did not run and the input is an
+        :class:`Observation`. A file whose record JSON cannot hold, such as
+        one with a NaN or an infinite number, is left out and logged; the
+        step and the loop go on.
         """
         capture = self._capture
         if capture is None:
             return None
-        observed = observation if isinstance(observation, Observation) else None
+        observed = self._observation
+        if observed is None and isinstance(observation, Observation):
+            observed = observation
         actions = outcome.result if isinstance(outcome.result, Actions) else None
         record = step_record(
             step=capture.step,
@@ -2464,6 +2643,14 @@ class _SavedStep:
 
     files: dict[str, bytes]
     frames: Mapping[str, np.ndarray] | None = None
+
+
+_INVALID_ACTIONS_MESSAGE = (
+    "The policy returned actions that are malformed or do not match the class's declarations."
+)
+
+_UNLOCKED_COMMANDS = frozenset({"executed", GET_ROBOT_STATUS})
+"""The built-in commands that change no step and run as they arrive, outside the step lock."""
 
 
 def _status_key(status: RobotStatus) -> tuple[Any, ...]:

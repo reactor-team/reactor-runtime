@@ -18,7 +18,13 @@ import pytest
 
 from reactor_runtime import MediaInput, Video
 from reactor_runtime.apps.robot import Actions, Observation, ReactorRobotApp
-from reactor_runtime.apps.robot.messages import ActionsFailed, ActionsMessage
+from reactor_runtime.apps.robot.messages import (
+    INVALID_ACTIONS,
+    STEP_FAILED,
+    ActionsFailed,
+    ActionsMessage,
+    StepFailure,
+)
 from reactor_runtime.apps.robot.roles import ROBOT
 from reactor_runtime.core.model import ClientConnected, SessionStarted
 from reactor_runtime.core.values import CompletedStep, ConnId, InputFrame
@@ -83,6 +89,49 @@ class UnserializableExtraPolicy(ChunkPolicy):
 
     def generate(self, input: Observation, /) -> Actions:
         return Actions([[1.0]], dt_ms=10.0, extra={"handle": self.value})
+
+
+class LeakyPolicy(ChunkPolicy):
+    """Raises an error whose text holds a path and a shape, as a model's own errors can."""
+
+    def generate(self, input: Observation, /) -> Actions:
+        raise RuntimeError("/opt/weights/secret.ckpt: expected (1, 3, 224, 224), got (1, 3)")
+
+
+class GripperTimeoutError(Exception):
+    pass
+
+
+class MappingPolicy(ChunkPolicy):
+    """Gives its own exception a code and a message of its own."""
+
+    error: Exception = GripperTimeoutError("gripper 0x7f3a on /dev/ttyUSB0 timed out")
+
+    def generate(self, input: Observation, /) -> Actions:
+        raise self.error
+
+    def step_failure(self, error: Exception, /) -> StepFailure:
+        if isinstance(error, GripperTimeoutError):
+            return StepFailure("gripper_timeout", "The gripper did not answer in time.")
+        return super().step_failure(error)
+
+
+class BrokenMappingPolicy(LeakyPolicy):
+    """A step_failure() that breaks its contract."""
+
+    returns: Any = None
+
+    def step_failure(self, error: Exception, /) -> StepFailure:
+        if self.returns is None:
+            raise KeyError("lookup table missing")
+        return self.returns
+
+
+class NanChunkPolicy(ChunkPolicy):
+    """Builds a chunk that holds NaN, which Actions refuses."""
+
+    def generate(self, input: Observation, /) -> Actions:
+        return Actions([[math.nan]], dt_ms=10.0)
 
 
 class StrictPolicy(ChunkPolicy):
@@ -219,10 +268,11 @@ async def test_a_raising_generate_sends_actions_failed_and_the_next_tick_runs() 
 
     failed: list[ActionsFailed] = _of(sent, ActionsFailed)
     assert [(f.step, f.capture_time_us) for f in failed] == [(0, _stamp(0))]
-    assert failed[0].reason == "RuntimeError: no grip on step 0"
+    assert failed[0].code == STEP_FAILED
+    assert failed[0].reason == "The policy failed on this step."
     delivered: list[ActionsMessage] = _of(sent, ActionsMessage)
     assert [(a.step, a.capture_time_us) for a in delivered] == [(1, _stamp(1))]
-    assert steps[0].error == "RuntimeError: no grip on step 0"
+    assert steps[0].error == failed[0].reason
     assert steps[1].error is None
 
 
@@ -251,7 +301,8 @@ async def test_an_extra_that_is_not_json_is_answered_with_actions_failed(value: 
     assert _of(sent, ActionsMessage) == []
     failed: list[ActionsFailed] = _of(sent, ActionsFailed)
     assert [(f.step, f.capture_time_us) for f in failed] == [(0, _stamp(0))]
-    assert "not JSON" in failed[0].reason
+    assert failed[0].code == INVALID_ACTIONS
+    assert "handle" not in failed[0].reason
     assert steps[0].error == failed[0].reason
 
 
@@ -273,3 +324,69 @@ async def test_a_failed_generate_without_a_capture_is_re_raised() -> None:
     error = RuntimeError("stepped failure")
     with pytest.raises(RuntimeError, match="stepped failure"):
         await app.process_output(StepOutcome(error=error))
+
+
+async def _first_failure(app: ChunkPolicy) -> tuple[ActionsFailed, CompletedStep]:
+    sent, steps = _ready(app)
+    await _go_live(app)
+    async with _running(app):
+        _capture(app, 0)
+        await _until(lambda: len(steps) == 1)
+    [failed] = _of(sent, ActionsFailed)
+    return failed, steps[0]
+
+
+async def test_an_error_with_internal_text_sends_a_stable_code_and_none_of_its_text() -> None:
+    failed, step = await _first_failure(LeakyPolicy())
+
+    assert failed.code == STEP_FAILED
+    assert failed.reason == "The policy failed on this step."
+    wire = failed.to_wire_format()["data"]
+    assert set(wire) == {"step", "capture_time_us", "code", "reason"}
+    for text in ("RuntimeError", "/opt/weights", "secret", "224"):
+        assert text not in str(wire)
+        assert text not in (step.error or "")
+    assert step.error == failed.reason
+
+
+async def test_actions_that_refuse_their_chunk_send_invalid_actions() -> None:
+    failed, step = await _first_failure(NanChunkPolicy())
+
+    assert failed.code == INVALID_ACTIONS
+    assert "NaN" not in failed.reason
+    assert step.error == failed.reason
+
+
+async def test_a_class_maps_its_own_exception_to_its_own_code_and_message() -> None:
+    failed, step = await _first_failure(MappingPolicy())
+
+    assert failed.code == "gripper_timeout"
+    assert failed.reason == "The gripper did not answer in time."
+    assert step.error == failed.reason
+
+
+async def test_a_mapping_leaves_other_errors_to_the_default() -> None:
+    app = MappingPolicy()
+    app.error = RuntimeError("cuda: device 3 lost")
+
+    failed, _ = await _first_failure(app)
+
+    assert failed.code == STEP_FAILED
+    assert "cuda" not in failed.reason
+
+
+@pytest.mark.parametrize("broken", ["raises", "tuple", "not_a_string"])
+async def test_a_step_failure_that_breaks_its_contract_falls_back_to_the_default(
+    broken: str,
+) -> None:
+    app = BrokenMappingPolicy()
+    app.returns = {
+        "raises": None,
+        "tuple": ("code", "message"),
+        "not_a_string": StepFailure("code", Any),  # type: ignore[ty:invalid-argument-type] -- the contract break under test
+    }[broken]
+
+    failed, _ = await _first_failure(app)
+
+    assert failed.code == STEP_FAILED
+    assert failed.reason == "The policy failed on this step."
