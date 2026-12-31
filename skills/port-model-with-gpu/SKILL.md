@@ -1,9 +1,28 @@
 ---
-name: port-model-e2e
-description: "Port a research video model that has never run on Reactor, end to end, on one GPU node; written for chunk-by-chunk models (prompt-driven streams, action-driven world models, video-to-video). Given a code repository and a checkpoint (a Hugging Face repo or a local directory), run the repository's own example in a container you built, record it as a baseline, refactor it into a chunk stream when the source plans a whole video at once, port the model to a ReactorApp on the latest reactor-runtime, replay the baseline on the port and prove the two agree, serve the port on the node, hold it to the served-model checklist, and build a local play page for it with the baseline's examples. Asks a few questions once at the start, runs to the end without stopping, then offers to contribute the port to the Reactor Cookbook. Use when asked to port, bring up, or make playable a model from a research repo or a Hugging Face link."
+name: port-model-with-gpu
+description: "Advanced: port a research video model on a GPU node of your own and prove the port matches the source. Use ONLY when the person says they have a GPU node and asks for the port to be made or proven there. A GPU that you find on the machine yourself is not such a request. A request for proof against the source's output is not enough without such a node. For every other request to port a model, and whenever the person names no such node, use port-model, which needs no GPU and builds and tests on Reactor. Given a code repository and a checkpoint (a Hugging Face repo or a local directory), run the repository's own example in a container you built, record it as a baseline, refactor it into a chunk stream when the source plans a whole video at once, port the model to a ReactorApp on the latest reactor-runtime as port-model teaches, replay the baseline on the port and prove the two agree step by step, serve the port on the node, hold it to the served-model checklist, and build a local play page with the baseline's examples. Asks a few questions once at the start, runs to the end without stopping, then offers to contribute the port to the Reactor Cookbook. Written for chunk-by-chunk models (prompt-driven streams, action-driven world models, video-to-video)."
 ---
 
-# Porting a research model, end to end
+# Porting a research model on a GPU node, with proof
+
+## Only with a GPU node
+
+This is the advanced path. [`port-model`](../port-model/SKILL.md) is the default: it needs no GPU and no
+Docker, and it builds, runs and tests the port on Reactor. Use this skill only when both of these hold:
+
+- the person said they have a GPU node and asked for the port to be made or proven there. A GPU that you
+  find yourself is not such a request, and a request for proof against the source's output is not enough
+  without a node;
+- that node passes every check in Phase 0: Docker, BuildKit, the GPU driver, a GPU container, and a free
+  device that holds the model.
+
+When either fails, port with `port-model` instead. Do not work around a missing GPU, and do not ask the
+person to get one.
+
+What the node buys is proof. The source's own example runs there, so the port is compared with it step by
+step, and each change to the source is checked as it is made. The port itself is written the same way in
+both skills: the `ReactorApp`, the streaming refactor, the command standard and the served-model checklist
+are `port-model`'s files, and this skill links them.
 
 **The goal.** You are given a code repository and a checkpoint. You hand back:
 
@@ -76,7 +95,7 @@ explanation tells them what it means. This table is the one definition every fil
 
 The kind is one of three things declared for each input, beside its **modality** (how it travels:
 text, image, video, movement) and its **role** (what the model does with it: first frame, reference,
-prompt). None follows from another: an image can be a first frame that is session setup or a reference that is a live control. [patterns/](patterns/README.md) is the command standard: the lifecycle, the
+prompt). None follows from another: an image can be a first frame that is session setup or a reference that is a live control. [patterns/](../port-model/patterns/README.md) is the command standard: the lifecycle, the
 events, and one command name per concept, so a client that drives one ported model drives the next
 by changing arguments only.
 
@@ -97,38 +116,10 @@ under it, with a reason wherever the proposal departs from what the source does.
 > prompt, the camera keys. The source keeps one prompt for a whole video, but the model re-reads the
 > text at every chunk, so a new prompt steers what comes next.
 
-**Proposing what is session setup and what is a live control.** Start from the code: an input
-the source consumes inside its per-chunk loop changes during play; one it encodes once before the
-loop is session setup. Then correct for what an
-interactive model needs. A research script often fixes the prompt or the actions for the whole run
-only because it renders one offline video, while a person playing the model changes them between
-turns. When the architecture can take a new value at a chunk boundary (the text or action
-conditioning is applied per chunk, or can be re-encoded there), propose the prompt and the actions
-as live controls even though the source never changes them; say so in the proposal, and say what the
-architecture does with the change. A value that changes mid-run where the source never did has no
-baseline to compare against: the replay proves the schedule the source ran, and the person judges
-the mid-run change by playing it.
-
-These are read from the code, never asked:
-
-- **Starting.** The model waits until the client has set what it needs and starts generation on the
-  client's command. The model half carries no default prompt, image or action; values the source
-  hard-codes in its example script go into the baseline's conditions file, not into the model, and a
-  person playing the port enters values on the play page.
-- **An empty prompt is a value.** A prompt the client sets to empty (or to only spaces, which strip
-  to empty) is accepted and encoded as the source encodes the empty string, the way a text-to-video
-  model's unconditional branch already does. What the model refuses is starting before the client
-  has sent a prompt at all. Refuse the empty prompt only when the source's own code fails on it, and
-  say so in the report.
-- **Clients per session.** One client per session. Several clients sharing one session (spectators,
-  multiplayer) is a product feature added later, not part of a port.
-- **Playback fps.** Nothing to decide up front. Read the frame rate the model was trained at from
-  the source's config or its video writer, port the model, and measure how fast it generates. The
-  report sets the two side by side. Slower means it does not keep up, and the gap is reported.
-  Faster leaves the person a choice afterwards: keep the faster playback (motion a little quicker
-  than trained, often fine), or pace output down to the trained rate.
-- **Output tracks and weight loading.** Read from the code. Only a case the code leaves genuinely
-  ambiguous becomes a question.
+**Proposing each input's kind, and what is never asked.**
+[`port-on-reactor-app.md`](../port-model/references/port-on-reactor-app.md) §2 has both: how to propose
+what is session setup and what is a live control, and what is read from the code without a question
+(starting, the empty prompt, clients per session, playback fps, output tracks and weight loading).
 
 ## Phases
 
@@ -137,11 +128,11 @@ These are read from the code, never asked:
 | 0 | Orient | below | the node runs a GPU container; latest runtime release looked up; step shape read; workspaces created; the model facts ([model-facts.md](references/model-facts.md)) and the questions sent in one message |
 | 1 | The source, in your container | [source-and-weights.md](references/source-and-weights.md) | the repository's own example runs in your image with the network off, loading only from the weights root |
 | 2 | The baseline | [baseline-and-replay.md](references/baseline-and-replay.md) | the source reproduces itself bit for bit across two processes, or its remaining run-to-run difference is recorded as a floor with the operation that causes it; conditions file and trajectory recorded |
-| 3 | **Streaming refactor**, only when needed | below, and [streaming-refactor.md](references/streaming-refactor.md) | "not needed" recorded with its reason, or a per-chunk function whose output over the baseline's schedule equals the baseline bit for bit (or within the floor) |
-| 4 | The port | [port-on-reactor-app.md](references/port-on-reactor-app.md) | a `ReactorApp` workspace that builds, renders its schema and passes its GPU-free tests |
+| 3 | **Streaming refactor**, only when needed | below, and [streaming-refactor.md](../port-model/references/streaming-refactor.md) | "not needed" recorded with its reason, or a per-chunk function whose output over the baseline's schedule equals the baseline bit for bit (or within the floor) |
+| 4 | The port | [port-on-reactor-app.md](../port-model/references/port-on-reactor-app.md) | a `ReactorApp` workspace that builds, renders its schema and passes its GPU-free tests |
 | 5 | The replay | [baseline-and-replay.md](references/baseline-and-replay.md); the port is built and served as in [serving.md](references/serving.md) §1–2 | the port under the baseline's conditions matches it bit for bit at every step (or within the floor), or within a tolerance declared before the run for a named, unavoidable change ([baseline-and-replay.md](references/baseline-and-replay.md) §5.2) |
 | 6 | Serve | [serving.md](references/serving.md) | the port is healthy on the node; every command round-trips; a second session starts clean; the log shows no handler error |
-| 7 | Checklist | [checklist.md](references/checklist.md) | every check under the four principles passes or is explained. A new finding joins the principle it belongs to; only a finding no principle covers adds a principle |
+| 7 | Checklist | [checklist.md](../port-model/references/checklist.md) | every check under the four principles passes or is explained. A new finding joins the principle it belongs to; only a finding no principle covers adds a principle |
 | 8 | Play page | [play-page.md](references/play-page.md) | a local page served on the node drives every command, loads the baseline's examples, and passed a headless browser run on the node |
 | 9 | Report, then the Cookbook offer | below | one report with the three deliverables and every decision made; the person answered whether to contribute the port |
 
@@ -157,8 +148,9 @@ comparison; Phase 6 a served model; Phase 7 a table; Phase 8 a page and its addr
 
 ### Optional Reactor Serve handoff after Phase 6
 
-If the target is Reactor Serve, use the Phase 6 workspace with the
-[remote deployment workflow](../port-model-without-gpu/SKILL.md). Keep weights outside the image
+If the target is Reactor Serve, take the Phase 6 workspace through
+[`port-model`](../port-model/SKILL.md) from its Phase 3 (checks before a deploy) to its end. Keep weights
+outside the image
 and make `build.run` independent of workspace files. See
 [Deploy & Update](https://docs.reactor.inc/deploy/platform/deploy) for current CLI commands, and
 [Reactor MCP](https://docs.reactor.inc/resources/mcp-server) to read the deployment's state, logs and usage from an
@@ -184,7 +176,8 @@ session and release any capacity allocated for the test.
   Use a device you were given (Phase 1 explains how to tell it is free). A failure in
   `reactor doctor` about an API key or server does not block a local port; a failure about Docker
   does. Installing Docker or the NVIDIA container toolkit needs root on the node, so a missing
-  piece is a stop-and-report, not something to install around.
+  piece is not something to install around: say which check failed, and port with
+  [`port-model`](../port-model/SKILL.md) instead.
 - **The runtime release.** Look up the latest release every time:
 
   ```sh
@@ -241,9 +234,9 @@ Decide from the stage map Phase 2 drew
   state, by file and line) and go to Phase 4.
 - **Needed.** The source cannot produce one chunk at a time from only the input known when that
   chunk starts (work sized to the whole video, an input consumed early, a stage that needs the full
-  sequence; [streaming-refactor.md](references/streaming-refactor.md) gives examples, not a closed list).
+  sequence; [streaming-refactor.md](../port-model/references/streaming-refactor.md) gives examples, not a closed list).
   Refactor the source, in its own git history on top of the baseline commit, as
-  [streaming-refactor.md](references/streaming-refactor.md)
+  [streaming-refactor.md](../port-model/references/streaming-refactor.md)
   orders it: one commit per step, each proven bit-identical to the Phase 2 baseline before the next
   begins. The result is a per-chunk function that, driven through the baseline's schedule, produces
   the baseline exactly. If the refactor changes how random numbers are drawn, the baseline is
@@ -322,7 +315,9 @@ than something to work around:
   ports chunk-by-chunk models only: report the model, the evidence in its code, and stop.
 - **The node cannot run GPU containers.** Docker, BuildKit, the GPU driver or the NVIDIA container
   toolkit is missing, or the current user cannot reach the Docker daemon. Installing them needs
-  root: report which check in Phase 0 failed, with its output, and stop.
-- **No free device on the node.** Report what holds the devices; never share one.
+  root: report which check in Phase 0 failed, with its output, and port with
+  [`port-model`](../port-model/SKILL.md) instead, which needs none of them.
+- **No free device on the node.** Report what holds the devices; never share one. When the person wants the
+  port without waiting for a device, [`port-model`](../port-model/SKILL.md) needs none.
 
 Everything else is yours to decide and to write down.

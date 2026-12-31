@@ -35,7 +35,7 @@ Two things stay out:
 
 ## Where the registry lives
 
-`RuntimeMetrics` in [`src/reactor_runtime/metrics.py`](../../src/reactor_runtime/metrics.py)
+`RuntimeMetrics` in [`src/reactor_runtime/metrics/registry.py`](../../src/reactor_runtime/metrics/registry.py)
 owns the `CollectorRegistry` and publishes the identity of the process as a
 single `runtime_info` series. `serve._assemble` builds one holder and
 passes it to every component that observes on it.

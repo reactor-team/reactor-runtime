@@ -1,4 +1,4 @@
-# Phase 7 — the served-model checklist
+# The served-model checklist
 
 A port is not finished when the model serves. It is finished when the served model **behaves well**:
 it keeps up with what it was measured to do, leaves nothing behind between sessions, holds its
@@ -14,8 +14,9 @@ research source and enters the runtime:
 - how failures surface.
 
 It does not judge picture quality or long-session drift, which belong to the model. It does not judge
-transport, delivered fps or frame pacing either, which belong to the runtime. Phase 5's replay has
-already shown that the port computes what the source computes. This phase shows that it does so in
+transport, delivered fps or frame pacing either, which belong to the runtime. Whether the port
+computes what the source computes is shown by the replay of `port-model-with-gpu`, or judged by the
+person who tests a `port-model` port by hand. This checklist shows that it does so in
 a form that holds for the whole life of a server.
 
 The bar is four principles. Each one asks one question; its checks are the ways that question has
@@ -64,7 +65,8 @@ seconds `generate()` took). The runtime logs it for every step, with no code in 
 `REACTOR_LOG_LEVEL=DEBUG` (`-e REACTOR_LOG_LEVEL=DEBUG` on a local server; on a deployed environment,
 `reactor environment update <env> --var REACTOR_LOG_LEVEL=DEBUG`, no rebuild). In a stepped session
 each step's result carries it as `elapsed_seconds` too. The slowest step and any stall are read from these. The fps a viewer actually received, and the
-longest gap between two frames, come from the runtime's own readings ([`serving.md`](serving.md) §3),
+longest gap between two frames, come from the runtime's own readings (on a node you serve from:
+[`serving.md`](../../port-model-with-gpu/references/serving.md) §3),
 which also say where the time went when delivery falls behind the step times. Add timers inside `generate()` only where
 one step needs splitting further, into denoise, decode and encode.
 
@@ -128,7 +130,7 @@ the newest value.
 
 **B2. Free text is stripped once, in the handler.** That stripped value is the only one stored,
 encoded and echoed. A prompt that strips to empty is a value the client chose, encoded as the
-source encodes the empty string ([`SKILL.md`](../SKILL.md), "An empty prompt is a value").
+source encodes the empty string ([`patterns/text.md`](../patterns/text.md)).
 **Check:** send a prompt of only spaces, then a padded prompt. The first is stored and echoed as
 empty and generation runs on it; the second is stored and echoed stripped. Starting before any
 prompt was sent is refused.

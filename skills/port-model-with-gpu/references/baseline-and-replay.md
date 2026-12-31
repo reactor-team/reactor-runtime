@@ -8,8 +8,8 @@ is **bit-identical output, step by step**.
 
 The source environment and the weights come from
 [`source-and-weights.md`](source-and-weights.md); the streaming refactor, when the source needs one, from
-[`streaming-refactor.md`](streaming-refactor.md) (Phase 3); the port itself from
-[`port-on-reactor-app.md`](port-on-reactor-app.md) (Phase 4).
+[`streaming-refactor.md`](../../port-model/references/streaming-refactor.md) (Phase 3); the port itself from
+[`port-on-reactor-app.md`](../../port-model/references/port-on-reactor-app.md) (Phase 4).
 
 ## Phase 2: record the baseline
 
@@ -22,7 +22,7 @@ and write down two things:
 - **Where the port's step boundaries fall.** For a source that already loops
   per chunk, they are its own iterations. For a source that renders
   offline, map its pipeline first, as step 1 of
-  [`streaming-refactor.md`](streaming-refactor.md) describes, and take the
+  [`streaming-refactor.md`](../../port-model/references/streaming-refactor.md) describes, and take the
   boundaries from that map.
 - **How the source draws random numbers, and how the port will.** From the same
   map: which generator, what shapes, in what order. When the two plans differ,

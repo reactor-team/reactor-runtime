@@ -1,17 +1,18 @@
 # Checks before a deploy
 
-Nothing in the port runs on the machine you work from: every build and every run happens on the platform. What can
-be checked before a deploy is what can be read without running the model. Each check below removes a class of
+The model never runs on the machine you work from: every build and every model run happens on the platform. What
+can be checked before a deploy is what needs no GPU, torch or weights. Each check below removes a class of
 failure that would otherwise cost a whole deploy.
 
 | Check | Catches | Does not catch |
 |---|---|---|
 | `reactor validate` | reactor.yaml schema and structure, offline | anything in Python, including the `runtime.import` names |
+| The schema renders and `tests/` pass on CPU ([`port-on-reactor-app.md`](port-on-reactor-app.md) §9, §12) | a contract that does not assemble, a command that accepts a bad value, a reset that keeps setup, an application half that imports the model at import time | anything in the model half |
 | `ruff check --select F` (reads the code, runs none of it) | syntax errors, undefined names (F821), unused or missing imports, a name used before assignment | a module missing from the image, shape errors |
 | Dependency pins against the runtime's | a pin that will fail the remote build's resolution | |
 | `reactor deploy <env> --dry-run` | project resolution, the GPU, region and weights flags as the CLI reads them, and the build context against the remote build's size limits | whether capacity is free |
 
-Everything else (an import error, a shape mismatch, GPU memory, numerics) is found by the first deploy: `load()`
+Everything else (an import error in the model half, a shape mismatch, GPU memory, numerics) is found by the first deploy: `load()`
 warms up at the largest input size, so a bug in the per-chunk code fails there with its traceback
 (`port-additions.md` §2).
 

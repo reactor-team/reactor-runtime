@@ -68,11 +68,13 @@ falls behind.
 `skills/` teaches agents to write models on this runtime:
 `application-model-isolation` (the application/model split), `avatar-app`
 (talking-avatar models on `ReactorAvatarApp`),
-`maintaining-examples` (the examples and their pins), `port-model-e2e`
-(porting a research model end to end, with the command standard in its
-`patterns/`), `port-model-without-gpu` (the same goal with the platform as the
-place the code runs and is tested: remote build, deploy, and every error read
-from the platform),
+`maintaining-examples` (the examples and their pins), `port-model`
+(porting a research model and getting it serving on the platform, which is
+where the code runs and is tested: how the port is written, with the command
+standard in its `patterns/`, then remote build, deploy, and every error read
+from the platform), `port-model-with-gpu` (the advanced path, only for a
+person with a GPU node of their own: the source's example recorded as a
+baseline and the port proven against it, step by step),
 `instrumenting-observability`, and the migration skills for models written
 for older runtimes.
 They state facts about the runtime, so they follow it the way the README does:
@@ -87,7 +89,7 @@ They state facts about the runtime, so they follow it the way the README does:
   skill follows. A bare name (`CommandError`) is not checked, so write a symbol
   in full where a rename would make the skill wrong.
 - The PR that bumps the package version re-reads the runtime facts in
-  `skills/port-model-e2e/references/port-on-reactor-app.md` §10, next to the
+  `skills/port-model/references/port-on-reactor-app.md` §10, next to the
   example pins (`skills/maintaining-examples`).
 
 ## Reactor MCP and Reactor Docs MCP

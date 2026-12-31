@@ -1,26 +1,29 @@
 # What a port adds when the platform is the only place it runs
 
-The port itself is written as [`port-model-e2e`](../../port-model-e2e/SKILL.md) teaches it, and that skill is
-not restated here. This file holds only what changes when no GPU is at hand: where its guidance assumes a local
-run, what a port must carry so that the platform's logs are enough to debug it, the multi-GPU facts, and the record of what could not be proven.
+The port itself is written as [`port-on-reactor-app.md`](port-on-reactor-app.md) and the files beside it
+teach. Those files also serve a port made on a GPU node, where every change can be run
+([`port-model-with-gpu`](../../port-model-with-gpu/SKILL.md)). This file holds what applies when the
+platform is the only place the port runs: what takes the place of a local run, what a port must carry so
+that the platform's logs are enough to debug it, the multi-GPU facts, and the record of what could not
+be proven.
 
 ## 1. Where the porting content lives
 
-| Topic | Read | What differs without a GPU |
+| Topic | Read | In this skill, where nothing runs locally |
 |---|---|---|
-| Workspace layout, the reference example | [`port-on-reactor-app.md`](../../port-model-e2e/references/port-on-reactor-app.md), "Start from the reference example" | the workspace comes from `reactor init` (SKILL.md Phase 2); fix its defaults per [`reactor-yaml.md`](reactor-yaml.md) |
-| The application/model split, hooks, refusal vs failure | [`application-model-isolation`](../../application-model-isolation/SKILL.md) | none |
-| Vendor the source whole | `port-on-reactor-app.md` §1 | none |
-| Kinds of input, the input table, command names, lifecycle, events | `port-on-reactor-app.md` §2 and [`patterns/README.md`](../../port-model-e2e/patterns/README.md) | no person is asked at the start; take the proposed kinds and write them down (§3 below) |
-| Weights: one root, relative paths, checkpoint asserted | `port-on-reactor-app.md` §3; hub loads removed as in [`source-and-weights.md`](../../port-model-e2e/references/source-and-weights.md) §2 (inventory) and §7 (rewrite, offline switches) | §7 proves no load downloads from the hub by serving with the network off, which needs a local run. Instead set `HF_HUB_OFFLINE=1` in `build.runtime_env`: a load still reading from the hub then raises at the first deploy, with the file it wanted |
-| One chunk per step | [`streaming-refactor.md`](../../port-model-e2e/references/streaming-refactor.md) | each step goes on the list of decisions that never ran (§3) |
-| Session setup, live controls, where encoding happens | `port-on-reactor-app.md` §5 | none |
+| Workspace layout, the reference example | [`port-on-reactor-app.md`](port-on-reactor-app.md), "Start from the reference example" | the workspace comes from `reactor init` (SKILL.md Phase 2); fix its defaults per [`reactor-yaml.md`](reactor-yaml.md) |
+| The application/model split, hooks, refusal vs failure | [`application-model-isolation`](../../application-model-isolation/SKILL.md) | as written |
+| Vendor the source whole | `port-on-reactor-app.md` §1 | as written |
+| Kinds of input, the input table, command names, lifecycle, events | `port-on-reactor-app.md` §2 and [`patterns/README.md`](../patterns/README.md) | no person is asked at the start; take the proposed kinds and write them down (§3 below) |
+| Weights: one root, relative paths, checkpoint asserted | `port-on-reactor-app.md` §3; the inventory and the hub loads removed as in [`weights.md`](weights.md) | no local run with the network off proves that no load downloads from the hub. Instead set `HF_HUB_OFFLINE=1` in `build.runtime_env`: a load still reading from the hub then raises at the first deploy, with the file it wanted |
+| One chunk per step | [`streaming-refactor.md`](streaming-refactor.md) | each step goes on the list of decisions that never ran (§3) |
+| Session setup, live controls, where encoding happens | `port-on-reactor-app.md` §5 | as written |
 | Warm-up covers every shape | `port-on-reactor-app.md` §6 | it is also the only run of the per-chunk code before a user (§2 below) |
-| Refusals, descriptions, moderation | `port-on-reactor-app.md` §7 and §8 | none |
+| Refusals, descriptions, moderation | `port-on-reactor-app.md` §7 and §8 | as written |
 | The manifest | `port-on-reactor-app.md` §9 | the GPU, instance count and weights are environment settings, set with deploy flags ([`reactor-yaml.md`](reactor-yaml.md)) |
-| Runtime facts a port relies on | `port-on-reactor-app.md` §10 | none |
+| Runtime facts a port relies on | `port-on-reactor-app.md` §10 | as written |
 | Multi-GPU | `port-on-reactor-app.md` §4 | the GPUs come from the environment's `--gpu TYPExN`, at least the port's `world_size` (§4 below) |
-| The served-model checklist | [`checklist.md`](../../port-model-e2e/references/checklist.md) | each check runs against the deployed environment through a session client (SKILL.md Phase 7) and the serve log, or goes on the list of decisions that never ran (§3) |
+| The served-model checklist | [`checklist.md`](checklist.md) | each check runs against the deployed environment through a session client (SKILL.md Phase 7) and the serve log, or goes on the list of decisions that never ran (§3) |
 
 ## 2. Make the platform's answer enough to debug from
 

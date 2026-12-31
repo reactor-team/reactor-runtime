@@ -90,7 +90,7 @@ left, or a region in the same units.
 
 ## The model's input table
 
-Phase 4 writes one row per client input before any command exists; the play page, the checklist and
+The port writes one row per client input before any command exists; the play page, the checklist and
 the report read it, and `capabilities` publishes it.
 
 | Input | Modality | Role | Kind | Command |

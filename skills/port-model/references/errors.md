@@ -84,7 +84,7 @@ done
 | `[Errno 28] No space left on device` | `/dev/shm` is full | keep large tensors out of shared memory and remove what you write there; the memory line shows `/dev/shm` use |
 | The memory line at each session's first chunk rises with every session and never falls | state kept past the session's end: caches, captured graphs or per-session tensors still referenced | release it in `@session_ended`; confirm with several back-to-back sessions on one instance, comparing each session's first memory line |
 | Multi-GPU: `WorkerTimeout: generate: no answer from every rank within …` | a rank skipped or reordered a collective, or a rank failed inside the chunk | set `TORCH_DISTRIBUTED_DEBUG=DETAIL` (`--var`): a mismatched collective then fails with each rank's shape. Set `call_timeout` above the slowest normal step |
-| Multi-GPU: load waits with no error | one rank failed before a collective and the others wait in it | make every rank fail together at load ([`port-on-reactor-app.md`](../../port-model-e2e/references/port-on-reactor-app.md) §4); ranks other than 0 log at WARNING and above |
+| Multi-GPU: load waits with no error | one rank failed before a collective and the others wait in it | make every rank fail together at load ([`port-on-reactor-app.md`](port-on-reactor-app.md) §4); ranks other than 0 log at WARNING and above |
 
 ## Changing an environment without a build
 
