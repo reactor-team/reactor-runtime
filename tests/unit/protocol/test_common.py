@@ -3,12 +3,48 @@ import math
 from typing import Any
 
 import pytest
+from google.protobuf.struct_pb2 import Struct
 
 from reactor_runtime.protocol.common import dict_to_struct, struct_to_dict
 
 
 def _round_trip(payload: dict[Any, Any]) -> dict[str, Any]:
     return struct_to_dict(dict_to_struct(payload))
+
+
+def test_integral_json_numbers_become_ints() -> None:
+    result = _round_trip({"zero": 0.0, "three": 3.0, "nested": [{"step": -2.0, "ratio": 1.5}]})
+    assert result == {"zero": 0, "three": 3, "nested": [{"step": -2, "ratio": 1.5}]}
+    assert isinstance(result["zero"], int)
+    assert isinstance(result["three"], int)
+    assert isinstance(result["nested"][0]["step"], int)
+    assert isinstance(result["nested"][0]["ratio"], float)
+
+
+def test_signed_zero_becomes_the_positive_integer_zero() -> None:
+    result = _round_trip({"negative_zero": -0.0})["negative_zero"]
+    assert result == 0
+    assert isinstance(result, int)
+    assert math.copysign(1, float(result)) == 1
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_only_safe_whole_numbers_become_ints(sign: int) -> None:
+    safe = sign * (2**53 - 1)
+    rounded = sign * (2**53 + 1)
+    result = _round_trip({"safe": safe, "rounded": rounded})
+    assert isinstance(result["safe"], int)
+    assert result["safe"] == safe
+    assert isinstance(result["rounded"], float)
+    assert result["rounded"] == sign * 2**53
+
+
+@pytest.mark.parametrize("number", [math.inf, -math.inf, math.nan])
+def test_non_finite_numbers_raise(number: float) -> None:
+    struct = Struct()
+    struct.fields["value"].number_value = number
+    with pytest.raises(ValueError, match=r"Infinity|NaN"):
+        struct_to_dict(struct)
 
 
 def test_string_keys_pass_through_unchanged() -> None:

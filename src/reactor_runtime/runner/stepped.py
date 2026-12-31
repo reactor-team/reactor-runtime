@@ -806,7 +806,6 @@ class StepRequests:
         logger.debug(
             "step request did not run",
             conn_id=conn_id,
-            reason=reason,
             failure_code=step_pb2.StepFailureCode.Name(failure_code),
         )
         result = step_pb2.StepResult(
