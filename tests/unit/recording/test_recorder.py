@@ -1444,10 +1444,10 @@ def test_reap_cannot_delete_a_directory_a_start_claims(
     recorder = Recorder(RecordingConfig(enabled=True, recording_dir=str(tmp_path)))
     recorder._root = tmp_path
 
-    def no_reaper(self: Recorder) -> None:
+    def no_reaper() -> None:
         """Leave the sweep to the test, so only one runs and it is observable."""
 
-    monkeypatch.setattr(Recorder, "_ensure_reaper", no_reaper)
+    monkeypatch.setattr(recorder._reaper, "start", no_reaper)
     _finished_recording(tmp_path, _SID, finished_at=time.time() - _RETENTION_SECONDS * 2)
 
     at_delete = threading.Event()

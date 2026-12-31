@@ -23,10 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import json
-import mimetypes
-import os
 import queue
-import re
 import shutil
 import tempfile
 import threading
@@ -39,6 +36,13 @@ from typing import Any
 
 from reactor_runtime.core import CompletedStep, StepResultsConfig
 from reactor_runtime.core.local_file import OwnedLocalFile, discard_files
+from reactor_runtime.core.saved_files import (
+    FileEntry,
+    Reaper,
+    file_entry,
+    is_session_id,
+    write_atomically,
+)
 from reactor_runtime.log import get_logger
 from reactor_runtime.step_results.mp4 import write_mp4
 from reactor_runtime.step_results.usage import VideoUsage
@@ -47,8 +51,6 @@ logger = get_logger(__name__)
 
 # How long a step folder is kept after its result.json is written.
 _RETENTION_SECONDS = 300.0
-# How often the reaper sweeps the root for aged-out step folders.
-_REAP_INTERVAL_SECONDS = 30.0
 # How long close() lets pending saves finish before it abandons the rest.
 _DRAIN_SECONDS = 10.0
 # How often a full queue is reported. A model that steps faster than its steps
@@ -56,9 +58,6 @@ _DRAIN_SECONDS = 10.0
 _DROP_LOG_INTERVAL_SECONDS = 5.0
 # How often the worker looks up from an empty queue to check for close().
 _IDLE_POLL_SECONDS = 0.1
-# A session id is a lowercase UUID. Only such an id is used as a folder name,
-# so a caller-chosen id can never point outside the root.
-_SESSION_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 RESULT_FILE = "result.json"
 OUTPUT_FILE = "output.mp4"
@@ -150,10 +149,9 @@ class StepStore:
         # in the queue before the worker is told to drain and stop.
         self._admit_lock = threading.Lock()
         self._worker: threading.Thread | None = None
-        self._reaper: threading.Thread | None = None
+        self._reaper = Reaper("step-results-reaper", self._reap_expired)
         self._closing = threading.Event()
         self._abandon = threading.Event()
-        self._reaper_stop = threading.Event()
         self._closed = False
         self._dropped = 0
         self._dropped_logged_at = 0.0
@@ -185,7 +183,7 @@ class StepStore:
             ``result.json`` follows; ``False`` means the store is closed, the
             session id cannot name a folder, or the queue is full.
         """
-        if not _SESSION_ID_RE.match(session_id):
+        if not is_session_id(session_id):
             logger.warning(
                 "not saving a step for a session id that is not a UUID",
                 session_id=session_id,
@@ -238,7 +236,7 @@ class StepStore:
         """
         if last < first:
             return False
-        if not _SESSION_ID_RE.match(session_id):
+        if not is_session_id(session_id):
             logger.warning(
                 "not saving failed steps for a session id that is not a UUID",
                 session_id=session_id,
@@ -282,10 +280,7 @@ class StepStore:
                     except queue.Empty:
                         break
                     discard_files(abandoned.completed.files)
-        self._reaper_stop.set()
-        reaper = self._reaper
-        if reaper is not None:
-            reaper.join(timeout=2.0)
+        self._reaper.stop()
 
     # -- reading -----------------------------------------------------------------
 
@@ -350,7 +345,7 @@ class StepStore:
         return None
 
     def _session_dir(self, session_id: str) -> Path | None:
-        if self._root is None or not _SESSION_ID_RE.match(session_id):
+        if self._root is None or not is_session_id(session_id):
             return None
         session_dir = self._root / session_id
         return session_dir if session_dir.is_dir() else None
@@ -366,9 +361,6 @@ class StepStore:
             self._root.mkdir(parents=True, exist_ok=True)
             self._worker = threading.Thread(
                 target=self._work, name="step-results-writer", daemon=True
-            )
-            self._reaper = threading.Thread(
-                target=self._reap_loop, name="step-results-reaper", daemon=True
             )
             self._worker.start()
             self._reaper.start()
@@ -472,21 +464,21 @@ class StepStore:
             step_dir = Path(tempfile.mkdtemp(prefix=f".{pending.step}.", dir=session_dir))
         completed = pending.completed
         started = time.perf_counter()
-        files: list[dict[str, Any]] = []
+        files: list[FileEntry] = []
         usage: tuple[VideoUsage, ...] = ()
         save_error: str | None = None
         try:
             if completed.error is None and completed.bundle is not None and completed.bundle.tracks:
                 path = step_dir / OUTPUT_FILE
                 usage = write_mp4(path, completed.bundle, completed.fps, self._config)
-                files.append(_file_entry(path))
+                files.append(file_entry(path, OUTPUT_FILE))
             for name, data in completed.files.items() if completed.error is None else ():
                 path = step_dir / name
                 if isinstance(data, OwnedLocalFile):
                     data.move_to(path)
                 else:
                     path.write_bytes(data)
-                files.append(_file_entry(path))
+                files.append(file_entry(path, name))
         except Exception as error:
             logger.exception(
                 "failed to save a step result",
@@ -512,7 +504,7 @@ class StepStore:
             },
         }
         try:
-            _write_atomically(step_dir / RESULT_FILE, json.dumps(result, default=str).encode())
+            write_atomically(step_dir / RESULT_FILE, json.dumps(result, default=str).encode())
             self._publish(step_dir, session_dir / str(pending.step))
         except BaseException:
             shutil.rmtree(step_dir, ignore_errors=True)
@@ -537,14 +529,6 @@ class StepStore:
             shutil.rmtree(replaced, ignore_errors=True)
 
     # -- retention ---------------------------------------------------------------
-
-    def _reap_loop(self) -> None:
-        while not self._reaper_stop.is_set():
-            try:
-                self._reap_expired(time.time())
-            except Exception:
-                logger.exception("step results reaper sweep failed")
-            self._reaper_stop.wait(_REAP_INTERVAL_SECONDS)
 
     def _reap_expired(self, now: float) -> None:
         """Delete every step folder whose ``result.json`` is older than the retention.
@@ -575,23 +559,3 @@ class StepStore:
                     )
             with self._layout_lock, contextlib.suppress(OSError):
                 session_dir.rmdir()
-
-
-def content_type_of(name: str) -> str:
-    """Return the media type a saved step's file is served with, guessed from its name."""
-    content_type, _ = mimetypes.guess_type(name)
-    return content_type or "application/octet-stream"
-
-
-def _file_entry(path: Path) -> dict[str, Any]:
-    return {
-        "name": path.name,
-        "content_type": content_type_of(path.name),
-        "size": path.stat().st_size,
-    }
-
-
-def _write_atomically(path: Path, data: bytes) -> None:
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_bytes(data)
-    os.replace(temporary, path)

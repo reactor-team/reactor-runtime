@@ -60,6 +60,7 @@ from reactor_runtime.core import (
     TrackInfo,
     TrackKind,
 )
+from reactor_runtime.core.saved_files import content_type_of
 from reactor_runtime.interface.internal.bridge import CommandOutcome
 from reactor_runtime.interface.internal.reactor_core import FrameSource, RequestId
 from reactor_runtime.log import get_logger
@@ -74,7 +75,6 @@ from reactor_runtime.protocol.frames import (
     track_frames,
 )
 from reactor_runtime.runner.session_start import Generation
-from reactor_runtime.step_results import content_type_of
 from reactor_runtime.transport.step_frames import TrackEncoder
 from reactor_runtime.upload_store import UnknownUploadError
 from reactor_wire.v1 import platform_pb2, step_pb2

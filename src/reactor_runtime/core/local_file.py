@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import os
 import shutil
-import stat
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+
+from reactor_runtime.core.saved_files import copy_regular_file
 
 
 @dataclass(frozen=True)
@@ -72,17 +72,7 @@ class OwnedLocalFile:
         self._directory = tempfile.TemporaryDirectory(prefix="reactor-step-file-")
         self.path = Path(self._directory.name) / "file"
         try:
-            fd = os.open(source.path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-            with os.fdopen(fd, "rb") as reader:
-                before = os.fstat(reader.fileno())
-                if not stat.S_ISREG(before.st_mode):
-                    raise ValueError("LocalFile must refer to a regular file")
-                with self.path.open("wb") as writer:
-                    shutil.copyfileobj(reader, writer, length=64 * 1024)
-                after = os.fstat(reader.fileno())
-                if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                    raise ValueError("LocalFile changed during handoff")
-                self.size = after.st_size
+            self.size = copy_regular_file(source.path, self.path)
         except BaseException:
             self.close()
             raise
