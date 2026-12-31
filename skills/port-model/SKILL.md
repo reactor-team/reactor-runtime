@@ -47,10 +47,11 @@ the docs. Read it before Phase 1.
 For other kinds of model the phases still apply, but the porting files are written for video, and the report
 says so.
 
-**In:** a model's source repository, pinned to a commit, and **one weights directory** holding every file
-the model loads: on the machine you work from, or as one public Hugging Face repo. The machine needs a network
-connection and the `reactor` CLI; nothing runs on it, so it needs no GPU, no Docker and no model environment. You also need a Reactor account with
-Serve access and a GPU allocation, signed in with `reactor auth login` (or `$REACTOR_API_KEY`).
+**In:** a source repository or a link to the paper or project. [Find the release](references/model-facts.md#find-the-release)
+and pin the source commit. Identify the files that make up **one weights directory**, on the machine
+you work from or in one public Hugging Face repo (Phase 4 covers multiple sources and gated files).
+You need the `reactor` CLI, a network connection and a Reactor account with Serve access and a GPU
+allocation, signed in with `reactor auth login` (or `$REACTOR_API_KEY`).
 
 **Out:** the model running in an environment of its project, `reactor status <env>` `ready`, the serve log
 showing the model loaded and a timing line per warm-up chunk, a client session that receives frames, and a person
@@ -95,6 +96,7 @@ Every command and its flags: https://docs.reactor.inc/deploy/cli-reference/.
 
 | File | Used in | What it is |
 |---|---|---|
+| `references/model-facts.md` | Start, Phases 1 and 7 | Match a paper to its release, report the model's limits and carry examples into the client test |
 | `references/port-on-reactor-app.md` | Phase 2 | How a research repo becomes a `ReactorApp`: the source pinned whole, every argument classified, weights, multi-GPU, where encoding happens, warm-up, refusals, descriptions, the manifest, the runtime facts a port relies on |
 | `references/streaming-refactor.md` | Phase 2 | How a source that plans a whole video at once becomes one chunk per step, and how to find the length limit |
 | `patterns/` | Phase 2 | The command standard: one lifecycle, one set of events and one command per concept, with a page per modality (text, image, video, movement, pointer) |
@@ -160,10 +162,13 @@ account's GPUs are.
 
 ## Phase 1: read the source against the weights directory
 
-Inventory the load surface from the code as [`weights.md`](references/weights.md) §1 does, and check that every
-file is in the given weights directory, noting its path relative to the directory root: that is the layout the
-port reads. The source is not run, and nothing is downloaded to the machine you work from. A public Hugging Face
-repo is pinned by its commit sha in Phase 4, so the deploy names exact bytes.
+For video, report the [model facts](references/model-facts.md) before any build or weight transfer.
+Record one example per interaction for Phase 7. Identify any capability the release leaves out.
+
+Inventory every file the code loads as [`weights.md`](references/weights.md) §1 does. Check the local
+directory or the pinned file listings for each source and record every path relative to the single
+weights root the port will read. This phase runs no inference and downloads no weights. Use the same
+revisions in Phase 4.
 
 ## Phase 2: write the port
 
@@ -250,19 +255,20 @@ image, so read the whole traceback and fix everything it implies before deployin
 
 ## Phase 7: session check, then a person tests it by hand
 
-A client needs a short-lived session token scoped to the model, minted with the API key (sent as a header, as in
-Phase 0). `<org>/<name>` is production; `<org>/<name>:<environment>` names another environment. The first three lines
-repeat Phase 0's, so the request also works from a new shell:
+Mint a [short-lived session token](https://docs.reactor.inc/authentication) for the model on the server.
+The example below targets production. For another environment, connect the test client to
+`<org>/<name>:<environment>` and verify the token authorizes that target. Pass the token directly
+to the test client and keep it out of logs and reports.
 
 ```sh
 : "${REACTOR_API_KEY:?export an API key: the Platform API calls do not read the CLI login}"
 auth() { printf 'Authorization: Bearer %s\n' "$REACTOR_API_KEY"; }
 S="${REACTOR_SERVER:-https://api.reactor.inc}"
-curl -sS -X POST "$S/tokens" -H @<(auth) -H 'Content-Type: application/json' -d '{
+session_jwt=$(curl -fsS -X POST "$S/tokens" -H @<(auth) -H 'Content-Type: application/json' -d '{
   "expires_after": 1800,
   "authorization_details": [{"type": "session",
     "resources": {"models": {"match": ["<org>/<name>"]}},
-    "constraints": {"max_sessions": 2, "max_session_duration_seconds": 1800}}]}' | jq -r .jwt
+    "constraints": {"max_sessions": 2, "max_session_duration_seconds": 1800}}]}' | jq -er .jwt)
 ```
 
 Write the client for the model's own commands with the public Python SDK (`pip install "reactor-sdk[numpy]"`): connect
@@ -284,8 +290,12 @@ logs (setting the variable later replaces the running instances, so it costs a s
 ([`port-additions.md`](references/port-additions.md) §5): frames per second at
 the client is the playout rate; the generate time per step says whether the model keeps up.
 
-Then a person tests it by hand from a frontend built on the JS SDK, its controls generated from the served schema:
-one control per command and field, with the names and value sets the schema lists. Hold the served model to
-[`checklist.md`](references/checklist.md) with the session client and the serve log; a check that cannot run this
-way goes on the list of decisions that never ran.
+Give the frontend builder the [examples and input order](references/model-facts.md#hand-the-examples-to-the-app-builder).
+Follow the [`reactor-sdk` skill](https://github.com/reactor-team/skills/blob/main/skills/reactor-sdk/SKILL.md)
+and [JS SDK guide](https://docs.reactor.inc/sdk-reference/using-the-sdk) with this deployment's schema.
+Keep the API key on the server. Expose each command and field in the test frontend with the names
+and value sets the schema lists. Have a person try the examples and record what they see and hear.
+
+Hold the served model to [`checklist.md`](references/checklist.md) with the session client and the serve log.
+Put any check that cannot run this way on the list of decisions that never ran.
 Before handing a link out, run `reactor status <env>` again to confirm its instances are ready.

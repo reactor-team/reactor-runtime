@@ -52,6 +52,9 @@ checklist are written for video, and the report says so.
 
 ## Inputs
 
+Given a paper or project link, [find the release](../port-model/references/model-facts.md#find-the-release)
+to resolve the repository and checkpoint below. Use the authors' runnable example for the baseline.
+
 | Input | Required | Notes |
 |---|---|---|
 | Code repository | yes | URL or path, and a commit. Its README's example is the baseline |
@@ -62,7 +65,7 @@ checklist are written for video, and the report says so.
 
 Almost everything about a port is read from the code. That first message opens with the **model
 facts**: chunk size, forwards per chunk, resolution, maximum length, input and output modalities and
-the rest of the template in [model-facts.md](references/model-facts.md) (or the person's own template,
+the rest of the template in [model-facts.md](../port-model/references/model-facts.md) (or the person's own template,
 when they give one), each with the file it was read from. The person sees what the model is in the
 first minutes, not in the report.
 
@@ -125,7 +128,7 @@ what is session setup and what is a live control, and what is read from the code
 
 | Phase | What | Detail | Exit criterion |
 |---|---|---|---|
-| 0 | Orient | below | the node runs a GPU container; latest runtime release looked up; step shape read; workspaces created; the model facts ([model-facts.md](references/model-facts.md)) and the questions sent in one message |
+| 0 | Orient | below | the node runs a GPU container; latest runtime release looked up; step shape read; workspaces created; the model facts ([model-facts.md](../port-model/references/model-facts.md)) and the questions sent in one message |
 | 1 | The source, in your container | [source-and-weights.md](references/source-and-weights.md) | the repository's own example runs in your image with the network off, loading only from the weights root |
 | 2 | The baseline | [baseline-and-replay.md](references/baseline-and-replay.md) | the source reproduces itself bit for bit across two processes, or its remaining run-to-run difference is recorded as a floor with the operation that causes it; conditions file and trajectory recorded |
 | 3 | **Streaming refactor**, only when needed | below, and [streaming-refactor.md](../port-model/references/streaming-refactor.md) | "not needed" recorded with its reason, or a per-chunk function whose output over the baseline's schedule equals the baseline bit for bit (or within the floor) |
@@ -258,6 +261,10 @@ One report, in the run directory, opening with the three deliverables:
 - **Agreement**: the per-step comparison table, the side-by-side render, and the verdict. Any
   tolerance names the unavoidable change that needed it and was declared before the run.
 
+Include the [examples and input order](../port-model/references/model-facts.md#hand-the-examples-to-the-app-builder)
+in the report. State exactly which interactions the replay covered. The play page ships only the
+baseline's examples. Mark any additional live changes that still need a person to judge.
+
 Then the model's shape and speed, measured on the served port over one full session, with the GPU
 model and device count. Where a measurement differs from a model fact reported at the start, say so
 beside it:
@@ -268,7 +275,7 @@ beside it:
 | Frames | frames per session in the baseline, and frames the served session produced |
 | Trained fps | the rate the model was trained at, and where it was read |
 | Generation fps | steady state and lower bound side by side, the lower bound with the chunk where it occurred; never an average alone. Then faster or slower than trained, by how much, and, when faster, the question whether to keep it or pace down |
-| Action latency | an estimate from the measured step time, not a separate measurement: an input waits for the chunk being generated to finish and shows in the next one, so the latency lies between one step time (it arrived just before a chunk boundary) and two (just after). State it as that range in milliseconds. |
+| Action latency | For a change applied on the next chunk at steady speed, estimate the time to finish generating it as one to two step times in milliseconds. Report the time from sending to the first visible effect separately, measured at playback or marked untested. |
 
 Then the checklist table, the environment deviation record (every version that differs from the
 source's own environment, and why), every edit made to the source (the streaming refactor's steps with their bit-identical checks, or its "not needed" reason; any change to how it draws random numbers, with its side-by-side against the untouched source), and every decision you
