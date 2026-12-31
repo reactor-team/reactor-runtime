@@ -1,8 +1,7 @@
 # Turning an offline generator into one chunk per step
 
-This is Phase 3 of the workflow, done after the baseline and before any
-`ReactorApp` code is written (SKILL.md, "Phase 3: Streaming refactor, only when
-needed"). Use it when the source, as written, cannot produce one chunk at a time
+Do this before any `ReactorApp` code is written. Use it when the source, as
+written, cannot produce one chunk at a time
 from only the input known when that chunk starts. The test is that property, not
 a list of patterns: look for any work sized to more than the current chunk, any
 input consumed before it would be known, any stage that cannot run without the
@@ -22,8 +21,14 @@ input before the next chunk, and may stop at any time.
 **Scope.** This applies when one step of the port is a chunk of a stream:
 text-driven streams, action-driven worlds, video-to-video. A model whose step is
 one clip per request because it is bidirectional over the whole clip cannot
-become a chunk stream; this skill does not port it (SKILL.md, "When a phase
-cannot finish").
+become a chunk stream; neither porting skill ports it. Stop and report the model and the evidence in
+its code.
+
+**With a GPU node or without.** In [`port-model-with-gpu`](../../port-model-with-gpu/SKILL.md) this is
+Phase 3, done after the baseline, and every step below is run and held to that baseline. In
+[`port-model`](../SKILL.md) nothing runs: make the same steps in the same order, one commit each, and
+put each on the list of decisions that never ran ([`port-additions.md`](port-additions.md) §3). The
+sentences below that run the source or compare outputs apply with a GPU node.
 
 ## The target shape
 
@@ -86,8 +91,8 @@ Do these steps **in order, one commit each**. Run the source's own example
 after every step and compare it with the previous step's output. The bar is
 bit-identical: `max|diff| = 0.0` on the same input. A step that is not
 bit-identical changed what runs; find out why before starting the next step
-([`baseline-and-replay.md`](baseline-and-replay.md) §5.2 helps find where).
-The baseline Phase 2 recorded is the reference that all of these steps are
+([`baseline-and-replay.md`](../../port-model-with-gpu/references/baseline-and-replay.md) §5.2 helps find where).
+The recorded baseline is the reference that all of these steps are
 held to.
 
 1. **Map the pipeline.** Name every stage and the tensor shape where each pair
@@ -123,8 +128,8 @@ to the same positions, so the output differs from the untouched source.
 
 The model gets no hook for feeding noise in. The draw change is made in the
 source and the baseline is recorded from the edited source, as
-[baseline-and-replay.md](baseline-and-replay.md) §2.2 lays out; the stage map
-of step 1 is what Phase 2 reads to know the change is coming (§2.0 there). If
+[baseline-and-replay.md](../../port-model-with-gpu/references/baseline-and-replay.md) §2.2 lays out; the stage map
+of step 1 is what the baseline phase reads to know the change is coming (§2.0 there). If
 this refactor arrives at a draw plan different from the one the baseline was
 recorded under, re-record the baseline before the next step of the refactor. Every other step stays
 held to bit-identity.
@@ -211,3 +216,8 @@ change and outside a port.
 - The length limit is read from the model, applied exactly, and named in
   messages; with no table-based limit, the loop is endless.
 - A run of tens of chunks completes, with flat VRAM.
+
+Without a GPU node, the first three hold by reading the code, and the last two cannot be shown here:
+each refactor step is its own commit and is on the list of decisions that never ran
+([`port-additions.md`](port-additions.md) §3), and the run of tens of chunks is the session check
+on the deployed model, with the model's memory line in the log.

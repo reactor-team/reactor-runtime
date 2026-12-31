@@ -68,7 +68,7 @@ the examples off the old form in the same PR, so no example teaches an API
 the release has left.
 
 The same PR re-reads the runtime facts the porting skill relies on
-(`skills/port-model-e2e/references/port-on-reactor-app.md` §10) against the
+(`skills/port-model/references/port-on-reactor-app.md` §10) against the
 release, and corrects any the release changed.
 `tests/unit/test_skill_citations.py` catches a renamed symbol a skill writes in
 full as `reactor_runtime.<name>`; a changed default or limit, or a bare name,
@@ -109,5 +109,5 @@ reads it. The scaffold pin moves only after PyPI carries the release.
 - No new directory under `examples/`.
 - No existing command, track, or default of an example changed.
 - A version bump moves every example's pins.
-- A version bump re-reads `port-model-e2e`'s runtime facts.
+- A version bump re-reads `port-model`'s runtime facts.
 - A version bump names the Reactor CLI change it needs, or says it needs none.

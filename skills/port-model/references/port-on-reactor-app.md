@@ -1,14 +1,15 @@
-# Phase 4 — the port: a research repo becomes a `ReactorApp`
+# The port: a research repo becomes a `ReactorApp`
 
-The input to this phase is a research repo whose own example already ran in
-your image (Phase 1), a baseline recorded from it (Phase 2,
-[`baseline-and-replay.md`](baseline-and-replay.md)), a source that already
-generates one chunk per call (Phase 3, after the streaming refactor when it was
-needed), and a weights root on the
-node with every hub dependency removed
-([`source-and-weights.md`](source-and-weights.md)). The output is a model
-directory that serves the same computation through the step loop, ready for
-the replay in Phase 5.
+This file is how the port is written, in both porting skills. What it starts from depends on the skill:
+
+- **[`port-model`](../SKILL.md), Phase 2.** A source repo, read against its weights directory. Nothing
+  has run. Where a section names the baseline, the replay or a run on a node,
+  [`port-additions.md`](port-additions.md) §1 says what takes its place.
+- **[`port-model-with-gpu`](../../port-model-with-gpu/SKILL.md), Phase 4.** A repo whose own example
+  already ran in your image, a baseline recorded from it, a source that already generates one chunk per
+  call, and a weights root on the node with every hub dependency removed.
+
+The output is a model directory that serves the same computation through the step loop.
 
 The rules the finished class must satisfy, which half a line belongs to, and
 how the two halves meet are in
@@ -35,7 +36,7 @@ does (below).
 ```
 <model>/
   reactor.yaml          # $schema, model:, runtime:, build:
-  requirements.txt      # the frozen closure from Phase 1
+  requirements.txt      # the source's dependencies, pinned
   config.yml            # read by the model half's load(); the runtime only passes the path
   <app>.py              # application half: ReactorApp, state, commands, hooks
   <model>_model.py      # model half: plain class, load / generate / reset
@@ -45,9 +46,9 @@ does (below).
 
 ## 1. Pin the complete source
 
-For a standalone port, copy the research repo into the model directory **whole**, at the exact commit
-Phase 2 recorded plus the Phase 3 refactor commits when there were any, with
-its licence file. Edit it in place and keep the edits
+For a standalone port, copy the research repo into the model directory **whole**, at one pinned commit
+(with a GPU node, the commit the baseline recorded) plus the streaming refactor's commits when
+there were any, with its licence file. Edit it in place and keep the edits
 small enough to read as a diff against that commit. Do not cherry-pick the
 modules the example imports: research code reaches helpers through dynamic
 imports, config-named classes and relative paths, and a partial copy fails at
@@ -66,7 +67,7 @@ without a server.
 List every argument the source's entry point takes — CLI flags, config keys,
 function parameters, constants buried in the example script — and give each
 exactly one kind: serving config, session setup or live control, as defined
-in SKILL.md ("Serving config, session setup, live control"), or delete
+in [patterns/README.md](../patterns/README.md) ("Three axes per input"), or delete
 it when it exists only for the offline script (output
 paths, `--num_frames` / `--max_chunks` caps, video writers, progress bars). The
 split for client inputs is the one proposed at the start of the run, and
@@ -81,12 +82,48 @@ command for each concept; follow it rather than the source's own names, so a cli
 ported model drives the next.
 
 The model half and the config file hold no default for any client input; values
-the source's example hard-codes go into the baseline's conditions file.
+the source's example hard-codes go to whatever tests the port: the session client, or with a GPU
+node the baseline's conditions file.
 
 Keep arguments low-level: each says how an input enters the model, never what
 it is for. A flag that rewrites the prompt and picks a clip length for a "use
 case" makes `prompt` and the length mean something else whenever it is on. The
 prompt reaches the model exactly as the client sent it.
+
+### Proposing what is session setup and what is a live control
+
+Start from the code: an input
+the source consumes inside its per-chunk loop changes during play; one it encodes once before the
+loop is session setup. Then correct for what an
+interactive model needs. A research script often fixes the prompt or the actions for the whole run
+only because it renders one offline video, while a person playing the model changes them between
+turns. When the architecture can take a new value at a chunk boundary (the text or action
+conditioning is applied per chunk, or can be re-encoded there), propose the prompt and the actions
+as live controls even though the source never changes them; say so in the proposal, and say what the
+architecture does with the change. A value that changes mid-run where the source never did has
+nothing in the source to compare against: a replay against a baseline proves only the schedule the
+source ran, and the person judges the mid-run change by playing it.
+
+### Read from the code, never asked
+
+- **Starting.** The model waits until the client has set what it needs and starts generation on the
+  client's command. The model half carries no default prompt, image or action; values the source
+  hard-codes in its example script stay out of the model (with a GPU node they go into the baseline's
+  conditions file), and a person playing the port enters their own.
+- **An empty prompt is a value.** A prompt the client sets to empty (or to only spaces, which strip
+  to empty) is accepted and encoded as the source encodes the empty string, the way a text-to-video
+  model's unconditional branch already does. What the model refuses is starting before the client
+  has sent a prompt at all. Refuse the empty prompt only when the source's own code fails on it, and
+  say so in the report.
+- **Clients per session.** One client per session. Several clients sharing one session (spectators,
+  multiplayer) is a product feature added later, not part of a port.
+- **Playback fps.** Nothing to decide up front. Read the frame rate the model was trained at from
+  the source's config or its video writer, port the model, and measure how fast it generates. The
+  report sets the two side by side. Slower means it does not keep up, and the gap is reported.
+  Faster leaves the person a choice afterwards: keep the faster playback (motion a little quicker
+  than trained, often fine), or pace output down to the trained rate.
+- **Output tracks and weight loading.** Read from the code. Only a case the code leaves genuinely
+  ambiguous becomes a question.
 
 ## 3. Weights: one root, local paths, the checkpoint asserted
 
@@ -100,15 +137,16 @@ The model half imports nothing from `reactor_runtime`
 rule 1 and checklist item 14), so it never calls `get_weights_path()`; it joins
 the relative paths its config names onto the `weights_root` it was given. The
 config names each weight as a path **relative to that root**, in the exact
-layout Phase 1 staged, so the tree you serve from is the tree the config
+layout of the weights directory, so the tree you serve from is the tree the config
 expects. Passing the root as an argument is also what keeps
 `DistributedRunner(..., load_kwargs=...)` in §4 a one-line change.
 
-- Every hub load was already rewritten to a local path in Phase 1
-  ([`source-and-weights.md`](source-and-weights.md) §7); in the model half the
+- Every hub load is rewritten to a local path
+  ([`weights.md`](weights.md) §2); in the model half the
   root is the `weights_root` argument, so `from_pretrained(f"{root}/<subdir>")`
   reads `from_pretrained(weights_root / "<subdir>")`.
-- Assert the checkpoint you loaded is the one the baseline used: compare a
+- Assert the checkpoint you loaded is the one you meant to load (with a GPU node, the one the
+  baseline used): compare a
   recorded fact (file size, a tensor shape, a config hash, a step counter in
   the checkpoint) and raise from `load()` on a mismatch. Two releases of one
   model often share file names and differ in contents, and a mismatched
@@ -304,6 +342,11 @@ client author reads.
 
 ## 9. The manifest and the runtime pin
 
+The block below is the manifest of a port that is built and served on a GPU node. For a port that is
+deployed with `reactor deploy`, write the manifest that [`reactor-yaml.md`](reactor-yaml.md) shows
+instead: the name is `<org>/<name>`, and the version, the description and the GPU count are not in the
+file. The runtime pin and the offline switches below apply to both.
+
 ```yaml
 $schema: reactor/v2
 model:
@@ -319,22 +362,42 @@ runtime:
   config: config.yml
 build:
   runtime_version: "<latest release, looked up>"
-  cuda_version: "<from Phase 1>"
+  cuda_version: "<the version the source's torch build needs>"
   system_packages: [git]
   python_requirements: requirements.txt
 ```
 
-`build.runtime_version` is the one exact pin of the runtime (SKILL.md Phase 0
-has the lookup and the rule for `requirements.txt`). Take `build:` from Phase 1 unchanged —
+`build.runtime_version` is the one exact pin of the runtime: the latest full release, looked up every
+time (`gh release view -R reactor-team/reactor-runtime --json tagName -q .tagName` prints it; the default
+`reactor init` writes can be older). With a GPU node, take `build:` from the source workspace unchanged —
 the source and the port run in one environment, which is what makes the
-Phase 5 comparison clean — and add the offline switches
-(`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`) the weights phase established.
+replay comparison clean. Add the offline switches
+(`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`) as [`weights.md`](weights.md) §2 says.
 
-Render the schema to check the contract, inside the image:
+Render the schema to check the contract. It needs the runtime and the modules the application half
+imports, and no GPU, torch or weights.
 
-```sh
-python -m reactor_runtime.schema --path . --version v0.1.0 --out schema.json
-```
+- **With a GPU node**, render it inside the image:
+
+  ```sh
+  python -m reactor_runtime.schema --path . --version v0.1.0 --out schema.json
+  ```
+
+- **Without one**, render it on the machine you work from, with the published runtime at the pin of
+  `build.runtime_version`:
+
+  ```sh
+  uv run --no-project --with "reactor-runtime==<build.runtime_version>" \
+    python -m reactor_runtime.schema --path . --version v0.1.0 --out schema.json
+  ```
+
+  Add `--with <package>` for each light module the application half imports at the top of its file
+  (numpy, pillow, pyyaml). If the import asks for torch or the vendored model, do not install them:
+  the application half then loads the model at import time, which the
+  [application-model-isolation](../../application-model-isolation/SKILL.md) skill forbids. Move
+  that import into `load()`.
+
+Read the schema: every command, field, default, value set and description is what §2 and §8 decided.
 
 ## 10. Runtime facts a port relies on
 
@@ -343,8 +406,8 @@ Each names the public symbol whose docstring states it.
 - **The step loop decides replay.** Do not override `run()` or
   `submit_command()`. A class that keeps both can serve a stepped session,
   one step per request with state, commands and frames in the request
-  (`reactor_runtime.ReactorApp.supports_stepped`). Phase 5 replays the baseline
-  through exactly that. Frames can also be pushed to the input tracks ahead
+  (`reactor_runtime.ReactorApp.supports_stepped`). The replay of `port-model-with-gpu` runs the
+  baseline through exactly that. Frames can also be pushed to the input tracks ahead
   of a step (`reactor_runtime.runner.stepped.StepRequests.push`).
 - **Step frames reach the model as RGB, whatever the client sent.** A stepped
   client's video frames, in a request or a push, may arrive encoded (H.264,
@@ -435,7 +498,10 @@ Each names the public symbol whose docstring states it.
 
 ## 11. Grow it one proven change at a time
 
-The model arrives from Phase 3 already generating one chunk per call. What is
+This section needs a machine that runs the model. Without one, make each change below its own commit
+and put it on the list of decisions that never ran ([`port-additions.md`](port-additions.md) §3).
+
+The model arrives from the streaming refactor already generating one chunk per call. What is
 left to change here is smaller but of the same kind: state lifted out of a
 function, a dependency replaced, a feature wired through. Each is a change to
 the code that produces the output.
@@ -443,12 +509,12 @@ the code that produces the output.
 - **Prove each restructure bit-identical before building on it.** Run the old
   and new form on the same input and compare: `max|diff| == 0.0`. The same
   kernels on the same data give the same bits; anything else means the
-  restructure changed what runs ([`baseline-and-replay.md`](baseline-and-replay.md)
+  restructure changed what runs ([`baseline-and-replay.md`](../../port-model-with-gpu/references/baseline-and-replay.md)
   §5.2 helps find where). When the restructure legitimately moves one
   thing — how random numbers are drawn, most often — that move is made in the
   source and becomes the baseline, so the port itself stays bit-identical to
   it; a change to the draw plan here means the baseline is re-recorded
-  ([`baseline-and-replay.md`](baseline-and-replay.md) §2.0 and §2.2).
+  ([`baseline-and-replay.md`](../../port-model-with-gpu/references/baseline-and-replay.md) §2.0 and §2.2).
 - **Add features one at a time, in this order:** into the model half → proved
   by the offline driver on a fixed input → wired into the application half and
   served. A feature that misbehaves in the driver is the feature; reached
@@ -462,12 +528,30 @@ the code that produces the output.
 vendored model, the workspace directory goes on `sys.path` as the runtime puts
 it (`tests/unit/examples/conftest.py`), and the application half is driven
 through its hooks. At minimum: the contract assembles, every command validates
-and refuses with its documented codes, `reset` and session end clear every session setup input, and a joining client receives the snapshot. Run them inside the
-image.
+and refuses with its documented codes, `reset` and session end clear every session setup input, and a joining client receives the snapshot.
+
+Run them where the runtime is installed.
+
+- **With a GPU node**, run them inside the image.
+- **Without one**, run them on the machine you work from, as the schema in §9:
+
+  ```sh
+  PYTHONPATH=. uv run --no-project --with "reactor-runtime==<build.runtime_version>" --with pytest \
+    python -m pytest -q tests/
+  ```
+
+  Add `--with <package>` for what the tests and the application half import (pytest-asyncio, numpy).
+  These tests are the only part of the port that runs before the first deploy, so write them
+  first and keep them passing.
 
 ## Exit criterion
 
-The model directory is complete; `tests/` pass inside the image; the schema
-renders from the image; the server built from the `build:` block starts, warms
-up and reports ready; and the class keeps `run()` and `submit_command()`
-unoverridden, so Phase 5 can replay the baseline through a stepped session.
+The model directory is complete, and the class keeps `run()` and `submit_command()` unoverridden, so
+it can serve a stepped session.
+
+- **With a GPU node:** `tests/` pass inside the image; the schema renders from the image; and the
+  server built from the `build:` block starts, warms up and reports ready. The replay then runs the
+  baseline through a stepped session.
+- **Without one:** `tests/` pass and the schema renders on the machine you work from (§9, §12), and
+  the checks in [`before-deploy.md`](before-deploy.md) pass. The first deploy's
+  warm-up is the first run of the code.

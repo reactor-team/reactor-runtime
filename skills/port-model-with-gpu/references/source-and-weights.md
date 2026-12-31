@@ -56,36 +56,9 @@ If the repo ships nothing runnable, **stop and ask** for an example. An input th
 agent makes up proves only that the environment boots, not that the model
 behaves.
 
-**Inventory the load surface from the code, not from the README.** A README lists
-what a person needs in order to train. The inference path loads its own subset,
-and often one extra file buried in a helper.
-
-```sh
-grep -rnE "from_pretrained|hf_hub_download|snapshot_download|huggingface_hub|torch\.hub|load_state_dict|torch\.load|safetensors|load_file" --include='*.py' <repo>
-```
-
-Write the inventory as a table with these columns:
-
-| artifact | source (HF repo id + revision, URL, or local path) | bytes | subdirectory under the weights root |
-|---|---|---|---|
-
-Name each subdirectory the way the config will reference it. There is usually
-more than one artifact: a text encoder, a VAE, an auxiliary estimator.
-
-You can get the bytes without a credential. A gated repo's file list and sizes
-are public even when its files are not:
-
-```sh
-# The listing is paged: follow the `Link: <…>; rel="next"` header until there is none,
-# or a large repo's later files are silently missing from the inventory.
-url="https://huggingface.co/api/models/<org>/<repo>/tree/<revision>?recursive=true"
-while [ -n "$url" ]; do
-  page=$(curl -sS -D headers.txt "$url")
-  printf '%s' "$page" | jq -r '.[] | select(.type=="file") | "\(.size)\t\(.path)"'
-  url=$(tr -d '\r' < headers.txt | sed -n 's/^[Ll]ink: .*<\([^>]*\)>; rel="next".*/\1/p')
-done
-rm -f headers.txt
-```
+**Inventory the load surface from the code, not from the README**, as
+[`weights.md`](../../port-model/references/weights.md) §1 lays out: the grep, the inventory table,
+and the file listing that gives sizes without a credential.
 
 **Grep for the hazards that decide the environment:**
 - **Attention backend.** Native `F.scaled_dot_product_attention` needs nothing
@@ -325,23 +298,9 @@ speed can be measured cheaply.
 
 ## 7. Strip Hugging Face out, and prove it with the network off
 
-**Rewrite every load to a path under the weights root:**
-- `from_pretrained("org/name")` becomes `from_pretrained(f"{root}/<subdir>")`.
-  A local path never touches the Hub, so the library call itself can stay.
-- `hf_hub_download`, `snapshot_download` and URL fetches are deleted. The file is
-  staged, so reference it directly. A hub id hard-coded in a helper needs a code
-  change to accept a path.
-- The root comes from the environment (`REACTOR_WEIGHTS_PATH`), not from a
-  constant. In the port the application resolves it with
-  `reactor_runtime.get_weights_path()` and passes it to the model half's
-  `load()`; the model half never reads the environment.
-
-**Force offline in the image.** Add `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`
-to `build.build_env` and to the run's environment. When the port is written,
-carry them into its `runtime_env` too; that is where they get lost. A component
-that insists on hub-cache semantics gets an `hf/` cache directory **inside** the
-weights root, with `HF_HOME` pointing at it, so the cache travels with the
-weights.
+**Rewrite every load to a path under the weights root, and force the image offline**, as
+[`weights.md`](../../port-model/references/weights.md) §2 lays out. Here the offline switches also go
+in `build.build_env` and in the run's environment, so the source's own example runs under them.
 
 **The gate.** Re-run the example with `--network none`, the weights root mounted,
 and no HF cache mounted. The output should match section 6's run; for a

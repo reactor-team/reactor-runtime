@@ -88,7 +88,7 @@ Python SDK on the node, the same one the replay uses
 1. **Drive every declared command once,** with a valid value, inside a live
    session: one connection, each command from `schema.json` in turn, then one
    input for each refusal code the model declares, to prove the refusal
-   arrives as a coded failure ([`port-on-reactor-app.md`](port-on-reactor-app.md)
+   arrives as a coded failure ([`port-on-reactor-app.md`](../../port-model/references/port-on-reactor-app.md)
    §7 has what each SDK sees).
 2. **Open a second session on the same server** and repeat. Its first step
    must behave like the first session's: the same latency band, no leftover
@@ -114,7 +114,7 @@ from two places:
 
 | Number | Used for | Where it comes from |
 |---|---|---|
-| Every step's generation time | the slowest step and any stall (checklist A1); generation fps, steady and lowest, set against the trained fps (the report) | `StepOutcome.elapsed`, which the runtime logs per step (the record `reactor_runtime.ReactorApp.complete_step` documents) ([`checklist.md`](checklist.md) §1) |
+| Every step's generation time | the slowest step and any stall (checklist A1); generation fps, steady and lowest, set against the trained fps (the report) | `StepOutcome.elapsed`, which the runtime logs per step (the record `reactor_runtime.ReactorApp.complete_step` documents) ([`checklist.md`](../../port-model/references/checklist.md) §1) |
 | How each step's time splits between the model (`generate`) and the application code around it (`process_input`, `process_output`), and how long the loop waited for input (`input_wait`) | whether the application half is eating the budget: decoding an upload, copying frames on the host (checklist B1, B3) | `runtime_stats` |
 | The fps actually delivered, and the longest gap between two frames a viewer received | whether a viewer would see a stall the step times do not show (pacing, a slow send) | `runtime_stats` |
 | Input frames dropped | a model that reads a video in and falls behind it | `runtime_stats` |
