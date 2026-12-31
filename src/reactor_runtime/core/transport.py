@@ -337,7 +337,9 @@ class ConnectionSink(Protocol):
 
         Reports the loss of a connection that was reported via
         ``connection_opened``. A connection that fails before it ever connects is
-        discarded inside the transport and is never seen here.
+        discarded inside the transport and is never seen here. A reconnect
+        replaces the wire of an open connection without a close, so when the new
+        wire ends without opening, the connection is reported here.
         """
 
     def message_received(
