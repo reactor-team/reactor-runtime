@@ -45,7 +45,7 @@ A traceback in `reactor logs` is the only debugger, and each fix costs a whole r
 
 Without a GPU, many decisions in a port are made by reading the source and never run: they raise no error, and a
 wrong one shows only as wrong output (a camera that turns the wrong way, a cropped picture). Keep a list of them in
-the workspace README or the report, each marked **untested**, so the person who tests the model by hand from a
+the workspace README, each marked **untested**, so the person who tests the model by hand from a
 frontend knows what to check:
 
 - how random noise is drawn, and every step of a streaming refactor;

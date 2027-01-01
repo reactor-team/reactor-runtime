@@ -113,13 +113,13 @@ Every command and its flags: https://docs.reactor.inc/deploy/cli-reference/.
 | Phase | What | Exit criterion |
 |---|---|---|
 | 0 | Account readiness, GPU count, placement | the account has an org slug and an allocation of the GPU type and count per instance |
-| 1 | Read the source against the weights directory | every file the code loads is found in the given weights directory |
+| 1 | Read the source against the weights directory | every file the code loads is accounted for under one weights root. For video, the person has the facts table, a list of requested features missing from the release and an example per supported interaction |
 | 2 | Write the port | a workspace written to `port-on-reactor-app.md` plus `port-additions.md` (the required logging and the list of decisions that never ran included), whose model reads only from the weights path; `reactor init` defaults fixed |
 | 3 | Checks before a deploy | `references/before-deploy.md`: the schema and the GPU-free tests on CPU, validate, lint, build size, dependency pins, dry run |
 | 4 | Choose the weights source | a pinned `hf://…@<sha>` reference, or a pushed weight set with a tag |
 | 5 | Deploy | `reactor status <env>` `ready`, and the serve log shows the model loaded and a timing line per warm-up chunk |
 | 6 | Read errors and fix | (only when 5 fails) the same exit as Phase 5 |
-| 7 | Session check, then a person tests it by hand | the session check receives frames; a person drives it from a frontend |
+| 7 | Session check, then a person tests it by hand | the client receives frames, a person tries the examples in the test frontend and the workspace README records each observed result and any untested changes |
 
 ## Phase 0: account readiness, GPU count, placement
 
@@ -162,8 +162,10 @@ account's GPUs are.
 
 ## Phase 1: read the source against the weights directory
 
-For video, report the [model facts](references/model-facts.md) before any build or weight transfer.
-Record one example per interaction for Phase 7. Identify any capability the release leaves out.
+For video, send the [model facts](references/model-facts.md) before any build or weight transfer.
+Include the requested features missing from the release and one example per supported interaction
+for Phase 7. Continue without waiting for a reply. If a required file, permission or decision is
+missing, ask for it and pause only the affected work.
 
 Inventory every file the code loads as [`weights.md`](references/weights.md) §1 does. Check the local
 directory or the pinned file listings for each source and record every path relative to the single
@@ -194,8 +196,8 @@ Four points decide how short Phases 5 and 6 are:
   step's time at DEBUG); a timer around each chunk that prints the stack (the line the code is stuck on) when the chunk runs too long
   (inside every rank on multi-GPU); and memory use (GPU, host memory against the container limit, `/dev/shm`).
 
-Write down every decision the port made that never ran (`port-additions.md` §3), so the person who tests the model
-by hand knows what to check.
+Copy the Phase 1 facts, missing features and examples into the workspace README. List the decisions
+that never ran (`port-additions.md` §3) alongside them so the person testing the model knows what to check.
 
 ## Phase 3: checks before a deploy
 
@@ -255,20 +257,34 @@ image, so read the whole traceback and fix everything it implies before deployin
 
 ## Phase 7: session check, then a person tests it by hand
 
-Mint a [short-lived session token](https://docs.reactor.inc/authentication) for the model on the server.
-The example below targets production. For another environment, connect the test client to
-`<org>/<name>:<environment>` and verify the token authorizes that target. Pass the token directly
-to the test client and keep it out of logs and reports.
+Write the Python test client below as `session_check.py`. Have it take the model name as its first
+argument and read the token from standard input. On a trusted server, [mint a session token](https://docs.reactor.inc/platform-api/authentication)
+and start the client in the same shell. Use the same target in `models.match` and the client.
+`<org>/<name>` opens production only. For another environment use `<org>/<name>:<environment>`.
+Keep both credentials out of logs and reports.
 
-```sh
-: "${REACTOR_API_KEY:?export an API key: the Platform API calls do not read the CLI login}"
-auth() { printf 'Authorization: Bearer %s\n' "$REACTOR_API_KEY"; }
-S="${REACTOR_SERVER:-https://api.reactor.inc}"
-session_jwt=$(curl -fsS -X POST "$S/tokens" -H @<(auth) -H 'Content-Type: application/json' -d '{
-  "expires_after": 1800,
-  "authorization_details": [{"type": "session",
-    "resources": {"models": {"match": ["<org>/<name>"]}},
-    "constraints": {"max_sessions": 2, "max_session_duration_seconds": 1800}}]}' | jq -er .jwt)
+```bash
+(
+  set +x
+  set -euo pipefail
+  : "${REACTOR_API_KEY:?export an API key: the Platform API calls do not read the CLI login}"
+  target='your-org/your-model:staging'  # use the name deployed in Phase 5
+  request=$(jq -cn --arg model "$target" '{
+    expires_after: 1800,
+    authorization_details: [{type: "session",
+      resources: {models: {match: [$model]}},
+      constraints: {max_sessions: 2, max_session_duration_seconds: 1800}}]}')
+  response=$(curl --fail-with-body -sS "${REACTOR_SERVER:-https://api.reactor.inc}/tokens" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$REACTOR_API_KEY") \
+    -H 'Content-Type: application/json' -d "$request") || {
+    curl_status=$?
+    if [ "$curl_status" -eq 22 ]; then printf '%s\n' "$response" >&2; fi
+    exit "$curl_status"
+  }
+  unset REACTOR_API_KEY
+  session_jwt=$(printf '%s' "$response" | jq -er '.jwt | select(type == "string" and length > 0)')
+  printf '%s' "$session_jwt" | python session_check.py "$target"
+)
 ```
 
 Write the client for the model's own commands with the public Python SDK (`pip install "reactor-sdk[numpy]"`): connect
@@ -290,11 +306,13 @@ logs (setting the variable later replaces the running instances, so it costs a s
 ([`port-additions.md`](references/port-additions.md) §5): frames per second at
 the client is the playout rate; the generate time per step says whether the model keeps up.
 
-Give the frontend builder the [examples and input order](references/model-facts.md#hand-the-examples-to-the-app-builder).
-Follow the [`reactor-sdk` skill](https://github.com/reactor-team/skills/blob/main/skills/reactor-sdk/SKILL.md)
-and [JS SDK guide](https://docs.reactor.inc/sdk-reference/using-the-sdk) with this deployment's schema.
-Keep the API key on the server. Expose each command and field in the test frontend with the names
-and value sets the schema lists. Have a person try the examples and record what they see and hear.
+As the porting agent, build the test frontend for the same target using the
+[`reactor-sdk` skill](https://github.com/reactor-team/skills/blob/main/skills/reactor-sdk/SKILL.md)
+and [JS SDK guide](https://docs.reactor.inc/sdk-reference/using-the-sdk). Keep the API key on the
+server. Expose each command and field using the served schema's names and value sets. Have a person
+try the [examples in order](references/model-facts.md#hand-the-examples-to-the-app-builder).
+Record the session measurements and what they saw and heard for each example in the workspace
+README. Until they test it, mark the playback result **untested**.
 
 Hold the served model to [`checklist.md`](references/checklist.md) with the session client and the serve log.
 Put any check that cannot run this way on the list of decisions that never ran.

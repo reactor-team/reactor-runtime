@@ -19,10 +19,12 @@ frames to an external provider.
 
 Before any long run, send a table with each fact, its value with units and its source (file and
 symbol or config key). Use the person's own template if supplied. Include any questions the
-porting path calls for in the same message.
+porting path calls for in the same message. On Serve, keep the facts, examples and test results
+in the workspace README beside the [untested decisions](port-additions.md#3-write-down-the-decisions-that-never-ran).
+On a GPU node, include them in the Phase 9 report.
 
 - Read the code, config, README and checkpoint metadata. Mark missing values **unknown** and
-  say where you looked. Record actual measurements in the final report alongside any discrepancies.
+  say where you looked. Record actual measurements alongside any discrepancies.
 - Separate choices a session can make from values fixed by the checkpoint. State each limit
   the code enforces and what happens there (error, rolling window or loss of quality).
 
@@ -32,7 +34,7 @@ porting path calls for in the same message.
 | Inputs | each input with its **modality** (text, image, video, movement), its **role** (prompt, first frame, reference, action…), and whether the source takes it once or per chunk |
 | Outputs | each output track: video (frame size, channels), audio (sample rate), anything else |
 | Chunk size | video frames per chunk, and the latent frames behind them |
-| Forwards per chunk | denoising steps × network calls per step (classifier-free guidance doubles it; a separate text or action encoder counts once per chunk or once per session — say which) |
+| Forwards per chunk | Count network calls in the chosen configuration. Classifier-free guidance can run both branches in one batched call or two separate calls per step. Count text and action encoder calls separately and say how often they run. |
 | Resolution | the trained resolution or supported list, and the example's choice |
 | Trained fps | the rate the model was trained at, and where it is read |
 | Maximum length | frames or seconds per session, what enforces it, and what happens at the limit |
@@ -43,7 +45,7 @@ porting path calls for in the same message.
 
 ## Hand the examples to the app builder
 
-Keep one reproducible example per supported interaction in the port's report. Start with the
+Keep one reproducible example per supported interaction. Start with the
 authors' example and fill in the served behaviour as you test. Give the app builder the served
 schema, the [input table](port-on-reactor-app.md#2-classify-every-argument-of-the-original) and
 the local endpoint or deployed model name (`<org>/<name>` or `<org>/<name>:<environment>`).
